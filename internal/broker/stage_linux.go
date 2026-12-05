@@ -195,32 +195,62 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 	}
 	defer func() { _ = unix.Close(ctrMntFD) }()
 
-	// Enter <devboxPID>'s MountNS so check_mnt() in fs/namespace.c permits
-	// open_tree(OPEN_TREE_CLONE) on any mount inside the DevBox container.
-	if err := unix.Setns(ctrMntFD, unix.CLONE_NEWNS); err != nil {
-		return "", "", false, fmt.Errorf("enter container mntns: %w", err)
-	}
-
+	// Open /proc/<devboxPID>/root BEFORE entering container mntns because inside
+	// container mntns /proc is mounted for the container's child PID namespace.
 	ctrRoot := fmt.Sprintf("/proc/%d/root", devboxPID)
+	ctrRootReal, rootLinkErr := os.Readlink(ctrRoot)
 	rootFD, err := unix.Open(ctrRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", "", false, fmt.Errorf("open container root %s: %w", ctrRoot, err)
 	}
 	defer func() { _ = unix.Close(rootFD) }()
 
+	// Enter <devboxPID>'s MountNS so check_mnt() in fs/namespace.c permits
+	// open_tree(OPEN_TREE_CLONE) on any mount inside the DevBox container.
+	if err := unix.Setns(ctrMntFD, unix.CLONE_NEWNS); err != nil {
+		return "", "", false, fmt.Errorf("enter container mntns: %w", err)
+	}
+
 	targetFD, err := openOrCreateInRoot(rootFD, cleaned)
 	if err != nil {
+		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
 		return "", "", false, err
 	}
 	defer func() { _ = unix.Close(targetFD) }()
 
+	var st unix.Stat_t
+	if err := unix.Fstat(targetFD, &st); err != nil {
+		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
+		return "", "", false, fmt.Errorf("fstat resolved bind source %q: %w", rawSrc, err)
+	}
+	isDir := (st.Mode & unix.S_IFMT) == unix.S_IFDIR
+
+	var rootSt unix.Stat_t
+	isContainerRoot := cleaned == "/" || cleaned == "/run"
+	if unix.Fstat(rootFD, &rootSt) == nil && st.Dev == rootSt.Dev && st.Ino == rootSt.Ino {
+		isContainerRoot = true
+	}
+
+	openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
+	if !isContainerRoot {
+		openTreeFlags |= uint(unix.AT_RECURSIVE)
+	}
+	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
+	// Always restore broker MountNS immediately after open_tree so host /proc is active.
+	restoreErr := unix.Setns(origMntFD, unix.CLONE_NEWNS)
+	if err != nil {
+		return "", "", false, fmt.Errorf("open_tree %q: %w", rawSrc, err)
+	}
+	defer func() { _ = unix.Close(treeFD) }()
+	if restoreErr != nil {
+		return "", "", false, fmt.Errorf("restore broker mntns: %w", restoreErr)
+	}
+
 	fdProcPath := fmt.Sprintf("/proc/self/fd/%d", targetFD)
 	resolvedLink, err := os.Readlink(fdProcPath)
 	if err != nil {
-		resolvedLink = cleaned
-	}
-	ctrRootReal, rootLinkErr := os.Readlink(ctrRoot)
-	if rootLinkErr == nil && ctrRootReal != "/" {
+		resolvedLink = fmt.Sprintf("dev:%d:ino:%d:%s", st.Dev, st.Ino, cleaned)
+	} else if rootLinkErr == nil && ctrRootReal != "/" {
 		if rel, ok := strings.CutPrefix(resolvedLink, ctrRootReal); ok {
 			if rel == "" {
 				rel = "/"
@@ -233,28 +263,6 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 		if _, vErr := ValidateBindSourcePath(containerMountPath, resolvedLink); vErr != nil {
 			return "", "", false, vErr
 		}
-	}
-
-	fi, err := os.Stat(fdProcPath)
-	if err != nil {
-		return "", "", false, fmt.Errorf("stat resolved bind source %q: %w", rawSrc, err)
-	}
-	isDir := fi.IsDir()
-
-	openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
-	if cleaned != "/" && cleaned != "/run" && (ctrRootReal == "" || resolvedLink != ctrRootReal) {
-		openTreeFlags |= uint(unix.AT_RECURSIVE)
-	}
-	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
-	if err != nil {
-		return "", "", false, fmt.Errorf("open_tree %q: %w", rawSrc, err)
-	}
-	defer func() { _ = unix.Close(treeFD) }()
-
-	// Switch back to broker MountNS to attach the detached anonymous mount FD
-	// onto /run/devbox-docker/<podKey>/private/binds/<hash>.
-	if err := unix.Setns(origMntFD, unix.CLONE_NEWNS); err != nil {
-		return "", "", false, fmt.Errorf("restore broker mntns: %w", err)
 	}
 
 	sum := sha256.Sum256([]byte(resolvedLink))
@@ -320,7 +328,10 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 		}
 		nextFD, stepErr := unix.Openat2(curFD, part, how)
 		if errors.Is(stepErr, unix.ENOENT) {
-			dirFD, openDirErr := unix.Open(fmt.Sprintf("/proc/self/fd/%d", curFD), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			dirFD, openDirErr := unix.Openat2(curFD, ".", &unix.OpenHow{
+				Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+				Resolve: unix.RESOLVE_IN_ROOT,
+			})
 			if openDirErr != nil {
 				_ = unix.Close(curFD)
 				return -1, fmt.Errorf("open parent dir for %q: %w", cleanedAbsPath, openDirErr)
