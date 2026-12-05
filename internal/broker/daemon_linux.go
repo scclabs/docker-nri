@@ -552,14 +552,62 @@ func CleanupPodCgroups(cgroupRoot, podCgroup string) {
 }
 
 // PurgeContainerdNamespace removes all tasks, containers, leases, images,
-// snapshots, content references, and the namespace itself via static ctr.
+// PurgeContainerdNamespace removes all tasks, containers, leases, images,
+// snapshots, content references, and the namespace itself (including BuildKit's
+// <ns>_history and <ns>-p plugin namespaces) via static ctr.
 func PurgeContainerdNamespace(hostOptDir, containerdSock, ns string) {
+	ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
+	if _, err := os.Stat(ctrBin); err != nil || ns == "" {
+		return
+	}
+	targets := []string{ns, ns + "-p", ns + "_history"}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	out, err := exec.CommandContext(ctx, ctrBin, "--address", containerdSock, "namespaces", "ls", "-q").Output()
+	cancel()
+	if err == nil {
+		for cand := range strings.SplitSeq(string(out), "\n") {
+			cand = strings.TrimSpace(cand)
+			if cand == ns || strings.HasPrefix(cand, ns+"-") || strings.HasPrefix(cand, ns+"_") {
+				if !slices.Contains(targets, cand) {
+					targets = append(targets, cand)
+				}
+			}
+		}
+	}
+	for _, targetNS := range targets {
+		purgeOneNamespace(ctrBin, containerdSock, targetNS)
+	}
+}
+
+// SweepOrphanContainerdNamespaces purges any `devbox-*` containerd namespaces
+// whose PodKey is not in liveKeys (e.g. leftover <ns>_history or crash orphans).
+func SweepOrphanContainerdNamespaces(hostOptDir, containerdSock string, liveKeys map[string]struct{}) {
 	ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
 	if _, err := os.Stat(ctrBin); err != nil {
 		return
 	}
-	for _, targetNS := range []string{ns, ns + "-p"} {
-		purgeOneNamespace(ctrBin, containerdSock, targetNS)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	out, err := exec.CommandContext(ctx, ctrBin, "--address", containerdSock, "namespaces", "ls", "-q").Output()
+	cancel()
+	if err != nil {
+		return
+	}
+	for ns := range strings.SplitSeq(string(out), "\n") {
+		ns = strings.TrimSpace(ns)
+		if !strings.HasPrefix(ns, "devbox-") {
+			continue
+		}
+		isLive := false
+		for key := range liveKeys {
+			base := ContainerdNamespace(key)
+			if ns == base || strings.HasPrefix(ns, base+"-") || strings.HasPrefix(ns, base+"_") {
+				isLive = true
+				break
+			}
+		}
+		if !isLive {
+			purgeOneNamespace(ctrBin, containerdSock, ns)
+		}
 	}
 }
 

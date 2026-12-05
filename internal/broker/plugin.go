@@ -141,8 +141,10 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containe
 		}
 	}
 
-	// Recover persisted pod states from /run/devbox-docker/*/private/state.json.
+	// Recover persisted pod states from /run/devbox-docker/*/private/state.json
+	// and sweep any orphaned devbox-* containerd namespaces (including _history).
 	p.recoverFromDisk(liveKeys)
+	SweepOrphanContainerdNamespaces(p.hostOptDir(), p.containerdSock(), liveKeys)
 
 	// Ensure any opted-in running container reported by NRI is started.
 	for _, ctr := range containers {

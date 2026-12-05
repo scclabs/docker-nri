@@ -48,6 +48,8 @@ func CleanupPodCgroups(string, string) {}
 
 func PurgeContainerdNamespace(string, string, string) {}
 
+func SweepOrphanContainerdNamespaces(string, string, map[string]struct{}) {}
+
 func MeasurePodStorageBytes(_, _, _, dataDir string) int64 {
 	var total int64
 	_ = filepath.WalkDir(dataDir, func(_ string, d fs.DirEntry, err error) error {
