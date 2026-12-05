@@ -527,14 +527,6 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 				})
 			}
 			hc["Devices"] = devList
-			for _, dm := range pol.DriverMounts {
-				cleanTarget := path.Clean(dm.ContainerPath)
-				if _, exists := mountedDestinations[cleanTarget]; exists {
-					continue
-				}
-				mountedDestinations[cleanTarget] = struct{}{}
-				rewrittenBinds = append(rewrittenBinds, dm.HostPath+":"+cleanTarget+":ro,nosuid,nodev")
-			}
 			injectVoidNvidiaEnv(payload)
 		}
 		delete(hc, "DeviceRequests")

@@ -439,9 +439,13 @@ func SanitizeOCISpec(spec *specs.Spec, pol broker.Policy, containerID, procRoot,
 	spec.Linux.CgroupsPath = path.Join(pol.PodCgroup, "docker", leaf)
 
 	// 3. Devices & Device cgroup rules: allow only safe pseudo-devices + Pod GPUs.
-	sanitizeDevices(spec.Linux, pol.GPUDevices)
+	hasGPU := sanitizeDevices(spec.Linux, pol.GPUDevices)
 
-	// 4. Mount source allowlist + read-only sysfs/cgroup enforcement.
+	// 4. Inject Pod NVIDIA driver mounts into OCI config.json when GPUs are present,
+	// or mask /proc/driver/nvidia when no GPUs are requested; then validate all mounts.
+	if hasGPU {
+		injectDriverMounts(spec, pol.DriverMounts)
+	}
 	if err := sanitizeMounts(spec, pol); err != nil {
 		return err
 	}
@@ -451,6 +455,9 @@ func SanitizeOCISpec(spec *specs.Spec, pol broker.Policy, containerID, procRoot,
 		spec.Linux.Seccomp = DefaultRuntimeSeccomp()
 	}
 	spec.Linux.MaskedPaths = mergeUniqueStrings(spec.Linux.MaskedPaths, defaultMaskedPaths)
+	if !hasGPU {
+		spec.Linux.MaskedPaths = mergeUniqueStrings(spec.Linux.MaskedPaths, []string{"/proc/driver/nvidia"})
+	}
 	spec.Linux.ReadonlyPaths = mergeUniqueStrings(spec.Linux.ReadonlyPaths, defaultReadonlyPaths)
 
 	return nil
@@ -595,12 +602,13 @@ func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol broker.Policy) boo
 	return false
 }
 
-func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []broker.GPUDevice) {
+func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []broker.GPUDevice) bool {
 	allowedGPU := map[[2]int64]broker.GPUDevice{}
 	for _, g := range gpuDevs {
 		allowedGPU[[2]int64{g.Major, g.Minor}] = g
 	}
 
+	hasGPU := false
 	var keptDevs []specs.LinuxDevice
 	for _, d := range linuxSpec.Devices {
 		if d.Type != "c" {
@@ -614,6 +622,7 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []broker.GPUDevice) {
 		if g, ok := allowedGPU[key]; ok {
 			d.Path = g.Path
 			keptDevs = append(keptDevs, d)
+			hasGPU = true
 		}
 	}
 	linuxSpec.Devices = keptDevs
@@ -633,16 +642,61 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []broker.GPUDevice) {
 		{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(2), Access: "rwm"},
 		{Allow: true, Type: "c", Major: int64Ptr(136), Access: "rwm"}, // /dev/pts/*
 	}
-	for _, g := range gpuDevs {
-		rules = append(rules, specs.LinuxDeviceCgroup{
-			Allow:  true,
-			Type:   "c",
-			Major:  int64Ptr(g.Major),
-			Minor:  int64Ptr(g.Minor),
-			Access: "rwm",
-		})
+	if hasGPU {
+		for _, g := range gpuDevs {
+			rules = append(rules, specs.LinuxDeviceCgroup{
+				Allow:  true,
+				Type:   "c",
+				Major:  int64Ptr(g.Major),
+				Minor:  int64Ptr(g.Minor),
+				Access: "rwm",
+			})
+		}
 	}
 	linuxSpec.Resources.Devices = rules
+	return hasGPU
+}
+
+func injectDriverMounts(spec *specs.Spec, driverMounts []broker.DriverMount) {
+	if len(driverMounts) == 0 {
+		return
+	}
+	existing := map[string]bool{}
+	hasProcNvidiaSubmount := false
+	for _, m := range spec.Mounts {
+		existing[path.Clean(m.Destination)] = true
+	}
+	for _, dm := range driverMounts {
+		dst := path.Clean(dm.ContainerPath)
+		if strings.HasPrefix(dst, "/proc/driver/nvidia/") {
+			hasProcNvidiaSubmount = true
+		}
+	}
+	// Shadow host /proc/driver/nvidia with a clean tmpfs before mounting only
+	// this Pod's allocated PCI BDF entries so other host GPUs are never visible.
+	if hasProcNvidiaSubmount && !existing["/proc/driver/nvidia"] {
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Destination: "/proc/driver/nvidia",
+			Type:        "tmpfs",
+			Source:      "tmpfs",
+			Options:     []string{"nosuid", "noexec", "nodev", "mode=755"},
+		})
+		existing["/proc/driver/nvidia"] = true
+	}
+	for _, dm := range driverMounts {
+		dst := path.Clean(dm.ContainerPath)
+		if existing[dst] {
+			continue
+		}
+		existing[dst] = true
+		opts := []string{"rbind", "ro", "nosuid", "nodev"}
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Destination: dst,
+			Type:        "bind",
+			Source:      dm.HostPath,
+			Options:     opts,
+		})
+	}
 }
 
 func sanitizeMounts(spec *specs.Spec, pol broker.Policy) error {

@@ -295,8 +295,8 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 		t.Fatalf("GPU host->container mapping = %+v, want /dev/nvidia2 -> /dev/nvidia0", firstDev)
 	}
 	binds, _ := gotHC["Binds"].([]any)
-	if len(binds) != 3 {
-		t.Fatalf("Binds = %v, want staged /workspace + named myvol + read-only libcuda", binds)
+	if len(binds) != 2 {
+		t.Fatalf("Binds = %v, want staged /workspace + named myvol (driver mounts injected by devbox-runc)", binds)
 	}
 	if !strings.HasSuffix(binds[0].(string), "/binds/workspace:/w:rw") {
 		t.Fatalf("staged bind[0] = %q, expected rshared stripped and staged path", binds[0])
