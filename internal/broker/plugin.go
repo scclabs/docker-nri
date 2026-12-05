@@ -215,6 +215,9 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 		p.mu.Unlock()
 
 		if entry.started {
+			if st.Policy.DevboxPID > 1 && ProcessAlive(st.Policy.DevboxPID) {
+				_ = StagePodShm(st.Policy.DevboxPID, st.Policy.PrivateDir)
+			}
 			go proxy.WaitUntilDaemonReady()
 			p.logf("Recovered live Pod Docker proxy pod=%s/%s key=%s dockerdPid=%d",
 				st.Policy.PodNamespace, st.Policy.PodName, st.Policy.PodKey, st.DockerdPID)
@@ -458,6 +461,7 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 		return
 	}
 	gpus, driverMounts := DiscoverPodGPU("/proc", "/proc/1/root", pol.DevboxPID)
+	_ = StagePodShm(pol.DevboxPID, pol.PrivateDir)
 
 	pol.PodCgroup = podCg
 	pol.ContainerCgroup = ctrCg

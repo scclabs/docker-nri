@@ -60,6 +60,8 @@ func StageContainerBind(int, string, string, string) (string, string, bool, erro
 	return "", "", false, errLinuxOnly
 }
 
+func StagePodShm(int, string) error { return nil }
+
 func UnmountStagedBind(string) error { return nil }
 
 func UnmountSubtree(string) {}

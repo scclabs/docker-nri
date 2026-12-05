@@ -178,6 +178,80 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 	return res.bindKey, res.stagePath, res.mounted, res.err
 }
 
+// StagePodShm clones the DevBox container's /dev/shm mount onto <privateDir>/shm
+// so `docker run --ipc=host` shares the Pod's /dev/shm (e.g. 4Gi Memory emptyDir
+// for PyTorch DataLoader / NCCL) without ever exposing host /dev/shm.
+func StagePodShm(devboxPID int, privateDir string) error {
+	if devboxPID <= 1 || privateDir == "" {
+		return nil
+	}
+	shmStage := filepath.Join(privateDir, "shm")
+	if isMP, _ := checkMountPointShared("/proc/self/mountinfo", shmStage); isMP {
+		return nil
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		errCh <- stagePodShmOnLockedThread(devboxPID, shmStage)
+	}()
+	return <-errCh
+}
+
+func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
+	if err := unix.Unshare(unix.CLONE_FS); err != nil {
+		return fmt.Errorf("unshare CLONE_FS: %w", err)
+	}
+	origMntFD, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open broker mntns: %w", err)
+	}
+	defer func() { _ = unix.Close(origMntFD) }()
+
+	ctrMntFD, err := unix.Open(fmt.Sprintf("/proc/%d/ns/mnt", devboxPID), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open container mntns: %w", err)
+	}
+	defer func() { _ = unix.Close(ctrMntFD) }()
+
+	rootFD, err := unix.Open(fmt.Sprintf("/proc/%d/root", devboxPID), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open container root: %w", err)
+	}
+	defer func() { _ = unix.Close(rootFD) }()
+
+	if err := unix.Setns(ctrMntFD, unix.CLONE_NEWNS); err != nil {
+		return fmt.Errorf("enter container mntns: %w", err)
+	}
+	shmFD, err := unix.Openat2(rootFD, "dev/shm", &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
+		return fmt.Errorf("open container /dev/shm: %w", err)
+	}
+	defer func() { _ = unix.Close(shmFD) }()
+
+	treeFD, treeErr := unix.OpenTree(shmFD, "", uint(unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_EMPTY_PATH))
+	restoreErr := unix.Setns(origMntFD, unix.CLONE_NEWNS)
+	if treeErr != nil {
+		return fmt.Errorf("open_tree /dev/shm: %w", treeErr)
+	}
+	defer func() { _ = unix.Close(treeFD) }()
+	if restoreErr != nil {
+		return fmt.Errorf("restore broker mntns: %w", restoreErr)
+	}
+
+	if err := os.MkdirAll(shmStage, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", shmStage, err)
+	}
+	if err := unix.MoveMount(treeFD, "", unix.AT_FDCWD, shmStage, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+		_ = os.RemoveAll(shmStage)
+		return fmt.Errorf("move_mount /dev/shm: %w", err)
+	}
+	return nil
+}
+
 func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDir, rawSrc, cleaned string) (string, string, bool, error) {
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return "", "", false, fmt.Errorf("unshare CLONE_FS: %w", err)

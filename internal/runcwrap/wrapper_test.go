@@ -234,3 +234,50 @@ func TestSanitizeExecArgsStripsPrivilegedCaps(t *testing.T) {
 		t.Fatalf("expected CAP_CHOWN kept: %v", got)
 	}
 }
+
+func TestSanitizeMountsRedirectsHostShmToPodShm(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	privateDir := filepath.Join(dir, "run", "pod-1", "private")
+	pol := broker.Policy{
+		PodKey:     "pod-1",
+		DevboxPID:  5678,
+		PodCgroup:  "/kubepods.slice/kubepods-pod1.slice",
+		PrivateDir: privateDir,
+	}
+
+	// Case 1: without staged <privateDir>/shm -> converted to isolated tmpfs.
+	spec1 := &specs.Spec{
+		Mounts: []specs.Mount{
+			{Destination: "/dev/shm", Type: "bind", Source: "/dev/shm", Options: []string{"rbind", "rw"}},
+		},
+	}
+	if err := SanitizeOCISpec(spec1, pol, "ctr-shm-1", fakeProc, filepath.Join(dir, "cgroup")); err != nil {
+		t.Fatalf("SanitizeOCISpec(tmpfs fallback) error = %v", err)
+	}
+	if spec1.Mounts[0].Type != "tmpfs" || spec1.Mounts[0].Source != "shm" {
+		t.Fatalf("expected tmpfs fallback, got %+v", spec1.Mounts[0])
+	}
+
+	// Case 2: with staged <privateDir>/shm -> redirected to Pod's /dev/shm.
+	podShm := filepath.Join(privateDir, "shm")
+	if err := os.MkdirAll(podShm, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spec2 := &specs.Spec{
+		Mounts: []specs.Mount{
+			{Destination: "/dev/shm", Type: "bind", Source: "/dev/shm", Options: []string{"rbind", "rw"}},
+		},
+	}
+	if err := SanitizeOCISpec(spec2, pol, "ctr-shm-2", fakeProc, filepath.Join(dir, "cgroup")); err != nil {
+		t.Fatalf("SanitizeOCISpec(podShm) error = %v", err)
+	}
+	if spec2.Mounts[0].Type != "bind" || spec2.Mounts[0].Source != podShm {
+		t.Fatalf("expected bind source %q, got %+v", podShm, spec2.Mounts[0])
+	}
+}

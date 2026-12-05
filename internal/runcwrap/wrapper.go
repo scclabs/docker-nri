@@ -736,6 +736,22 @@ func sanitizeMounts(spec *specs.Spec, pol broker.Policy) error {
 		}
 
 		src := filepath.Clean(m.Source)
+		if path.Clean(m.Destination) == "/dev/shm" && src == "/dev/shm" {
+			// `--ipc=host` causes dockerd to emit a host /dev/shm bind mount; redirect
+			// to the Pod's staged /dev/shm (or an isolated tmpfs fallback) so host
+			// /dev/shm is never exposed while Pod-scoped POSIX/SysV IPC works seamlessly.
+			if pol.PrivateDir != "" {
+				podShm := filepath.Join(pol.PrivateDir, "shm")
+				if fi, err := os.Stat(podShm); err == nil && fi.IsDir() {
+					m.Source = podShm
+					continue
+				}
+			}
+			m.Type = "tmpfs"
+			m.Source = "shm"
+			m.Options = []string{"nosuid", "noexec", "nodev", "mode=1777", "size=65536k"}
+			continue
+		}
 		switch {
 		case pol.PrivateDir != "" && hasPathPrefix(src, filepath.Clean(pol.PrivateDir)):
 			// openat2-staged bind mount or per-Pod exec dir.
