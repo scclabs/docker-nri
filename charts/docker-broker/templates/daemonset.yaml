@@ -1,0 +1,123 @@
+{{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
+{{- $nriDir := dir .Values.nriSocketPath }}
+{{- $ctrdDir := dir .Values.containerdSocketPath }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: docker-broker
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: docker-broker
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: docker-broker
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      hostPID: true
+      hostNetwork: false
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: docker-broker
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --socket-path={{ .Values.nriSocketPath }}
+            - --containerd-sock={{ .Values.containerdSocketPath }}
+            - --opt-dir={{ .Values.optDir }}
+            - --runtime-root={{ .Values.runtimeRoot }}
+            - --data-root={{ .Values.dataRoot }}
+            - --plugin-name={{ .Values.pluginName }}
+            - --plugin-idx={{ .Values.pluginIdx }}
+          securityContext:
+            runAsUser: 0
+            privileged: true
+            readOnlyRootFilesystem: true
+          livenessProbe:
+            exec:
+              command: ["/docker-broker", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["/docker-broker", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            failureThreshold: 3
+          volumeMounts:
+            - name: nri-socket
+              mountPath: {{ $nriDir }}
+            - name: containerd-socket
+              mountPath: {{ $ctrdDir }}
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+            - name: opt-dir
+              mountPath: {{ .Values.optDir }}
+            - name: runtime-root
+              mountPath: {{ .Values.runtimeRoot }}
+              mountPropagation: Bidirectional
+            - name: data-root
+              mountPath: {{ .Values.dataRoot }}
+              mountPropagation: Bidirectional
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: nri-socket
+          hostPath:
+            path: {{ $nriDir }}
+            type: Directory
+        - name: containerd-socket
+          hostPath:
+            path: {{ $ctrdDir }}
+            type: Directory
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: opt-dir
+          hostPath:
+            path: {{ .Values.optDir }}
+            type: DirectoryOrCreate
+        - name: runtime-root
+          hostPath:
+            path: {{ .Values.runtimeRoot }}
+            type: DirectoryOrCreate
+        - name: data-root
+          hostPath:
+            path: {{ .Values.dataRoot }}
+            type: DirectoryOrCreate
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

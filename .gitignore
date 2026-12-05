@@ -1,0 +1,4 @@
+bin/
+*.tgz
+cover.out
+.DS_Store

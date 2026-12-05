@@ -1,0 +1,757 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runcwrap
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+
+	"github.com/scclabs/docker-broker/internal/broker"
+)
+
+// AllowedOCICapabilities lists the exact Linux capabilities permitted for inner
+// containers (PSA baseline minus CAP_MKNOD, CAP_NET_RAW, CAP_SYS_ADMIN, CAP_NET_ADMIN).
+var AllowedOCICapabilities = []string{
+	"CAP_AUDIT_WRITE",
+	"CAP_CHOWN",
+	"CAP_DAC_OVERRIDE",
+	"CAP_FOWNER",
+	"CAP_FSETID",
+	"CAP_KILL",
+	"CAP_NET_BIND_SERVICE",
+	"CAP_SETFCAP",
+	"CAP_SETGID",
+	"CAP_SETPCAP",
+	"CAP_SETUID",
+	"CAP_SYS_CHROOT",
+}
+
+var defaultMaskedPaths = []string{
+	"/proc/acpi",
+	"/proc/asound",
+	"/proc/kcore",
+	"/proc/keys",
+	"/proc/latency_stats",
+	"/proc/timer_list",
+	"/proc/timer_stats",
+	"/proc/sched_debug",
+	"/proc/scsi",
+	"/sys/firmware",
+	"/sys/devices/virtual/powercap",
+}
+
+var defaultReadonlyPaths = []string{
+	"/proc/bus",
+	"/proc/fs",
+	"/proc/irq",
+	"/proc/sys",
+	"/proc/sysrq-trigger",
+}
+
+var safeCharDevices = map[[2]int64]bool{
+	{1, 3}: true, // /dev/null
+	{1, 5}: true, // /dev/zero
+	{1, 7}: true, // /dev/full
+	{1, 8}: true, // /dev/random
+	{1, 9}: true, // /dev/urandom
+	{5, 0}: true, // /dev/tty
+	{5, 1}: true, // /dev/console
+	{5, 2}: true, // /dev/ptmx
+}
+
+var versionedSoRe = regexp.MustCompile(`^(lib[a-zA-Z0-9_-]+\.so)\.([0-9]+)(\.[0-9].*)$`)
+
+// ParsedInvocation holds parsed global + subcommand flags for a runc call.
+type ParsedInvocation struct {
+	RootDir     string
+	Subcommand  string
+	BundleDir   string
+	ProcessFile string
+	ContainerID string
+}
+
+// ParseRuncArgs extracts the subcommand, --root, --bundle, --process, and
+// container ID without altering unknown flags passed by containerd-shim or BuildKit.
+func ParseRuncArgs(args []string) ParsedInvocation {
+	inv := ParsedInvocation{BundleDir: "."}
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			inv.Subcommand = a
+			i++
+			break
+		}
+		if a == "--debug" || a == "--systemd-cgroup" || a == "-v" || a == "--version" || a == "-h" || a == "--help" {
+			i++
+			continue
+		}
+		if val, ok := cutFlagValue(args, &i, "--root"); ok {
+			inv.RootDir = val
+			continue
+		}
+		for _, gf := range []string{"--log", "--log-format", "--criu"} {
+			if _, ok := cutFlagValue(args, &i, gf); ok {
+				goto nextGlobal
+			}
+		}
+		i++
+	nextGlobal:
+	}
+
+	var positionals []string
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if val, ok := cutFlagValue(args, &i, "--bundle", "-b"); ok {
+			inv.BundleDir = val
+			continue
+		}
+		if val, ok := cutFlagValue(args, &i, "--process", "-p"); ok {
+			inv.ProcessFile = val
+			continue
+		}
+		for _, sf := range []string{"--pid-file", "--console-socket", "--preserve-fds", "--user", "-u", "--cwd", "--env", "-e", "--cap", "-c", "--apparmor", "--process-label"} {
+			if _, ok := cutFlagValue(args, &i, sf); ok {
+				goto nextSub
+			}
+		}
+		if strings.HasPrefix(a, "-") {
+			i++
+			continue
+		}
+		positionals = append(positionals, a)
+		i++
+	nextSub:
+	}
+	if len(positionals) > 0 {
+		inv.ContainerID = positionals[0]
+	}
+	return inv
+}
+
+func cutFlagValue(args []string, idx *int, names ...string) (string, bool) {
+	cur := args[*idx]
+	for _, n := range names {
+		if cur == n {
+			if *idx+1 < len(args) {
+				val := args[*idx+1]
+				*idx += 2
+				return val, true
+			}
+			*idx++
+			return "", true
+		}
+		if after, ok := strings.CutPrefix(cur, n+"="); ok {
+			*idx++
+			return after, true
+		}
+	}
+	return "", false
+}
+
+// ResolvePolicyPath locates /run/devbox-docker/<podKey>/private/policy.json from
+// environment variables (DEVBOX_POLICY_FILE, DEVBOX_POD_UID, CONTAINERD_NAMESPACE)
+// or the --root CLI flag.
+func ResolvePolicyPath(runtimeRoot string, env []string, inv ParsedInvocation) (string, error) {
+	if runtimeRoot == "" {
+		runtimeRoot = broker.DefaultRuntimeRoot
+	}
+	envMap := map[string]string{}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if pf := strings.TrimSpace(envMap["DEVBOX_POLICY_FILE"]); pf != "" {
+		return pf, nil
+	}
+	if uid := strings.TrimSpace(envMap["DEVBOX_POD_UID"]); uid != "" {
+		if key, err := broker.SanitizePodKey(uid, ""); err == nil {
+			return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
+		}
+	}
+	if ns := strings.TrimSpace(envMap["CONTAINERD_NAMESPACE"]); strings.HasPrefix(ns, "devbox-") {
+		rawKey := strings.TrimSuffix(strings.TrimPrefix(ns, "devbox-"), "-p")
+		if key, err := broker.SanitizePodKey(rawKey, ""); err == nil {
+			return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
+		}
+	}
+	// Fallback: inspect --root (e.g. /run/containerd/runc/devbox-<podKey>).
+	if inv.RootDir != "" {
+		base := filepath.Base(filepath.Clean(inv.RootDir))
+		if strings.HasPrefix(base, "devbox-") {
+			rawKey := strings.TrimSuffix(strings.TrimPrefix(base, "devbox-"), "-p")
+			if key, err := broker.SanitizePodKey(rawKey, ""); err == nil {
+				return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
+			}
+		}
+	}
+	return "", errors.New("devbox-runc: unable to determine Pod policy (missing DEVBOX_POLICY_FILE / CONTAINERD_NAMESPACE)")
+}
+
+// Run executes the devbox-runc wrapper and execs the real host runc binary.
+func Run(args []string) int {
+	inv := ParseRuncArgs(args)
+	env := os.Environ()
+
+	switch inv.Subcommand {
+	case "create", "run":
+		policyPath, err := ResolvePolicyPath(broker.DefaultRuntimeRoot, env, inv)
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		rawPol, err := os.ReadFile(policyPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: read policy %s: %v\n", policyPath, err)
+			return 1
+		}
+		var pol broker.Policy
+		if err := json.Unmarshal(rawPol, &pol); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: parse policy %s: %v\n", policyPath, err)
+			return 1
+		}
+		if err := SanitizeBundle(inv.BundleDir, pol, inv.ContainerID); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: %v\n", err)
+			return 1
+		}
+	case "exec":
+		args = sanitizeExecCLIArgs(args)
+		if inv.ProcessFile != "" {
+			if err := SanitizeProcessFile(inv.ProcessFile); err != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: %v\n", err)
+				return 1
+			}
+		}
+	}
+
+	realRunc, err := locateHostRunc()
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: %v\n", err)
+		return 1
+	}
+	execArgs := append([]string{realRunc}, args...)
+	if err := syscall.Exec(realRunc, execArgs, env); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: exec %s: %v\n", realRunc, err)
+		return 1
+	}
+	return 0
+}
+
+func locateHostRunc() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("DEVBOX_HOST_RUNC")); override != "" {
+		if _, err := os.Stat(override); err == nil {
+			return override, nil
+		}
+	}
+	selfInfo, _ := os.Stat("/proc/self/exe")
+	candidates := []string{
+		"/usr/bin/runc",
+		"/usr/sbin/runc",
+		"/usr/local/sbin/runc",
+		"/usr/local/bin/runc",
+		"/sbin/runc",
+		"/bin/runc",
+	}
+	for _, c := range candidates {
+		fi, err := os.Stat(c)
+		if err != nil {
+			continue
+		}
+		if selfInfo != nil && os.SameFile(selfInfo, fi) {
+			continue
+		}
+		return c, nil
+	}
+	if p, err := exec.LookPath("runc"); err == nil {
+		if fi, sErr := os.Stat(p); sErr == nil && (selfInfo == nil || !os.SameFile(selfInfo, fi)) {
+			return p, nil
+		}
+	}
+	return "", errors.New("host runc binary not found")
+}
+
+// SanitizeBundle reads <bundleDir>/config.json, enforces all namespace,
+// capability, seccomp, cgroup, device, and mount invariants, creates missing
+// GPU SONAME symlinks inside rootfs, and atomically writes config.json back.
+func SanitizeBundle(bundleDir string, pol broker.Policy, containerID string) error {
+	cfgPath := filepath.Join(bundleDir, "config.json")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", cfgPath, err)
+	}
+	var spec specs.Spec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return fmt.Errorf("parse %s: %w", cfgPath, err)
+	}
+	if err := SanitizeOCISpec(&spec, pol, containerID, "/proc", "/sys/fs/cgroup"); err != nil {
+		return err
+	}
+	if spec.Root != nil && spec.Root.Path != "" {
+		rootfs := spec.Root.Path
+		if !filepath.IsAbs(rootfs) {
+			rootfs = filepath.Join(bundleDir, rootfs)
+		}
+		ensureDriverSonameSymlinks(rootfs, spec.Mounts)
+	}
+	out, err := json.MarshalIndent(&spec, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal sanitized config.json: %w", err)
+	}
+	tmp := cfgPath + ".devbox.tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return fmt.Errorf("write %s: %w", tmp, err)
+	}
+	return os.Rename(tmp, cfgPath)
+}
+
+// SanitizeProcessFile clamps capabilities and sets NoNewPrivileges on a runc
+// exec --process JSON file so `docker exec --privileged` cannot escalate.
+func SanitizeProcessFile(processPath string) error {
+	raw, err := os.ReadFile(processPath)
+	if err != nil {
+		return fmt.Errorf("read process spec %s: %w", processPath, err)
+	}
+	var proc specs.Process
+	if err := json.Unmarshal(raw, &proc); err != nil {
+		return fmt.Errorf("parse process spec %s: %w", processPath, err)
+	}
+	sanitizeProcess(&proc)
+	out, err := json.Marshal(&proc)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(processPath, out, 0o600)
+}
+
+func sanitizeExecCLIArgs(args []string) []string {
+	out := make([]string, 0, len(args)+1)
+	hasNNP := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--no-new-privs" {
+			hasNNP = true
+			out = append(out, a)
+			continue
+		}
+		if a == "--cap" || a == "-c" {
+			if i+1 < len(args) {
+				capVal := normalizeCapName(args[i+1])
+				if slices.Contains(AllowedOCICapabilities, capVal) {
+					out = append(out, a, capVal)
+				}
+				i++
+				continue
+			}
+		}
+		if after, ok := strings.CutPrefix(a, "--cap="); ok {
+			capVal := normalizeCapName(after)
+			if slices.Contains(AllowedOCICapabilities, capVal) {
+				out = append(out, "--cap="+capVal)
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	if !hasNNP {
+		// Insert --no-new-privs right after "exec".
+		for idx, tok := range out {
+			if tok == "exec" {
+				out = slices.Insert(out, idx+1, "--no-new-privs")
+				break
+			}
+		}
+	}
+	return out
+}
+
+// SanitizeOCISpec enforces the Pod sandbox TCB invariants on an OCI runtime spec.
+func SanitizeOCISpec(spec *specs.Spec, pol broker.Policy, containerID, procRoot, cgroupRoot string) error {
+	if pol.DevboxPID <= 1 {
+		return fmt.Errorf("invalid DevboxPID %d in policy", pol.DevboxPID)
+	}
+	if strings.TrimSpace(pol.PodCgroup) == "" || pol.PodCgroup == "/" {
+		return fmt.Errorf("invalid PodCgroup %q in policy", pol.PodCgroup)
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	devboxProcDir := filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID))
+	if _, err := os.Stat(devboxProcDir); err != nil {
+		return fmt.Errorf("DevBox container process %d is not running: %w", pol.DevboxPID, err)
+	}
+
+	if spec.Process == nil {
+		spec.Process = &specs.Process{}
+	}
+	sanitizeProcess(spec.Process)
+
+	if spec.Linux == nil {
+		spec.Linux = &specs.Linux{}
+	}
+
+	// 1. Namespaces: redirect omitted (--net=host / --pid=host / --ipc=host /
+	// --uts=host) or non-Pod namespace paths to /proc/<devboxPid>/ns/*.
+	sanitizeNamespaces(spec.Linux, pol, procRoot, cgroupRoot)
+
+	// Enable unprivileged ping inside fresh network namespaces without CAP_NET_RAW.
+	if hasFreshNetworkNS(spec.Linux.Namespaces, pol) {
+		if spec.Linux.Sysctl == nil {
+			spec.Linux.Sysctl = map[string]string{}
+		}
+		if _, exists := spec.Linux.Sysctl["net.ipv4.ping_group_range"]; !exists {
+			spec.Linux.Sysctl["net.ipv4.ping_group_range"] = "0 2147483647"
+		}
+	}
+
+	// 2. Cgroup confinement: force into <podCgroup>/docker/<leaf>.
+	leaf := sanitizeCgroupLeaf(containerID)
+	spec.Linux.CgroupsPath = path.Join(pol.PodCgroup, "docker", leaf)
+
+	// 3. Devices & Device cgroup rules: allow only safe pseudo-devices + Pod GPUs.
+	sanitizeDevices(spec.Linux, pol.GPUDevices)
+
+	// 4. Mount source allowlist + read-only sysfs/cgroup enforcement.
+	if err := sanitizeMounts(spec, pol); err != nil {
+		return err
+	}
+
+	// 5. Seccomp, MaskedPaths, and ReadonlyPaths.
+	if spec.Linux.Seccomp == nil {
+		spec.Linux.Seccomp = DefaultRuntimeSeccomp()
+	}
+	spec.Linux.MaskedPaths = mergeUniqueStrings(spec.Linux.MaskedPaths, defaultMaskedPaths)
+	spec.Linux.ReadonlyPaths = mergeUniqueStrings(spec.Linux.ReadonlyPaths, defaultReadonlyPaths)
+
+	return nil
+}
+
+func sanitizeProcess(proc *specs.Process) {
+	proc.NoNewPrivileges = true
+	if strings.EqualFold(proc.ApparmorProfile, "unconfined") {
+		proc.ApparmorProfile = ""
+	}
+	if proc.Capabilities == nil {
+		base := slices.Clone(AllowedOCICapabilities)
+		proc.Capabilities = &specs.LinuxCapabilities{
+			Bounding:  slices.Clone(base),
+			Effective: slices.Clone(base),
+			Permitted: slices.Clone(base),
+		}
+		return
+	}
+	proc.Capabilities.Bounding = filterAllowedCaps(proc.Capabilities.Bounding)
+	proc.Capabilities.Effective = filterAllowedCaps(proc.Capabilities.Effective)
+	proc.Capabilities.Permitted = filterAllowedCaps(proc.Capabilities.Permitted)
+	proc.Capabilities.Inheritable = filterAllowedCaps(proc.Capabilities.Inheritable)
+	proc.Capabilities.Ambient = filterAllowedCaps(proc.Capabilities.Ambient)
+}
+
+func filterAllowedCaps(in []string) []string {
+	var out []string
+	for _, c := range in {
+		norm := normalizeCapName(c)
+		if slices.Contains(AllowedOCICapabilities, norm) && !slices.Contains(out, norm) {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func normalizeCapName(c string) string {
+	c = strings.ToUpper(strings.TrimSpace(c))
+	if c == "" {
+		return ""
+	}
+	if !strings.HasPrefix(c, "CAP_") {
+		return "CAP_" + c
+	}
+	return c
+}
+
+func sanitizeNamespaces(linuxSpec *specs.Linux, pol broker.Policy, procRoot, cgroupRoot string) {
+	byType := map[specs.LinuxNamespaceType]specs.LinuxNamespace{}
+	var order []specs.LinuxNamespaceType
+	for _, ns := range linuxSpec.Namespaces {
+		if ns.Type == specs.UserNamespace {
+			// hostUsers: true — strip nested user namespaces.
+			continue
+		}
+		if _, exists := byType[ns.Type]; !exists {
+			order = append(order, ns.Type)
+		}
+		byType[ns.Type] = ns
+	}
+
+	// mount and cgroup namespaces must ALWAYS be newly created for the inner container.
+	for _, mustFresh := range []specs.LinuxNamespaceType{specs.MountNamespace, specs.CgroupNamespace} {
+		if _, ok := byType[mustFresh]; !ok {
+			order = append(order, mustFresh)
+		}
+		byType[mustFresh] = specs.LinuxNamespace{Type: mustFresh, Path: ""}
+	}
+
+	// network, ipc, pid, uts: if omitted (--*=host) or pointing outside this Pod,
+	// redirect to /proc/<devboxPid>/ns/<name>.
+	redirectTypes := []struct {
+		nsType   specs.LinuxNamespaceType
+		procName string
+	}{
+		{specs.NetworkNamespace, "net"},
+		{specs.IPCNamespace, "ipc"},
+		{specs.PIDNamespace, "pid"},
+		{specs.UTSNamespace, "uts"},
+	}
+	for _, rt := range redirectTypes {
+		devboxNSPath := filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID), "ns", rt.procName)
+		cur, exists := byType[rt.nsType]
+		if !exists {
+			order = append(order, rt.nsType)
+			byType[rt.nsType] = specs.LinuxNamespace{Type: rt.nsType, Path: devboxNSPath}
+			continue
+		}
+		if cur.Path == "" {
+			// Fresh isolated namespace requested (e.g. default pid/ipc/uts or --net=none).
+			continue
+		}
+		if !isAllowedNamespacePath(cur.Path, rt.procName, pol, procRoot, cgroupRoot) {
+			cur.Path = devboxNSPath
+			byType[rt.nsType] = cur
+		}
+	}
+
+	rebuilt := make([]specs.LinuxNamespace, 0, len(order))
+	for _, t := range order {
+		rebuilt = append(rebuilt, byType[t])
+	}
+	linuxSpec.Namespaces = rebuilt
+}
+
+func isAllowedNamespacePath(nsPath, procName string, pol broker.Policy, procRoot, cgroupRoot string) bool {
+	cleaned := filepath.Clean(nsPath)
+	execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
+	if procName == "net" && hasPathPrefix(cleaned, execNetnsPrefix) {
+		return true
+	}
+	devboxNS := filepath.Clean(filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID), "ns", procName))
+	if cleaned == devboxNS {
+		return true
+	}
+	// Allow --net=container:<sibling> / --pid=container:<sibling> ONLY when the
+	// referenced PID belongs to the same PodCgroup.
+	procClean := filepath.Clean(procRoot)
+	if rel, ok := strings.CutPrefix(cleaned, procClean+"/"); ok {
+		parts := strings.Split(rel, "/")
+		if len(parts) == 3 && parts[1] == "ns" && parts[2] == procName {
+			if pid, err := strconv.Atoi(parts[0]); err == nil && pid > 1 {
+				if pidCg, _, cgErr := broker.ResolvePodCgroups(pid, cgroupRoot); cgErr == nil {
+					if hasPathPrefix(pidCg, pol.PodCgroup) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol broker.Policy) bool {
+	execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
+	for _, ns := range namespaces {
+		if ns.Type == specs.NetworkNamespace {
+			return ns.Path == "" || hasPathPrefix(filepath.Clean(ns.Path), execNetnsPrefix)
+		}
+	}
+	return false
+}
+
+func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []broker.GPUDevice) {
+	allowedGPU := map[[2]int64]broker.GPUDevice{}
+	for _, g := range gpuDevs {
+		allowedGPU[[2]int64{g.Major, g.Minor}] = g
+	}
+
+	var keptDevs []specs.LinuxDevice
+	for _, d := range linuxSpec.Devices {
+		if d.Type != "c" {
+			continue
+		}
+		key := [2]int64{d.Major, d.Minor}
+		if safeCharDevices[key] {
+			keptDevs = append(keptDevs, d)
+			continue
+		}
+		if g, ok := allowedGPU[key]; ok {
+			d.Path = g.Path
+			keptDevs = append(keptDevs, d)
+		}
+	}
+	linuxSpec.Devices = keptDevs
+
+	if linuxSpec.Resources == nil {
+		linuxSpec.Resources = &specs.LinuxResources{}
+	}
+	rules := []specs.LinuxDeviceCgroup{
+		{Allow: false, Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(3), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(5), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(7), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(8), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(9), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(0), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(1), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(2), Access: "rwm"},
+		{Allow: true, Type: "c", Major: int64Ptr(136), Access: "rwm"}, // /dev/pts/*
+	}
+	for _, g := range gpuDevs {
+		rules = append(rules, specs.LinuxDeviceCgroup{
+			Allow:  true,
+			Type:   "c",
+			Major:  int64Ptr(g.Major),
+			Minor:  int64Ptr(g.Minor),
+			Access: "rwm",
+		})
+	}
+	linuxSpec.Resources.Devices = rules
+}
+
+func sanitizeMounts(spec *specs.Spec, pol broker.Policy) error {
+	allowedDrivers := map[string]struct{}{}
+	for _, dm := range pol.DriverMounts {
+		allowedDrivers[filepath.Clean(dm.HostPath)] = struct{}{}
+	}
+
+	for i := range spec.Mounts {
+		m := &spec.Mounts[i]
+		isBind := m.Type == "bind" || slices.Contains(m.Options, "bind") || slices.Contains(m.Options, "rbind")
+		if !isBind {
+			switch m.Type {
+			case "proc", "tmpfs", "devpts", "mqueue", "overlay":
+				continue
+			case "sysfs", "cgroup", "cgroup2":
+				m.Options = ensureReadOnlyMountOpts(m.Options)
+				continue
+			default:
+				return fmt.Errorf("forbidden mount type %q at %q", m.Type, m.Destination)
+			}
+		}
+
+		src := filepath.Clean(m.Source)
+		switch {
+		case pol.PrivateDir != "" && hasPathPrefix(src, filepath.Clean(pol.PrivateDir)):
+			// openat2-staged bind mount or per-Pod exec dir.
+		case pol.DataDir != "" && hasPathPrefix(src, filepath.Clean(pol.DataDir)):
+			// per-Pod dockerd container files (resolv.conf, hosts, volumes, buildkit).
+		case hasPathPrefix(src, "/var/lib/containerd") || hasPathPrefix(src, "/run/containerd"):
+			// containerd / BuildKit snapshot mounts.
+		case isAllowedDriverSource(src, allowedDrivers):
+			m.Options = ensureReadOnlyMountOpts(m.Options)
+		default:
+			return fmt.Errorf("forbidden host bind mount source %q for destination %q", m.Source, m.Destination)
+		}
+	}
+	return nil
+}
+
+func isAllowedDriverSource(cleanedSrc string, allowed map[string]struct{}) bool {
+	_, ok := allowed[cleanedSrc]
+	return ok
+}
+
+func ensureReadOnlyMountOpts(opts []string) []string {
+	var out []string
+	for _, o := range opts {
+		if o == "rw" {
+			continue
+		}
+		out = append(out, o)
+	}
+	if !slices.Contains(out, "ro") {
+		out = append(out, "ro")
+	}
+	return out
+}
+
+func sanitizeCgroupLeaf(containerID string) string {
+	var b strings.Builder
+	for _, r := range containerID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "ctr"
+	}
+	return b.String()
+}
+
+func hasPathPrefix(target, prefix string) bool {
+	if prefix == "" || prefix == "." || prefix == "/" {
+		return false
+	}
+	return target == prefix || strings.HasPrefix(target, prefix+string(filepath.Separator))
+}
+
+func mergeUniqueStrings(existing, required []string) []string {
+	out := slices.Clone(existing)
+	for _, r := range required {
+		if !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func int64Ptr(v int64) *int64 { return &v }
+
+// ensureDriverSonameSymlinks creates standard SONAME symlinks (e.g.
+// libcuda.so.1 -> libcuda.so.550.90.07 and libcuda.so -> libcuda.so.1) inside
+// rootfs when versioned NVIDIA driver libraries are bind-mounted, confined via
+// openat2(RESOLVE_IN_ROOT) so symlinks can never escape rootfs.
+func ensureDriverSonameSymlinks(rootfs string, mounts []specs.Mount) {
+	for _, m := range mounts {
+		dst := path.Clean(m.Destination)
+		base := path.Base(dst)
+		matches := versionedSoRe.FindStringSubmatch(base)
+		if len(matches) != 4 {
+			continue
+		}
+		stem := matches[1] // e.g. "libcuda.so"
+		soname := stem + ".1"
+		parentRel := strings.TrimPrefix(path.Dir(dst), "/")
+		createMissingSymlinksInRootfs(rootfs, parentRel, [][2]string{
+			{soname, base},
+			{stem, soname},
+		})
+	}
+}

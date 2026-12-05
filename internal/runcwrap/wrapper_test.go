@@ -1,0 +1,236 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runcwrap
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+
+	"github.com/scclabs/docker-broker/internal/broker"
+)
+
+func TestParseRuncArgsAndResolvePolicyPath(t *testing.T) {
+	t.Parallel()
+
+	inv := ParseRuncArgs([]string{
+		"--root", "/run/containerd/runc/devbox-pod-123",
+		"--log", "/tmp/runc.log",
+		"--log-format", "json",
+		"create",
+		"--bundle", "/run/bundle-1",
+		"--pid-file", "/run/init.pid",
+		"cid-abc",
+	})
+	if inv.Subcommand != "create" || inv.BundleDir != "/run/bundle-1" || inv.ContainerID != "cid-abc" {
+		t.Fatalf("unexpected ParsedInvocation: %+v", inv)
+	}
+
+	p1, err := ResolvePolicyPath("/run/devbox-docker", []string{"CONTAINERD_NAMESPACE=devbox-pod-123"}, inv)
+	if err != nil || p1 != "/run/devbox-docker/pod-123/private/policy.json" {
+		t.Fatalf("ResolvePolicyPath(env) = (%q, %v)", p1, err)
+	}
+
+	p2, err := ResolvePolicyPath("/run/devbox-docker", nil, inv)
+	if err != nil || p2 != "/run/devbox-docker/pod-123/private/policy.json" {
+		t.Fatalf("ResolvePolicyPath(--root fallback) = (%q, %v)", p2, err)
+	}
+}
+
+func TestSanitizeOCISpecLocksDownHostEscapes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	privateDir := filepath.Join(dir, "run", "pod-1", "private")
+	dataDir := filepath.Join(dir, "data", "pod-1")
+	rootfs := filepath.Join(dir, "bundle", "rootfs")
+	if err := os.MkdirAll(filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := broker.Policy{
+		PodKey:      "pod-1",
+		DevboxPID:   5678,
+		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
+		PrivateDir:  privateDir,
+		BindsDir:    filepath.Join(privateDir, "binds"),
+		DataDir:     dataDir,
+		GPUDevices: []broker.GPUDevice{
+			{HostPath: "/dev/nvidia2", Path: "/dev/nvidia0", Major: 195, Minor: 2, IsPrimaryCard: true},
+		},
+		DriverMounts: []broker.DriverMount{
+			{
+				HostPath:      "/usr/lib/x86_64-linux-gnu/libcuda.so.550.90.07",
+				ContainerPath: "/usr/lib/x86_64-linux-gnu/libcuda.so.550.90.07",
+			},
+		},
+	}
+
+	// Simulate an attacker spec produced by `--privileged --net=host --pid=host`:
+	// network and pid omitted, SYS_ADMIN present, seccomp nil, wildcard devices,
+	// rw sysfs, and GPU #0 (minor 0, NOT allocated!) + GPU #2 (minor 2, allocated).
+	spec := &specs.Spec{
+		Root: &specs.Root{Path: rootfs},
+		Process: &specs.Process{
+			NoNewPrivileges: false,
+			ApparmorProfile: "unconfined",
+			Capabilities: &specs.LinuxCapabilities{
+				Bounding:  []string{"CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_MKNOD", "CAP_CHOWN"},
+				Effective: []string{"CAP_SYS_ADMIN", "CAP_CHOWN"},
+				Permitted: []string{"CAP_SYS_ADMIN", "CAP_CHOWN"},
+			},
+		},
+		Mounts: []specs.Mount{
+			{Destination: "/proc", Type: "proc", Source: "proc"},
+			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: []string{"rw"}},
+			{
+				Destination: "/w",
+				Type:        "bind",
+				Source:      filepath.Join(privateDir, "binds", "abc123"),
+				Options:     []string{"rbind", "rw"},
+			},
+			{
+				Destination: "/usr/lib/x86_64-linux-gnu/libcuda.so.550.90.07",
+				Type:        "bind",
+				Source:      "/usr/lib/x86_64-linux-gnu/libcuda.so.550.90.07",
+				Options:     []string{"bind", "rw"},
+			},
+		},
+		Linux: &specs.Linux{
+			CgroupsPath: "/system.slice/escape",
+			// Omitted network & pid (--net=host --pid=host), host /proc/1/ns/ipc, fresh uts.
+			Namespaces: []specs.LinuxNamespace{
+				{Type: specs.IPCNamespace, Path: "/proc/1/ns/ipc"},
+				{Type: specs.UTSNamespace, Path: ""},
+				{Type: specs.UserNamespace, Path: ""},
+			},
+			Devices: []specs.LinuxDevice{
+				{Path: "/dev/null", Type: "c", Major: 1, Minor: 3},
+				{Path: "/dev/sda", Type: "b", Major: 8, Minor: 0},
+				{Path: "/dev/nvidia0", Type: "c", Major: 195, Minor: 0}, // unauthorized GPU #0!
+				{Path: "/dev/nvidia2", Type: "c", Major: 195, Minor: 2}, // authorized GPU #2!
+			},
+		},
+	}
+
+	if err := SanitizeOCISpec(spec, pol, "inner-ctr-99", fakeProc, filepath.Join(dir, "cgroup")); err != nil {
+		t.Fatalf("SanitizeOCISpec() error = %v", err)
+	}
+	ensureDriverSonameSymlinks(rootfs, spec.Mounts)
+
+	// 1. Capabilities & NoNewPrivileges & Seccomp.
+	if !spec.Process.NoNewPrivileges {
+		t.Fatal("NoNewPrivileges must be forced true")
+	}
+	if slices.Contains(spec.Process.Capabilities.Bounding, "CAP_SYS_ADMIN") ||
+		slices.Contains(spec.Process.Capabilities.Bounding, "CAP_NET_ADMIN") ||
+		slices.Contains(spec.Process.Capabilities.Bounding, "CAP_MKNOD") {
+		t.Fatalf("dangerous capabilities leaked: %+v", spec.Process.Capabilities)
+	}
+	if !slices.Contains(spec.Process.Capabilities.Bounding, "CAP_CHOWN") {
+		t.Fatalf("expected CAP_CHOWN preserved: %+v", spec.Process.Capabilities)
+	}
+	if spec.Linux.Seccomp == nil {
+		t.Fatal("Seccomp must be populated when nil")
+	}
+	if !slices.Contains(spec.Linux.MaskedPaths, "/proc/kcore") || !slices.Contains(spec.Linux.ReadonlyPaths, "/proc/sys") {
+		t.Fatalf("MaskedPaths/ReadonlyPaths missing: masked=%v ro=%v", spec.Linux.MaskedPaths, spec.Linux.ReadonlyPaths)
+	}
+
+	// 2. Namespaces: network, pid, ipc redirected to DevBox PID 5678; uts stays fresh (""); userns stripped.
+	nsMap := map[specs.LinuxNamespaceType]string{}
+	for _, ns := range spec.Linux.Namespaces {
+		if ns.Type == specs.UserNamespace {
+			t.Fatal("UserNamespace should have been stripped under hostUsers: true")
+		}
+		nsMap[ns.Type] = ns.Path
+	}
+	wantDevboxNS := func(name string) string {
+		return filepath.Join(fakeProc, "5678", "ns", name)
+	}
+	if nsMap[specs.NetworkNamespace] != wantDevboxNS("net") {
+		t.Fatalf("network ns = %q, want %q", nsMap[specs.NetworkNamespace], wantDevboxNS("net"))
+	}
+	if nsMap[specs.PIDNamespace] != wantDevboxNS("pid") {
+		t.Fatalf("pid ns = %q, want %q", nsMap[specs.PIDNamespace], wantDevboxNS("pid"))
+	}
+	if nsMap[specs.IPCNamespace] != wantDevboxNS("ipc") {
+		t.Fatalf("ipc ns = %q, want %q", nsMap[specs.IPCNamespace], wantDevboxNS("ipc"))
+	}
+	if nsMap[specs.UTSNamespace] != "" {
+		t.Fatalf("uts ns = %q, want empty (fresh isolated UTS)", nsMap[specs.UTSNamespace])
+	}
+
+	// 3. Cgroup confinement.
+	if spec.Linux.CgroupsPath != "/kubepods.slice/kubepods-pod1.slice/docker/inner-ctr-99" {
+		t.Fatalf("CgroupsPath = %q", spec.Linux.CgroupsPath)
+	}
+
+	// 4. Devices filtered: /dev/sda and unauthorized GPU #0 (minor 0) dropped; GPU #2 mapped to /dev/nvidia0.
+	if len(spec.Linux.Devices) != 2 {
+		t.Fatalf("Devices = %+v, want [/dev/null, /dev/nvidia0(minor=2)]", spec.Linux.Devices)
+	}
+	if spec.Linux.Devices[1].Minor != 2 || spec.Linux.Devices[1].Path != "/dev/nvidia0" {
+		t.Fatalf("GPU device = %+v, want Minor=2 at /dev/nvidia0", spec.Linux.Devices[1])
+	}
+
+	// 5. sysfs & driver mount forced read-only; SONAME symlinks created.
+	if !slices.Contains(spec.Mounts[1].Options, "ro") || !slices.Contains(spec.Mounts[3].Options, "ro") {
+		t.Fatalf("expected sysfs and driver mounts forced ro: %+v", spec.Mounts)
+	}
+	target1, err := os.Readlink(filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "libcuda.so.1"))
+	if err != nil || target1 != "libcuda.so.550.90.07" {
+		t.Fatalf("libcuda.so.1 symlink = (%q, %v), want libcuda.so.550.90.07", target1, err)
+	}
+
+	// 6. Unauthorized host bind mount (/etc/shadow) must fail closed!
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Destination: "/leak",
+		Type:        "bind",
+		Source:      "/etc/shadow",
+		Options:     []string{"bind", "ro"},
+	})
+	err = SanitizeOCISpec(spec, pol, "inner-ctr-99", fakeProc, filepath.Join(dir, "cgroup"))
+	if err == nil || !strings.Contains(err.Error(), "forbidden host bind mount source") {
+		t.Fatalf("expected /etc/shadow host bind to fail closed, got %v", err)
+	}
+}
+
+func TestSanitizeExecArgsStripsPrivilegedCaps(t *testing.T) {
+	t.Parallel()
+
+	got := sanitizeExecCLIArgs([]string{"--root", "/r", "exec", "--cap", "CAP_SYS_ADMIN", "--cap=CHOWN", "cid", "sh"})
+	if !slices.Contains(got, "--no-new-privs") {
+		t.Fatalf("expected --no-new-privs injected: %v", got)
+	}
+	for _, tok := range got {
+		if strings.Contains(tok, "SYS_ADMIN") {
+			t.Fatalf("SYS_ADMIN was not stripped from exec args: %v", got)
+		}
+	}
+	if !slices.Contains(got, "--cap=CAP_CHOWN") {
+		t.Fatalf("expected CAP_CHOWN kept: %v", got)
+	}
+}

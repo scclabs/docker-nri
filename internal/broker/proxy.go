@@ -1,0 +1,847 @@
+/*
+Copyright 2026 scclabs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package broker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var apiVersionPrefixRe = regexp.MustCompile(`^/v[0-9]+\.[0-9]+(/|$)`)
+
+// BaselineAllowedCapNames lists the Linux capabilities allowed inside inner
+// containers (matching PSA baseline without CAP_SYS_ADMIN, CAP_NET_ADMIN, or CAP_MKNOD).
+var BaselineAllowedCapNames = []string{
+	"AUDIT_WRITE",
+	"CHOWN",
+	"DAC_OVERRIDE",
+	"FOWNER",
+	"FSETID",
+	"KILL",
+	"NET_BIND_SERVICE",
+	"SETFCAP",
+	"SETGID",
+	"SETPCAP",
+	"SETUID",
+	"SYS_CHROOT",
+}
+
+// StageBindFunc stages a container-relative bind source path onto the host.
+type StageBindFunc func(devboxPID int, containerMountPath, bindsDir, rawSrc string) (bindKey, stagedHostPath string, newlyMounted bool, err error)
+
+// PodProxy serves the guest docker.sock for a single DevBox Pod, holding early
+// connections until per-Pod dockerd is ready, enforcing storage quotas and API
+// blocklists, rewriting POST /containers/create, and refcounting staged binds.
+type PodProxy struct {
+	mu     sync.Mutex
+	policy Policy
+
+	daemonSock    string
+	guestSock     string
+	listener      net.Listener
+	server        *http.Server
+	reverseProxy  *httputil.ReverseProxy
+	daemonClient  *http.Client
+	readyCh       chan struct{}
+	readyOnce     sync.Once
+	closedCh      chan struct{}
+	closeOnce     sync.Once
+	readyTimeout  time.Duration
+	Logf          func(format string, args ...any)
+	StageBindFn   StageBindFunc
+	UnmountBindFn func(stagePath string) error
+	MeasureFn     func(policy Policy) int64
+
+	// Cached storage usage (2s TTL, invalidated on write endpoints).
+	usageCachedAt time.Time
+	usageBytes    int64
+
+	// Staged bind reference tracking.
+	stagedPaths    map[string]string   // bindKey -> stagedHostPath
+	pendingCounts  map[string]int      // bindKey -> in-flight create requests
+	containerBinds map[string][]string // containerID -> []bindKey
+}
+
+// NewPodProxy initializes a per-Pod ReverseProxy targeting daemonSock.
+func NewPodProxy(policy Policy, guestSock, daemonSock string) *PodProxy {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", daemonSock)
+		},
+		DisableCompression: true,
+	}
+	targetURL, _ := url.Parse("http://docker")
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	rp.Transport = transport
+	rp.FlushInterval = -1
+
+	p := &PodProxy{
+		policy:         policy,
+		daemonSock:     daemonSock,
+		guestSock:      guestSock,
+		reverseProxy:   rp,
+		daemonClient:   &http.Client{Transport: transport, Timeout: 5 * time.Second},
+		readyCh:        make(chan struct{}),
+		closedCh:       make(chan struct{}),
+		readyTimeout:   35 * time.Second,
+		StageBindFn:    StageContainerBind,
+		UnmountBindFn:  UnmountStagedBind,
+		stagedPaths:    map[string]string{},
+		pendingCounts:  map[string]int{},
+		containerBinds: map[string][]string{},
+	}
+	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-broker upstream error: %v", err))
+	}
+	return p
+}
+
+// ListenAndServeGuestSocket binds guestSock (without unlink-on-close so rolling
+// DaemonSet updates never delete a replacement pod's newly bound socket) and
+// starts serving HTTP requests immediately.
+func (p *PodProxy) ListenAndServeGuestSocket() error {
+	_ = os.Remove(p.guestSock)
+	ln, err := net.Listen("unix", p.guestSock)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", p.guestSock, err)
+	}
+	if uln, ok := ln.(*net.UnixListener); ok {
+		uln.SetUnlinkOnClose(false)
+	}
+	if err := os.Chmod(p.guestSock, 0o666); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("chmod %s: %w", p.guestSock, err)
+	}
+	p.mu.Lock()
+	p.listener = ln
+	p.server = &http.Server{
+		Handler:           p,
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	srv := p.server
+	p.mu.Unlock()
+
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			p.logf("Guest socket server exited pod=%s err=%v", p.policy.PodKey, serveErr)
+		}
+	}()
+	return nil
+}
+
+// UpdatePolicy updates the runtime policy (e.g. once StartContainer resolves
+// DevboxPID, PodCgroup, and GPU whitelist).
+func (p *PodProxy) UpdatePolicy(pol Policy) {
+	p.mu.Lock()
+	p.policy = pol
+	p.mu.Unlock()
+}
+
+// PolicySnapshot returns a copy of the current Pod policy.
+func (p *PodProxy) PolicySnapshot() Policy {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.policy
+}
+
+// MarkReady signals that per-Pod dockerd is listening on daemon.sock.
+func (p *PodProxy) MarkReady() {
+	p.readyOnce.Do(func() {
+		close(p.readyCh)
+	})
+}
+
+// WaitUntilDaemonReady polls GET /_ping on daemon.sock until 200 OK or close.
+func (p *PodProxy) WaitUntilDaemonReady() {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.closedCh:
+			return
+		case <-p.readyCh:
+			return
+		case <-ticker.C:
+			req, err := http.NewRequest(http.MethodGet, "http://docker/_ping", nil)
+			if err != nil {
+				continue
+			}
+			resp, err := p.daemonClient.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					p.MarkReady()
+					return
+				}
+			}
+		}
+	}
+}
+
+// CloseListener stops accepting requests without unlinking guestSock (used on
+// DaemonSet graceful shutdown so live DevBoxes seamlessly reconnect to the new pod).
+func (p *PodProxy) CloseListener() {
+	p.closeOnce.Do(func() {
+		close(p.closedCh)
+	})
+	p.mu.Lock()
+	srv := p.server
+	ln := p.listener
+	p.mu.Unlock()
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	} else if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+func (p *PodProxy) logf(format string, args ...any) {
+	if p.Logf != nil {
+		p.Logf(format, args...)
+	}
+}
+
+// ServeHTTP enforces endpoint restrictions, storage quotas, and container
+// creation rewrites before streaming to per-Pod dockerd.
+func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	normPath := stripAPIVersion(r.URL.Path)
+
+	if isBlockedEndpoint(normPath) {
+		writeDockerError(w, http.StatusForbidden,
+			fmt.Sprintf("docker-broker: endpoint %q is disabled in Pod sandbox mode", normPath))
+		return
+	}
+
+	if !p.waitReady(r.Context()) {
+		writeDockerError(w, http.StatusServiceUnavailable,
+			"docker-broker: per-Pod dockerd is still starting or unavailable")
+		return
+	}
+
+	if isStorageWriteEndpoint(r.Method, normPath) {
+		if exceeded, used, limit := p.checkQuotaExceeded(); exceeded {
+			writeDockerError(w, http.StatusInsufficientStorage, fmt.Sprintf(
+				"docker-broker: Docker storage quota exceeded (%d MiB / %d MiB); run 'docker system prune -af' to reclaim space",
+				used/(1<<20), limit/(1<<20)))
+			return
+		}
+		defer p.invalidateUsageCache()
+	}
+
+	if r.Method == http.MethodPost && normPath == "/containers/create" {
+		p.handleContainerCreate(w, r)
+		return
+	}
+
+	p.reverseProxy.ServeHTTP(w, r)
+
+	if isContainerRemovalEndpoint(r.Method, normPath) {
+		go p.reconcileStagedBinds()
+	}
+}
+
+func (p *PodProxy) waitReady(ctx context.Context) bool {
+	select {
+	case <-p.readyCh:
+		return true
+	default:
+	}
+	timer := time.NewTimer(p.readyTimeout)
+	defer timer.Stop()
+	select {
+	case <-p.readyCh:
+		return true
+	case <-p.closedCh:
+		return false
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func stripAPIVersion(rawPath string) string {
+	cleaned := path.Clean("/" + strings.TrimPrefix(rawPath, "/"))
+	if loc := apiVersionPrefixRe.FindStringIndex(cleaned); loc != nil {
+		rest := cleaned[loc[1]:]
+		if !strings.HasPrefix(rest, "/") {
+			rest = "/" + rest
+		}
+		return path.Clean(rest)
+	}
+	return cleaned
+}
+
+func isBlockedEndpoint(normPath string) bool {
+	for _, blocked := range []string{"/plugins", "/swarm", "/nodes", "/services", "/secrets", "/configs"} {
+		if normPath == blocked || strings.HasPrefix(normPath, blocked+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isStorageWriteEndpoint(method, normPath string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	switch normPath {
+	case "/images/create", "/images/load", "/build", "/containers/create", "/commit", "/volumes/create":
+		return true
+	default:
+		return false
+	}
+}
+
+func isContainerRemovalEndpoint(method, normPath string) bool {
+	if method == http.MethodDelete && strings.HasPrefix(normPath, "/containers/") {
+		return true
+	}
+	if method == http.MethodPost && normPath == "/containers/prune" {
+		return true
+	}
+	return false
+}
+
+func (p *PodProxy) checkQuotaExceeded() (bool, int64, int64) {
+	p.mu.Lock()
+	pol := p.policy
+	measureFn := p.MeasureFn
+	cachedAt := p.usageCachedAt
+	cachedBytes := p.usageBytes
+	p.mu.Unlock()
+
+	if pol.StorageLimitBytes <= 0 || measureFn == nil {
+		return false, 0, pol.StorageLimitBytes
+	}
+	now := time.Now()
+	if now.Sub(cachedAt) > 2*time.Second {
+		cachedBytes = measureFn(pol)
+		p.mu.Lock()
+		p.usageBytes = cachedBytes
+		p.usageCachedAt = now
+		p.mu.Unlock()
+	}
+	return cachedBytes >= pol.StorageLimitBytes, cachedBytes, pol.StorageLimitBytes
+}
+
+func (p *PodProxy) invalidateUsageCache() {
+	p.mu.Lock()
+	p.usageCachedAt = time.Time{}
+	p.mu.Unlock()
+}
+
+func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
+	const maxCreateBody = 16 << 20 // 16 MiB
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBody))
+	_ = r.Body.Close()
+	if err != nil {
+		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("read create payload: %v", err))
+		return
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("invalid container create JSON: %v", err))
+		return
+	}
+
+	pol := p.PolicySnapshot()
+	rewritten, stagedKeys, statusCode, err := p.rewriteContainerCreate(pol, payload)
+	if err != nil {
+		p.releasePendingBinds(stagedKeys, "")
+		writeDockerError(w, statusCode, err.Error())
+		return
+	}
+
+	newBody, err := json.Marshal(rewritten)
+	if err != nil {
+		p.releasePendingBinds(stagedKeys, "")
+		writeDockerError(w, http.StatusInternalServerError, fmt.Sprintf("marshal rewritten payload: %v", err))
+		return
+	}
+
+	r.Body = io.NopCloser(bytes.NewReader(newBody))
+	r.ContentLength = int64(len(newBody))
+	r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
+
+	rec := &statusCaptureWriter{ResponseWriter: w, buf: &bytes.Buffer{}}
+	p.reverseProxy.ServeHTTP(rec, r)
+
+	var createdID string
+	if rec.status >= 200 && rec.status < 300 {
+		var respObj struct {
+			ID string `json:"Id"`
+		}
+		if json.Unmarshal(rec.buf.Bytes(), &respObj) == nil {
+			createdID = strings.TrimSpace(respObj.ID)
+		}
+	}
+	p.releasePendingBinds(stagedKeys, createdID)
+}
+
+func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (map[string]any, []string, int, error) {
+	hc, _ := payload["HostConfig"].(map[string]any)
+	if hc == nil {
+		hc = map[string]any{}
+	}
+	payload["HostConfig"] = hc
+
+	// 1. Strip privileged / host-escape knobs at the API boundary (devbox-runc
+	// enforces the identical invariants again on OCI config.json).
+	hc["Privileged"] = false
+	delete(hc, "SecurityOpt")
+	delete(hc, "CgroupParent")
+	delete(hc, "UsernsMode")
+	delete(hc, "Devices")
+	hc["CgroupnsMode"] = "private"
+	hc["Runtime"] = "devbox-runc"
+	sanitizeCapAdd(hc)
+
+	var stagedKeys []string
+	stageOne := func(rawSrc string) (string, error) {
+		key, hostPath, err := p.acquireStagedBind(pol, rawSrc)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Contains(stagedKeys, key) {
+			stagedKeys = append(stagedKeys, key)
+		}
+		return hostPath, nil
+	}
+
+	// 2. Rewrite HostConfig.Binds.
+	var rewrittenBinds []string
+	mountedDestinations := map[string]struct{}{}
+	if rawBinds, ok := hc["Binds"].([]any); ok {
+		for _, item := range rawBinds {
+			specStr, ok := item.(string)
+			if !ok {
+				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-broker: HostConfig.Binds entry must be string")
+			}
+			newSpec, dst, bErr := rewriteBindSpec(specStr, stageOne)
+			if bErr != nil {
+				return nil, stagedKeys, http.StatusBadRequest, bErr
+			}
+			if dst != "" {
+				mountedDestinations[path.Clean(dst)] = struct{}{}
+			}
+			rewrittenBinds = append(rewrittenBinds, newSpec)
+		}
+	}
+
+	// 3. Rewrite HostConfig.Mounts.
+	if rawMounts, ok := hc["Mounts"].([]any); ok {
+		for _, item := range rawMounts {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-broker: HostConfig.Mounts entry must be object")
+			}
+			mType, _ := m["Type"].(string)
+			mType = strings.ToLower(strings.TrimSpace(mType))
+			if mType == "" {
+				mType = "bind"
+			}
+			src, _ := m["Source"].(string)
+			target, _ := m["Target"].(string)
+			if target != "" {
+				mountedDestinations[path.Clean(target)] = struct{}{}
+			}
+			switch mType {
+			case "volume":
+				if err := validateVolumeName(src); err != nil {
+					return nil, stagedKeys, http.StatusBadRequest, err
+				}
+			case "tmpfs":
+				// Safe in-memory mount inside container MountNS.
+			case "bind":
+				if !strings.HasPrefix(src, "/") {
+					return nil, stagedKeys, http.StatusBadRequest,
+						fmt.Errorf("docker-broker: bind mount source %q must be an absolute path", src)
+				}
+				stagedPath, sErr := stageOne(src)
+				if sErr != nil {
+					return nil, stagedKeys, http.StatusBadRequest, sErr
+				}
+				m["Source"] = stagedPath
+				if bindOpts, ok := m["BindOptions"].(map[string]any); ok {
+					delete(bindOpts, "Propagation")
+				}
+			default:
+				return nil, stagedKeys, http.StatusBadRequest,
+					fmt.Errorf("docker-broker: unsupported mount type %q", mType)
+			}
+		}
+	}
+
+	// 4. Expand HostConfig.DeviceRequests (--gpus) from the Pod's GPU snapshot.
+	if rawReqs, ok := hc["DeviceRequests"].([]any); ok && len(rawReqs) > 0 {
+		gpuDevs, needGPU, gErr := resolveDeviceRequests(pol.GPUDevices, rawReqs)
+		if gErr != nil {
+			return nil, stagedKeys, http.StatusBadRequest, gErr
+		}
+		if needGPU {
+			devList := make([]map[string]any, 0, len(gpuDevs))
+			for _, d := range gpuDevs {
+				hostDev := d.HostPath
+				if hostDev == "" {
+					hostDev = d.Path
+				}
+				devList = append(devList, map[string]any{
+					"PathOnHost":        hostDev,
+					"PathInContainer":   d.Path,
+					"CgroupPermissions": "rwm",
+				})
+			}
+			hc["Devices"] = devList
+			for _, dm := range pol.DriverMounts {
+				cleanTarget := path.Clean(dm.ContainerPath)
+				if _, exists := mountedDestinations[cleanTarget]; exists {
+					continue
+				}
+				mountedDestinations[cleanTarget] = struct{}{}
+				rewrittenBinds = append(rewrittenBinds, dm.HostPath+":"+cleanTarget+":ro,nosuid,nodev")
+			}
+			injectVoidNvidiaEnv(payload)
+		}
+		delete(hc, "DeviceRequests")
+	}
+
+	if len(rewrittenBinds) > 0 {
+		hc["Binds"] = rewrittenBinds
+	} else {
+		delete(hc, "Binds")
+	}
+	return payload, stagedKeys, http.StatusOK, nil
+}
+
+func sanitizeCapAdd(hc map[string]any) {
+	rawCaps, ok := hc["CapAdd"].([]any)
+	if !ok || len(rawCaps) == 0 {
+		delete(hc, "CapAdd")
+		return
+	}
+	var kept []string
+	for _, item := range rawCaps {
+		c, ok := item.(string)
+		if !ok {
+			continue
+		}
+		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(c)), "CAP_")
+		if slices.Contains(BaselineAllowedCapNames, norm) {
+			kept = append(kept, norm)
+		}
+	}
+	if len(kept) > 0 {
+		hc["CapAdd"] = kept
+	} else {
+		delete(hc, "CapAdd")
+	}
+}
+
+func rewriteBindSpec(specStr string, stageOne func(string) (string, error)) (string, string, error) {
+	src, rest, hasColon := strings.Cut(specStr, ":")
+	if !hasColon {
+		// Anonymous target path (e.g. "/data").
+		return specStr, specStr, nil
+	}
+	dst, opts, hasOpts := strings.Cut(rest, ":")
+	if !strings.HasPrefix(dst, "/") {
+		return "", "", fmt.Errorf("docker-broker: bind destination %q must be an absolute path", dst)
+	}
+	if !strings.HasPrefix(src, "/") {
+		if err := validateVolumeName(src); err != nil {
+			return "", "", err
+		}
+		return specStr, dst, nil
+	}
+	stagedSrc, err := stageOne(src)
+	if err != nil {
+		return "", "", err
+	}
+	if !hasOpts {
+		return stagedSrc + ":" + dst, dst, nil
+	}
+	cleanOpts := sanitizeBindOpts(opts)
+	if cleanOpts == "" {
+		return stagedSrc + ":" + dst, dst, nil
+	}
+	return stagedSrc + ":" + dst + ":" + cleanOpts, dst, nil
+}
+
+func validateVolumeName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	if name == "." || name == ".." || strings.Contains(name, "/") || strings.Contains(name, `\`) {
+		return fmt.Errorf("docker-broker: invalid volume name %q", name)
+	}
+	return nil
+}
+
+func sanitizeBindOpts(opts string) string {
+	var kept []string
+	for tok := range strings.SplitSeq(opts, ",") {
+		tok = strings.TrimSpace(tok)
+		switch tok {
+		case "ro", "rw", "z", "Z", "nocopy", " delegated", "cached", "consistent", "rprivate", "private":
+			kept = append(kept, strings.TrimSpace(tok))
+		case "shared", "rshared", "slave", "rslave":
+			// Strip host propagation modes.
+		}
+	}
+	return strings.Join(kept, ",")
+}
+
+func resolveDeviceRequests(podGPUs []GPUDevice, rawReqs []any) ([]GPUDevice, bool, error) {
+	var merged []GPUDevice
+	seenPaths := map[string]struct{}{}
+	needGPU := false
+	for _, item := range rawReqs {
+		req, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if !isGPUDeviceRequest(req) {
+			continue
+		}
+		needGPU = true
+		count := 0
+		if cFloat, ok := req["Count"].(float64); ok {
+			count = int(cFloat)
+		}
+		var devIDs []string
+		if rawIDs, ok := req["DeviceIDs"].([]any); ok {
+			for _, idItem := range rawIDs {
+				if s, ok := idItem.(string); ok && strings.TrimSpace(s) != "" {
+					devIDs = append(devIDs, s)
+				}
+			}
+		}
+		selected, err := SelectGPUDevices(podGPUs, count, devIDs)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, false, errors.New("docker-broker: no NVIDIA GPUs are allocated to this Pod")
+			}
+			return nil, false, fmt.Errorf("docker-broker: requested GPU count/device exceeds Pod allocation (%d primary GPUs available)", countPrimaryGPUs(podGPUs))
+		}
+		for _, d := range selected {
+			if _, dup := seenPaths[d.Path]; !dup {
+				seenPaths[d.Path] = struct{}{}
+				merged = append(merged, d)
+			}
+		}
+	}
+	return merged, needGPU, nil
+}
+
+func countPrimaryGPUs(devs []GPUDevice) int {
+	n := 0
+	for _, d := range devs {
+		if d.IsPrimaryCard {
+			n++
+		}
+	}
+	return n
+}
+
+func isGPUDeviceRequest(req map[string]any) bool {
+	if drv, _ := req["Driver"].(string); strings.EqualFold(drv, "nvidia") {
+		return true
+	}
+	capsOuter, _ := req["Capabilities"].([]any)
+	for _, group := range capsOuter {
+		groupSlice, _ := group.([]any)
+		for _, capItem := range groupSlice {
+			s, _ := capItem.(string)
+			switch strings.ToLower(s) {
+			case "gpu", "nvidia", "compute", "utility":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func injectVoidNvidiaEnv(payload map[string]any) {
+	var envList []any
+	if existing, ok := payload["Env"].([]any); ok {
+		envList = existing
+	}
+	for _, item := range envList {
+		if s, ok := item.(string); ok && strings.HasPrefix(s, "NVIDIA_VISIBLE_DEVICES=") {
+			// Replace with void so nvidia entrypoint scripts do not expect host hook re-injection.
+			break
+		}
+	}
+	filtered := make([]any, 0, len(envList)+1)
+	for _, item := range envList {
+		s, ok := item.(string)
+		if ok && strings.HasPrefix(s, "NVIDIA_VISIBLE_DEVICES=") {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	filtered = append(filtered, "NVIDIA_VISIBLE_DEVICES=void")
+	payload["Env"] = filtered
+}
+
+func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	key, stagePath, _, err := p.StageBindFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, rawSrc)
+	if err != nil {
+		return "", "", fmt.Errorf("docker-broker: %w", err)
+	}
+	p.stagedPaths[key] = stagePath
+	p.pendingCounts[key]++
+	return key, stagePath, nil
+}
+
+func (p *PodProxy) releasePendingBinds(keys []string, createdContainerID string) {
+	if len(keys) == 0 {
+		return
+	}
+	var toUnmount []string
+	p.mu.Lock()
+	if createdContainerID != "" {
+		p.containerBinds[createdContainerID] = slices.Clone(keys)
+	}
+	for _, k := range keys {
+		p.pendingCounts[k]--
+		if p.pendingCounts[k] <= 0 {
+			delete(p.pendingCounts, k)
+		}
+		if createdContainerID == "" && !p.isBindReferencedLocked(k) {
+			if stagePath, ok := p.stagedPaths[k]; ok {
+				toUnmount = append(toUnmount, stagePath)
+				delete(p.stagedPaths, k)
+			}
+		}
+	}
+	unmountFn := p.UnmountBindFn
+	p.mu.Unlock()
+
+	for _, sp := range toUnmount {
+		_ = unmountFn(sp)
+	}
+}
+
+func (p *PodProxy) isBindReferencedLocked(key string) bool {
+	if p.pendingCounts[key] > 0 {
+		return true
+	}
+	for _, keys := range p.containerBinds {
+		if slices.Contains(keys, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PodProxy) reconcileStagedBinds() {
+	req, err := http.NewRequest(http.MethodGet, "http://docker/containers/json?all=1", nil)
+	if err != nil {
+		return
+	}
+	resp, err := p.daemonClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var list []struct {
+		ID string `json:"Id"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&list) != nil {
+		return
+	}
+	alive := make(map[string]struct{}, len(list))
+	for _, item := range list {
+		alive[item.ID] = struct{}{}
+	}
+
+	var toUnmount []string
+	p.mu.Lock()
+	for cid := range p.containerBinds {
+		if _, ok := alive[cid]; !ok {
+			delete(p.containerBinds, cid)
+		}
+	}
+	for key, stagePath := range p.stagedPaths {
+		if !p.isBindReferencedLocked(key) {
+			toUnmount = append(toUnmount, stagePath)
+			delete(p.stagedPaths, key)
+		}
+	}
+	unmountFn := p.UnmountBindFn
+	p.mu.Unlock()
+
+	for _, sp := range toUnmount {
+		_ = unmountFn(sp)
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+	buf    *bytes.Buffer
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.buf != nil && w.buf.Len() < 64*1024 {
+		_, _ = w.buf.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func writeDockerError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
+}
