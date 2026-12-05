@@ -181,6 +181,8 @@ type dockerDaemonConfig struct {
 	BIP                        string                   `json:"bip"`
 	DefaultAddressPools        []daemonAddressPool      `json:"default-address-pools"`
 	MTU                        int                      `json:"mtu,omitempty"`
+	RegistryMirrors            []string                 `json:"registry-mirrors,omitempty"`
+	InsecureRegistries         []string                 `json:"insecure-registries,omitempty"`
 	LogDriver                  string                   `json:"log-driver"`
 	LogOpts                    map[string]string        `json:"log-opts"`
 	LiveRestore                bool                     `json:"live-restore"`
@@ -240,11 +242,12 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		return fmt.Errorf("invalid devbox PID %d in policy", policy.DevboxPID)
 	}
 
-	// Snapshot the Pod's /etc/resolv.conf before switching namespaces.
+	// Snapshot the Pod's /etc/resolv.conf and host Docker Hub mirrors before switching namespaces.
 	resolvBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/resolv.conf", policy.DevboxPID))
 	if err != nil || len(bytes.TrimSpace(resolvBytes)) == 0 {
 		resolvBytes = []byte("nameserver 8.8.8.8\n")
 	}
+	mirrors := discoverHostDockerMirrors("/proc/1/root/etc/containerd/certs.d/docker.io/hosts.toml")
 	etcOvlDir := filepath.Join(policy.PrivateDir, "etc-ovl")
 	etcUpper := filepath.Join(etcOvlDir, "upper")
 	etcWork := filepath.Join(etcOvlDir, "work")
@@ -272,6 +275,7 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	if err := setnsByPath(fmt.Sprintf("/proc/%d/ns/net", policy.DevboxPID), unix.CLONE_NEWNET); err != nil {
 		return fmt.Errorf("join pod netns: %w", err)
 	}
+	_ = setnsByPath(fmt.Sprintf("/proc/%d/ns/uts", policy.DevboxPID), unix.CLONE_NEWUTS)
 
 	mtu := detectPrimaryMTU()
 
@@ -300,6 +304,7 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	_ = os.Remove(daemonSock)
 	_ = os.Remove(filepath.Join(policy.PrivateDir, "dockerd.pid"))
 
+	resolvedMirrors, insecureRegs := resolveReachableMirrors(mirrors)
 	cfg := dockerDaemonConfig{
 		Hosts:                      []string{"unix://" + daemonSock},
 		PIDFile:                    filepath.Join(policy.PrivateDir, "dockerd.pid"),
@@ -326,8 +331,10 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		DefaultAddressPools: []daemonAddressPool{
 			{Base: "198.19.0.0/16", Size: 24},
 		},
-		MTU:       mtu,
-		LogDriver: "json-file",
+		MTU:                mtu,
+		RegistryMirrors:    resolvedMirrors,
+		InsecureRegistries: insecureRegs,
+		LogDriver:          "json-file",
 		LogOpts: map[string]string{
 			"max-size": "50m",
 			"max-file": "3",
@@ -382,6 +389,53 @@ func detectPrimaryMTU() int {
 		}
 	}
 	return 1500
+}
+
+func discoverHostDockerMirrors(hostsTomlPath string) []string {
+	raw, err := os.ReadFile(hostsTomlPath)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		// Match containerd certs.d entries like: [host."https://mirror.example.com"]
+		if after, ok := strings.CutPrefix(line, `[host."`); ok {
+			if urlStr, ok2 := strings.CutSuffix(after, `"]`); ok2 {
+				out = append(out, strings.TrimSpace(urlStr))
+			}
+		}
+	}
+	return out
+}
+
+func resolveReachableMirrors(rawMirrors []string) (mirrors []string, insecure []string) {
+	addMirror := func(u string) {
+		if !slices.Contains(mirrors, u) {
+			mirrors = append(mirrors, u)
+		}
+		if hostPort, ok := strings.CutPrefix(u, "http://"); ok {
+			hostPort = strings.TrimSuffix(hostPort, "/")
+			if hostPort != "" && !slices.Contains(insecure, hostPort) {
+				insecure = append(insecure, hostPort)
+			}
+		}
+	}
+	for _, m := range rawMirrors {
+		if strings.Contains(m, "127.0.0.1:5000") || strings.Contains(m, "localhost:5000") {
+			if addrs, err := net.LookupHost("spegel-registry.spegel.svc.cluster.local"); err == nil && len(addrs) > 0 {
+				addMirror("http://" + net.JoinHostPort(addrs[0], "5000"))
+			}
+			continue
+		}
+		if strings.Contains(m, "127.0.0.1") || strings.Contains(m, "localhost") || strings.Contains(m, "registry-1.docker.io") {
+			continue
+		}
+		if strings.HasPrefix(m, "https://") || strings.HasPrefix(m, "http://") {
+			addMirror(m)
+		}
+	}
+	return mirrors, insecure
 }
 
 // TerminateProcess gracefully sends SIGTERM to pid and escalates to SIGKILL after timeout.

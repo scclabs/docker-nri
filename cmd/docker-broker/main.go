@@ -151,8 +151,8 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 		log.Printf("Failed to prepare shared runtime root %s: %v", runtimeRoot, err)
 		return 1
 	}
-	if err := os.MkdirAll(dataRoot, 0o700); err != nil {
-		log.Printf("Failed to create data root %s: %v", dataRoot, err)
+	if err := broker.EnsureSharedRuntimeRoot(dataRoot); err != nil {
+		log.Printf("Failed to prepare shared data root %s: %v", dataRoot, err)
 		return 1
 	}
 	log.Printf("Installed docker-broker bundle optDir=%s runtimeRoot=%s version=%s", optDir, runtimeRoot, version)

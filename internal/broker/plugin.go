@@ -34,10 +34,11 @@ import (
 )
 
 type podEntry struct {
-	mu      sync.Mutex
-	state   PodState
-	proxy   *PodProxy
-	started bool
+	mu       sync.Mutex
+	state    PodState
+	proxy    *PodProxy
+	spawning bool
+	started  bool
 }
 
 // Plugin implements the containerd NRI lifecycle callbacks and manages one
@@ -421,13 +422,13 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 	}
 
 	entry.mu.Lock()
-	if entry.started && entry.state.DockerdPID > 1 && ProcessAlive(entry.state.DockerdPID) {
+	if entry.spawning || (entry.started && entry.state.DockerdPID > 1 && ProcessAlive(entry.state.DockerdPID)) {
 		entry.mu.Unlock()
 		return nil
 	}
 	entry.state.Policy.DevboxPID = pid
 	entry.state.Policy.ContainerID = ctr.GetId()
-	entry.started = true
+	entry.spawning = true
 	entry.mu.Unlock()
 
 	// Spawn asynchronously so NRI callbacks always return well within <50ms.
@@ -436,6 +437,11 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 }
 
 func (p *Plugin) spawnForEntry(entry *podEntry) {
+	defer func() {
+		entry.mu.Lock()
+		entry.spawning = false
+		entry.mu.Unlock()
+	}()
 	entry.mu.Lock()
 	pol := entry.state.Policy
 	daemonSock := entry.state.DaemonSock
@@ -488,6 +494,7 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 
 	entry.mu.Lock()
 	entry.state.DockerdPID = dockerdPID
+	entry.started = true
 	_ = writeStateFiles(pol.PrivateDir, entry.state)
 	entry.mu.Unlock()
 
