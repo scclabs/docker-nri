@@ -45,6 +45,7 @@ RUN chmod 0755 /out/docker-broker /out/bundle/bin/* /out/bundle/client/bin/* /ou
 
 # Stage 4: Minimal static distroless runtime image.
 FROM gcr.io/distroless/static:nonroot
+LABEL org.opencontainers.image.source="https://github.com/scclabs/docker-broker"
 USER 0:0
 COPY --from=builder /out/docker-broker /docker-broker
 COPY --from=builder /out/bundle /bundle
