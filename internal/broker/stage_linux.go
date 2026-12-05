@@ -27,6 +27,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -149,13 +150,57 @@ func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
 
 // StageContainerBind resolves rawSrc strictly inside /proc/<devboxPID>/root via
 // openat2(RESOLVE_IN_ROOT) (creating missing leaf directories inside the
-// container root when needed) and bind-mounts the target onto a content-addressed
-// entry in bindsDir. Returns (bindKey, stagedHostPath, newlyMounted, error).
+// container root when needed) and clones the mount across mount namespaces onto
+// a content-addressed entry in bindsDir using setns + open_tree + move_mount.
 func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc string) (string, string, bool, error) {
 	cleaned, err := ValidateBindSourcePath(containerMountPath, rawSrc)
 	if err != nil {
 		return "", "", false, err
 	}
+
+	type stageResult struct {
+		bindKey   string
+		stagePath string
+		mounted   bool
+		err       error
+	}
+	resCh := make(chan stageResult, 1)
+
+	// Run on a dedicated locked OS thread that exits without UnlockOSThread so
+	// Go's runtime terminates the thread after CLONE_FS / temporary setns.
+	go func() {
+		runtime.LockOSThread()
+		key, sp, mounted, sErr := stageContainerBindOnLockedThread(devboxPID, containerMountPath, bindsDir, rawSrc, cleaned)
+		resCh <- stageResult{bindKey: key, stagePath: sp, mounted: mounted, err: sErr}
+	}()
+
+	res := <-resCh
+	return res.bindKey, res.stagePath, res.mounted, res.err
+}
+
+func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDir, rawSrc, cleaned string) (string, string, bool, error) {
+	if err := unix.Unshare(unix.CLONE_FS); err != nil {
+		return "", "", false, fmt.Errorf("unshare CLONE_FS: %w", err)
+	}
+	origMntFD, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", "", false, fmt.Errorf("open broker mntns: %w", err)
+	}
+	defer func() { _ = unix.Close(origMntFD) }()
+
+	ctrMntPath := fmt.Sprintf("/proc/%d/ns/mnt", devboxPID)
+	ctrMntFD, err := unix.Open(ctrMntPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", "", false, fmt.Errorf("open container mntns %s: %w", ctrMntPath, err)
+	}
+	defer func() { _ = unix.Close(ctrMntFD) }()
+
+	// Enter <devboxPID>'s MountNS so check_mnt() in fs/namespace.c permits
+	// open_tree(OPEN_TREE_CLONE) on any mount inside the DevBox container.
+	if err := unix.Setns(ctrMntFD, unix.CLONE_NEWNS); err != nil {
+		return "", "", false, fmt.Errorf("enter container mntns: %w", err)
+	}
+
 	ctrRoot := fmt.Sprintf("/proc/%d/root", devboxPID)
 	rootFD, err := unix.Open(ctrRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -174,8 +219,6 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 	if err != nil {
 		resolvedLink = cleaned
 	}
-	// Re-check resolved container-relative path so a symlink to /proc, /sys,
-	// /dev, or /run/devbox-docker inside the DevBox is also blocked.
 	ctrRootReal, rootLinkErr := os.Readlink(ctrRoot)
 	if rootLinkErr == nil && ctrRootReal != "/" {
 		if rel, ok := strings.CutPrefix(resolvedLink, ctrRootReal); ok {
@@ -196,6 +239,23 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 	if err != nil {
 		return "", "", false, fmt.Errorf("stat resolved bind source %q: %w", rawSrc, err)
 	}
+	isDir := fi.IsDir()
+
+	openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
+	if cleaned != "/" && cleaned != "/run" && (ctrRootReal == "" || resolvedLink != ctrRootReal) {
+		openTreeFlags |= uint(unix.AT_RECURSIVE)
+	}
+	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
+	if err != nil {
+		return "", "", false, fmt.Errorf("open_tree %q: %w", rawSrc, err)
+	}
+	defer func() { _ = unix.Close(treeFD) }()
+
+	// Switch back to broker MountNS to attach the detached anonymous mount FD
+	// onto /run/devbox-docker/<podKey>/private/binds/<hash>.
+	if err := unix.Setns(origMntFD, unix.CLONE_NEWNS); err != nil {
+		return "", "", false, fmt.Errorf("restore broker mntns: %w", err)
+	}
 
 	sum := sha256.Sum256([]byte(resolvedLink))
 	bindKey := hex.EncodeToString(sum[:12])
@@ -208,7 +268,7 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 	if err := os.MkdirAll(bindsDir, 0o700); err != nil {
 		return "", "", false, fmt.Errorf("mkdir binds dir: %w", err)
 	}
-	if fi.IsDir() {
+	if isDir {
 		if err := os.MkdirAll(stagePath, 0o755); err != nil {
 			return "", "", false, fmt.Errorf("mkdir stage target %s: %w", stagePath, err)
 		}
@@ -219,23 +279,6 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 		}
 		_ = f.Close()
 	}
-
-	// Clone the resolved mount from <devboxPID>'s MountNS via open_tree(OPEN_TREE_CLONE)
-	// + move_mount (mount(MS_BIND) returns EINVAL across distinct mount namespaces
-	// due to check_mnt() in fs/namespace.c). Avoid AT_RECURSIVE when binding "/" or
-	// "/run" inside the container root so /proc, /sys, /dev, and /run/devbox-docker
-	// submounts are never cloned into a mount loop; use AT_RECURSIVE for regular
-	// subtrees (e.g. /mnt) so nested PVC mounts like /mnt/gpfs remain visible.
-	openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
-	if cleaned != "/" && cleaned != "/run" && (ctrRootReal == "" || resolvedLink != ctrRootReal) {
-		openTreeFlags |= uint(unix.AT_RECURSIVE)
-	}
-	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
-	if err != nil {
-		_ = os.RemoveAll(stagePath)
-		return "", "", false, fmt.Errorf("open_tree %q: %w", rawSrc, err)
-	}
-	defer func() { _ = unix.Close(treeFD) }()
 
 	if err := unix.MoveMount(treeFD, "", unix.AT_FDCWD, stagePath, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
 		_ = os.RemoveAll(stagePath)
