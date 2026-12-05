@@ -457,6 +457,8 @@ func SanitizeOCISpec(spec *specs.Spec, pol broker.Policy, containerID, procRoot,
 	spec.Linux.MaskedPaths = mergeUniqueStrings(spec.Linux.MaskedPaths, defaultMaskedPaths)
 	if !hasGPU {
 		spec.Linux.MaskedPaths = mergeUniqueStrings(spec.Linux.MaskedPaths, []string{"/proc/driver/nvidia"})
+	} else {
+		spec.Linux.MaskedPaths = mergeUniqueStrings(spec.Linux.MaskedPaths, unallocatedNvidiaProcPaths(procRoot, pol.DriverMounts))
 	}
 	spec.Linux.ReadonlyPaths = mergeUniqueStrings(spec.Linux.ReadonlyPaths, defaultReadonlyPaths)
 
@@ -662,29 +664,17 @@ func injectDriverMounts(spec *specs.Spec, driverMounts []broker.DriverMount) {
 		return
 	}
 	existing := map[string]bool{}
-	hasProcNvidiaSubmount := false
 	for _, m := range spec.Mounts {
 		existing[path.Clean(m.Destination)] = true
 	}
 	for _, dm := range driverMounts {
 		dst := path.Clean(dm.ContainerPath)
-		if strings.HasPrefix(dst, "/proc/driver/nvidia/") {
-			hasProcNvidiaSubmount = true
+		// runc >= 1.2 checkProcSafety forbids spec.Mounts entries inside /proc/*;
+		// /proc/driver/nvidia is already provided by procfs and unallocated PCI
+		// BDF directories are masked via Linux.MaskedPaths instead.
+		if dst == "/proc" || strings.HasPrefix(dst, "/proc/") {
+			continue
 		}
-	}
-	// Shadow host /proc/driver/nvidia with a clean tmpfs before mounting only
-	// this Pod's allocated PCI BDF entries so other host GPUs are never visible.
-	if hasProcNvidiaSubmount && !existing["/proc/driver/nvidia"] {
-		spec.Mounts = append(spec.Mounts, specs.Mount{
-			Destination: "/proc/driver/nvidia",
-			Type:        "tmpfs",
-			Source:      "tmpfs",
-			Options:     []string{"nosuid", "noexec", "nodev", "mode=755"},
-		})
-		existing["/proc/driver/nvidia"] = true
-	}
-	for _, dm := range driverMounts {
-		dst := path.Clean(dm.ContainerPath)
 		if existing[dst] {
 			continue
 		}
@@ -697,6 +687,31 @@ func injectDriverMounts(spec *specs.Spec, driverMounts []broker.DriverMount) {
 			Options:     opts,
 		})
 	}
+}
+
+func unallocatedNvidiaProcPaths(procRoot string, driverMounts []broker.DriverMount) []string {
+	allowedBDF := map[string]bool{}
+	for _, dm := range driverMounts {
+		dst := path.Clean(dm.ContainerPath)
+		if bdf, ok := strings.CutPrefix(dst, "/proc/driver/nvidia/gpus/"); ok && bdf != "" && !strings.Contains(bdf, "/") {
+			allowedBDF[bdf] = true
+		}
+	}
+	if len(allowedBDF) == 0 {
+		return nil
+	}
+	gpusDir := filepath.Join(procRoot, "driver", "nvidia", "gpus")
+	entries, err := os.ReadDir(gpusDir)
+	if err != nil {
+		return nil
+	}
+	var masked []string
+	for _, e := range entries {
+		if !allowedBDF[e.Name()] {
+			masked = append(masked, "/proc/driver/nvidia/gpus/"+e.Name())
+		}
+	}
+	return masked
 }
 
 func sanitizeMounts(spec *specs.Spec, pol broker.Policy) error {
