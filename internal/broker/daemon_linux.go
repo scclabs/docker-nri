@@ -282,11 +282,24 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	if err := setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("join host mntns: %w", err)
 	}
+	// Ensure both the runtime root (/run/devbox-docker) and data root
+	// (/var/lib/devbox-docker) are genuine MS_SHARED mount points in host
+	// /proc/1/ns/mnt before cloning our private MountNS, so dockerd's container
+	// rootfs mounts (<dataRoot>/rootfs/overlayfs/<cid>) and netns mounts
+	// (<runtimeRoot>/<pod>/private/exec/netns/<id>) propagate to host runc.
+	hostRuntimeRoot := filepath.Dir(filepath.Dir(policy.PrivateDir))
+	hostDataRoot := filepath.Dir(policy.DataDir)
+	for _, sharedDir := range []string{hostRuntimeRoot, hostDataRoot} {
+		if err := ensureHostDirShared(sharedDir); err != nil {
+			return err
+		}
+	}
 	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("unshare private mntns: %w", err)
 	}
 	// Make root mount non-recursively slave so our /etc overlay never leaks to
-	// the host while /run and /var remain shared with host containerd and runc.
+	// the host while shared submounts (/run/devbox-docker, /var/lib/devbox-docker)
+	// remain bidirectionally shared with host containerd and runc.
 	if err := unix.Mount("", "/", "", unix.MS_SLAVE, ""); err != nil {
 		return fmt.Errorf("make / slave: %w", err)
 	}
@@ -370,6 +383,28 @@ func setnsByPath(nsPath string, nsType int) error {
 	}
 	defer func() { _ = unix.Close(fd) }()
 	return unix.Setns(fd, nsType)
+}
+
+func ensureHostDirShared(dir string) error {
+	cleaned := filepath.Clean(dir)
+	if cleaned == "" || cleaned == "/" || cleaned == "." {
+		return nil
+	}
+	if err := os.MkdirAll(cleaned, 0o700); err != nil {
+		return fmt.Errorf("mkdir host shared dir %s: %w", cleaned, err)
+	}
+	isMP, isShared := checkMountPointShared("/proc/1/mountinfo", cleaned)
+	if !isMP {
+		if err := unix.Mount(cleaned, cleaned, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind host shared dir %s: %w", cleaned, err)
+		}
+	}
+	if !isShared {
+		if err := unix.Mount("", cleaned, "", unix.MS_SHARED, ""); err != nil {
+			return fmt.Errorf("make-shared host dir %s: %w", cleaned, err)
+		}
+	}
+	return nil
 }
 
 func detectPrimaryMTU() int {
