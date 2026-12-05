@@ -220,17 +220,26 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 		_ = f.Close()
 	}
 
-	// Avoid MS_REC when binding "/" or "/run" inside the container root so
-	// /proc, /sys, /dev, and /run/devbox-docker submounts are never cloned into
-	// a mount loop; use MS_BIND|MS_REC for regular subtrees (e.g. /mnt) so nested
-	// PVC mounts like /mnt/gpfs remain visible.
-	flags := uintptr(unix.MS_BIND | unix.MS_REC)
-	if cleaned == "/" || cleaned == "/run" || (ctrRootReal != "" && resolvedLink == ctrRootReal) {
-		flags = uintptr(unix.MS_BIND)
+	// Clone the resolved mount from <devboxPID>'s MountNS via open_tree(OPEN_TREE_CLONE)
+	// + move_mount (mount(MS_BIND) returns EINVAL across distinct mount namespaces
+	// due to check_mnt() in fs/namespace.c). Avoid AT_RECURSIVE when binding "/" or
+	// "/run" inside the container root so /proc, /sys, /dev, and /run/devbox-docker
+	// submounts are never cloned into a mount loop; use AT_RECURSIVE for regular
+	// subtrees (e.g. /mnt) so nested PVC mounts like /mnt/gpfs remain visible.
+	openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
+	if cleaned != "/" && cleaned != "/run" && (ctrRootReal == "" || resolvedLink != ctrRootReal) {
+		openTreeFlags |= uint(unix.AT_RECURSIVE)
 	}
-	if err := unix.Mount(fdProcPath, stagePath, "", flags, ""); err != nil {
+	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
+	if err != nil {
 		_ = os.RemoveAll(stagePath)
-		return "", "", false, fmt.Errorf("bind-mount %q: %w", rawSrc, err)
+		return "", "", false, fmt.Errorf("open_tree %q: %w", rawSrc, err)
+	}
+	defer func() { _ = unix.Close(treeFD) }()
+
+	if err := unix.MoveMount(treeFD, "", unix.AT_FDCWD, stagePath, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+		_ = os.RemoveAll(stagePath)
+		return "", "", false, fmt.Errorf("move_mount %q: %w", rawSrc, err)
 	}
 	return bindKey, stagePath, true, nil
 }
