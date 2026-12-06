@@ -133,40 +133,6 @@ func bindMountDataDiskOnLockedThread(hostSrc, hostDst string) error {
 	return nil
 }
 
-// CleanupLegacyHostDirs removes unused legacy /opt/docker-broker host artifacts
-// left behind by the pre-rename DaemonSet once no process references them.
-func CleanupLegacyHostDirs() {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		if unix.Unshare(unix.CLONE_FS) != nil {
-			return
-		}
-		if setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS) != nil {
-			return
-		}
-		// Skip if any live process still runs from /opt/docker-broker.
-		if procs, err := os.ReadDir("/proc"); err == nil {
-			for _, e := range procs {
-				if !e.IsDir() {
-					continue
-				}
-				exe, lErr := os.Readlink(filepath.Join("/proc", e.Name(), "exe"))
-				if lErr == nil && strings.HasPrefix(exe, "/opt/docker-broker/") {
-					return
-				}
-			}
-		}
-		_ = os.RemoveAll("/opt/docker-broker")
-		unmountSubtreeFromMountInfo("/proc/1/mountinfo", "/run/devbox-docker")
-		_ = os.RemoveAll("/run/devbox-docker")
-		unmountSubtreeFromMountInfo("/proc/1/mountinfo", "/var/lib/devbox-docker")
-		_ = os.RemoveAll("/var/lib/devbox-docker")
-	}()
-	<-done
-}
-
 // PrepareGuestClientMounts validates the host static Docker CLI and CLI plugin
 // directories and creates the read-only mountpoint target directories inside guestDir.
 // CreateContainer injects explicit read-only OCI mounts onto <mount>/bin and
@@ -192,9 +158,8 @@ func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 }
 
 // EnforceGuestReadOnlyInContainerNS enters a live workload container's mount
-// namespace on a dedicated disposable OS thread and remounts <mountPath>/bin and
-// <mountPath>/cli-plugins read-only, protecting pre-existing containers across
-// DaemonSet rolling upgrades.
+// namespace on a dedicated disposable OS thread and remounts <mountPath>/{bin,cli-plugins,cgroup,storage}
+// read-only, protecting pre-existing containers across DaemonSet rolling upgrades.
 func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
 	if devboxPID <= 1 || strings.TrimSpace(mountPath) == "" {
 		return
@@ -211,7 +176,7 @@ func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
 			return
 		}
 		roFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV)
-		for _, sub := range []string{"bin", "cli-plugins"} {
+		for _, sub := range []string{"bin", "cli-plugins", "cgroup", "storage"} {
 			target := path.Join(mountPath, sub)
 			_ = unix.Mount("", target, "", roFlags, "")
 		}

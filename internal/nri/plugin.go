@@ -49,6 +49,10 @@ type Plugin struct {
 	DataRoot       string
 	ContainerdSock string
 	CgroupRoot     string
+	ProcRoot       string
+	HostRoot       string
+	HostMountInfo  string
+	LXCFSRoot      string
 	SelfBin        string
 	Logf           func(format string, args ...any)
 
@@ -109,6 +113,44 @@ func (p *Plugin) cgroupRoot() string {
 		return p.CgroupRoot
 	}
 	return "/sys/fs/cgroup"
+}
+
+func (p *Plugin) procRoot() string {
+	if p.ProcRoot != "" {
+		return p.ProcRoot
+	}
+	return "/proc"
+}
+
+func (p *Plugin) hostRoot() string {
+	if p.HostRoot != "" {
+		return p.HostRoot
+	}
+	return "/proc/1/root"
+}
+
+func (p *Plugin) activeLXCFSProcDir() string {
+	root := strings.TrimSpace(p.LXCFSRoot)
+	if root == "" || root == "-" || strings.EqualFold(root, "disabled") {
+		return ""
+	}
+	mountInfo := p.HostMountInfo
+	hostRoot := p.HostRoot
+	if root == DefaultLXCFSRoot && mountInfo == "" && hostRoot == "" {
+		mountInfo = "/proc/1/mountinfo"
+		hostRoot = "/proc/1/root"
+	}
+	return ResolveActiveLXCFSProcDir(root, mountInfo, hostRoot)
+}
+
+func (p *Plugin) lxcfsHostRoot() string {
+	if p.HostRoot != "" {
+		return p.HostRoot
+	}
+	if strings.TrimSpace(p.LXCFSRoot) == DefaultLXCFSRoot {
+		return "/proc/1/root"
+	}
+	return ""
 }
 
 func (p *Plugin) selfBin() string {
@@ -216,6 +258,9 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			continue
 		}
 
+		if st.Policy.GuestDir == "" && st.GuestSock != "" {
+			st.Policy.GuestDir = filepath.Dir(st.GuestSock)
+		}
 		if st.Policy.DevboxPID > 1 && ProcessAlive(st.Policy.DevboxPID) {
 			if st.Policy.PodCgroup != "" {
 				_, _ = PreparePodCgroups(p.cgroupRoot(), st.Policy.PodCgroup, st.Policy.ContainerCgroup)
@@ -234,6 +279,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			p.logf("Failed to rebind guest socket for pod=%s: %v", st.Policy.PodKey, err)
 			continue
 		}
+		proxy.RefreshQuotaSync()
 		entry := &podEntry{
 			state:   st,
 			proxy:   proxy,
@@ -342,6 +388,31 @@ func (p *Plugin) CreateContainer(
 		return nil, nil, fmt.Errorf("docker-nri: prepare guest client mounts: %w", err)
 	}
 
+	var earlyPodCgroup string
+	if sbPID := int(pod.GetPid()); sbPID > 1 {
+		if pcg, _, cgErr := ResolvePodCgroupsWithProc(sbPID, p.procRoot(), p.cgroupRoot()); cgErr == nil {
+			earlyPodCgroup = pcg
+		}
+	}
+	var hostPodCgroupDir string
+	if earlyPodCgroup != "" && earlyPodCgroup != "/" {
+		cand := filepath.Join(p.cgroupRoot(), strings.TrimPrefix(earlyPodCgroup, "/"))
+		if fi, sErr := os.Stat(cand); sErr == nil && fi.IsDir() {
+			hostPodCgroupDir = cand
+			_ = os.MkdirAll(filepath.Join(guestDir, "cgroup"), 0o555)
+		}
+	}
+	var statfsDir string
+	if persistentData {
+		statfsDir = filepath.Join(dataDir, ".statfs")
+		if mkErr := os.MkdirAll(statfsDir, 0o555); mkErr != nil {
+			return nil, nil, fmt.Errorf("docker-nri: mkdir %s: %w", statfsDir, mkErr)
+		}
+		_ = os.Chmod(statfsDir, 0o555)
+		_ = os.MkdirAll(filepath.Join(guestDir, "storage"), 0o555)
+	}
+
+	lxcfsProcDir := p.activeLXCFSProcDir()
 	guestSock := filepath.Join(guestDir, "docker.sock")
 	daemonSock := filepath.Join(privateDir, "daemon.sock")
 
@@ -352,13 +423,17 @@ func (p *Plugin) CreateContainer(
 		SandboxID:         pod.GetId(),
 		ContainerID:       ctr.GetId(),
 		ContainerName:     ctr.GetName(),
+		PodCgroup:         earlyPodCgroup,
 		MountPath:         cfg.MountPath,
 		DataMountPath:     cfg.DataMountPath,
 		PersistentData:    persistentData,
+		IsolatePID:        cfg.IsolatePID,
 		StorageLimitBytes: cfg.StorageLimitBytes,
+		GuestDir:          guestDir,
 		PrivateDir:        privateDir,
 		BindsDir:          bindsDir,
 		DataDir:           dataDir,
+		LXCFSProcDir:      lxcfsProcDir,
 	}
 
 	// Shut down any stale proxy from a recreated container in the same sandbox.
@@ -373,6 +448,7 @@ func (p *Plugin) CreateContainer(
 	if err := proxy.ListenAndServeGuestSocket(); err != nil {
 		return nil, nil, fmt.Errorf("docker-nri: listen guest socket: %w", err)
 	}
+	proxy.RefreshQuotaSync()
 
 	st := PodState{
 		Policy:     pol,
@@ -414,6 +490,40 @@ func (p *Plugin) CreateContainer(
 		Source:      filepath.Join(p.hostOptDir(), "client", "cli-plugins"),
 		Options:     []string{"bind", "ro", "nosuid", "nodev"},
 	})
+	if hostPodCgroupDir != "" {
+		adjust.AddMount(&api.Mount{
+			Destination: path.Join(cfg.MountPath, "cgroup"),
+			Type:        "bind",
+			Source:      hostPodCgroupDir,
+			Options:     []string{"bind", "ro", "nosuid", "nodev", "noexec"},
+		})
+	}
+	if statfsDir != "" {
+		adjust.AddMount(&api.Mount{
+			Destination: path.Join(cfg.MountPath, "storage"),
+			Type:        "bind",
+			Source:      statfsDir,
+			Options:     []string{"bind", "ro", "nosuid", "nodev", "noexec"},
+		})
+	}
+	if lxcfsProcDir != "" {
+		existingMounts := make(map[string]bool, len(ctr.GetMounts()))
+		for _, m := range ctr.GetMounts() {
+			existingMounts[path.Clean(m.GetDestination())] = true
+		}
+		for _, name := range AvailableLXCFSProcFiles(lxcfsProcDir, p.lxcfsHostRoot()) {
+			dst := "/proc/" + name
+			if existingMounts[dst] {
+				continue
+			}
+			adjust.AddMount(&api.Mount{
+				Destination: dst,
+				Type:        "bind",
+				Source:      path.Join(lxcfsProcDir, name),
+				Options:     []string{"bind", "ro", "nosuid", "nodev", "noexec"},
+			})
+		}
+	}
 
 	binPath := path.Join(cfg.MountPath, "bin")
 	mergedPath := prependPathEnv(ctr.GetEnv(), binPath)
@@ -506,10 +616,13 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 			MountPath:         cfg.MountPath,
 			DataMountPath:     cfg.DataMountPath,
 			PersistentData:    cfg.DataMountPath != "",
+			IsolatePID:        cfg.IsolatePID,
 			StorageLimitBytes: cfg.StorageLimitBytes,
+			GuestDir:          guestDir,
 			PrivateDir:        privateDir,
 			BindsDir:          bindsDir,
 			DataDir:           dataDir,
+			LXCFSProcDir:      p.activeLXCFSProcDir(),
 		}
 		proxy := p.newConfiguredProxy(pol, guestSock, daemonSock)
 		if lErr := proxy.ListenAndServeGuestSocket(); lErr == nil {
@@ -554,7 +667,7 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 	proxy := entry.proxy
 	entry.mu.Unlock()
 
-	podCg, ctrCg, err := ResolvePodCgroups(pol.DevboxPID, p.cgroupRoot())
+	podCg, ctrCg, err := ResolvePodCgroupsWithProc(pol.DevboxPID, p.procRoot(), p.cgroupRoot())
 	if err != nil {
 		p.logf("Failed to resolve cgroups for pod=%s/%s pid=%d: %v",
 			pol.PodNamespace, pol.PodName, pol.DevboxPID, err)
@@ -563,7 +676,7 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 		entry.mu.Unlock()
 		return
 	}
-	gpus, driverMounts := DiscoverPodGPU("/proc", "/proc/1/root", pol.DevboxPID)
+	gpus, driverMounts := DiscoverPodGPU(p.procRoot(), p.hostRoot(), pol.DevboxPID)
 	_ = StagePodShm(pol.DevboxPID, pol.PrivateDir)
 
 	pol.PodCgroup = podCg
@@ -575,9 +688,13 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 	pol.PidsLimit = pidsM
 	pol.GPUDevices = gpus
 	pol.DriverMounts = driverMounts
+	if pol.LXCFSProcDir == "" {
+		pol.LXCFSProcDir = p.activeLXCFSProcDir()
+	}
 
 	if proxy != nil {
 		proxy.UpdatePolicy(pol)
+		proxy.RefreshQuotaSync()
 		if pol.PersistentData {
 			proxy.RestagePersistedBinds(pol)
 		}

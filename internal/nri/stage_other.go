@@ -31,8 +31,6 @@ func EnsureSharedRuntimeRoot(string) error { return errLinuxOnly }
 
 func BindMountDataDisk(string, string) error { return errLinuxOnly }
 
-func CleanupLegacyHostDirs() {}
-
 func PrepareGuestClientMounts(string, string) error { return errLinuxOnly }
 
 func EnforceGuestReadOnlyInContainerNS(int, string) {}

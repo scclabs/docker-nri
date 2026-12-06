@@ -40,127 +40,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ResolvePodCgroups finds the ground-truth host cgroup v2 paths for devboxPID
-// under cgroupRoot (default /sys/fs/cgroup), returning (podCgroup, containerCgroup)
-// as leading-slash paths relative to cgroupRoot.
-func ResolvePodCgroups(devboxPID int, cgroupRoot string) (string, string, error) {
-	if cgroupRoot == "" {
-		cgroupRoot = "/sys/fs/cgroup"
-	}
-	target := strconv.Itoa(devboxPID)
-	searchRoots := []string{
-		filepath.Join(cgroupRoot, "kubepods.slice"),
-		filepath.Join(cgroupRoot, "kubepods"),
-		cgroupRoot,
-	}
-	visited := map[string]struct{}{}
-	for _, sr := range searchRoots {
-		if _, err := os.Stat(sr); err != nil {
-			continue
-		}
-		var found string
-		_ = filepath.WalkDir(sr, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || !d.IsDir() {
-				return nil
-			}
-			if _, seen := visited[p]; seen {
-				return nil
-			}
-			visited[p] = struct{}{}
-			procsFile := filepath.Join(p, "cgroup.procs")
-			data, readErr := os.ReadFile(procsFile)
-			if readErr != nil || len(data) == 0 {
-				return nil
-			}
-			for line := range strings.SplitSeq(string(data), "\n") {
-				if strings.TrimSpace(line) == target {
-					found = p
-					return fs.SkipAll
-				}
-			}
-			return nil
-		})
-		if found != "" {
-			rel, relErr := filepath.Rel(cgroupRoot, found)
-			if relErr != nil {
-				return "", "", relErr
-			}
-			ctrCg := "/" + filepath.ToSlash(rel)
-			podCg := path.Dir(ctrCg)
-			if podCg == "." || podCg == "" {
-				podCg = "/"
-			}
-			return podCg, ctrCg, nil
-		}
-	}
-	return "", "", fmt.Errorf("could not locate PID %d under %s", devboxPID, cgroupRoot)
-}
-
-// PreparePodCgroups creates the sibling <podCgroup>/docker-daemon leaf cgroup
-// and <podCgroup>/docker parent cgroup, enables subtree controllers, and mirrors
-// container memory/cpu/pids limits onto <podCgroup>/docker when the Pod slice
-// itself is unbounded (Burstable Pods).
-func PreparePodCgroups(cgroupRoot, podCgroup, containerCgroup string) (string, error) {
-	if cgroupRoot == "" {
-		cgroupRoot = "/sys/fs/cgroup"
-	}
-	podDir := filepath.Join(cgroupRoot, strings.TrimPrefix(podCgroup, "/"))
-	ctrDir := filepath.Join(cgroupRoot, strings.TrimPrefix(containerCgroup, "/"))
-	daemonDir := filepath.Join(podDir, "docker-daemon")
-	dockerDir := filepath.Join(podDir, "docker")
-
-	for _, dir := range []string{daemonDir, dockerDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", fmt.Errorf("mkdir cgroup %s: %w", dir, err)
-		}
-	}
-	enableSubtreeControllers(podDir)
-	enableSubtreeControllers(dockerDir)
-
-	// When a Burstable Pod slice has "max" on the slice level, write the main
-	// DevBox container's limits onto BOTH <podCgroup> (so DevBox + dockerd + all
-	// inner containers share a single 1x Pod budget rather than 2x) and
-	// <podCgroup>/docker as fallback.
-	for _, limitFile := range []string{"memory.max", "cpu.max", "pids.max"} {
-		podVal, _ := os.ReadFile(filepath.Join(podDir, limitFile))
-		trimmedPod := strings.TrimSpace(string(podVal))
-		if trimmedPod == "" || trimmedPod == "max" || strings.HasPrefix(trimmedPod, "max ") {
-			if ctrVal, err := os.ReadFile(filepath.Join(ctrDir, limitFile)); err == nil {
-				trimmedCtr := strings.TrimSpace(string(ctrVal))
-				if trimmedCtr != "" && trimmedCtr != "max" && !strings.HasPrefix(trimmedCtr, "max ") {
-					_ = os.WriteFile(filepath.Join(podDir, limitFile), []byte(trimmedCtr+"\n"), 0o644)
-					_ = os.WriteFile(filepath.Join(dockerDir, limitFile), []byte(trimmedCtr+"\n"), 0o644)
-				}
-			}
-		}
-	}
-	// Ensure <podCgroup>/docker always enforces a finite pids.max ceiling even if
-	// kubelet left pids unlimited on the container scope.
-	const maxDockerSubtreePids = DefaultInnerPidsLimit * 4
-	if curPids := readPositiveInt64File(filepath.Join(dockerDir, "pids.max")); curPids <= 0 || curPids > maxDockerSubtreePids {
-		_ = os.WriteFile(filepath.Join(dockerDir, "pids.max"), []byte(strconv.FormatInt(maxDockerSubtreePids, 10)+"\n"), 0o644)
-	}
-	return daemonDir, nil
-}
-
-func enableSubtreeControllers(cgDir string) {
-	raw, err := os.ReadFile(filepath.Join(cgDir, "cgroup.controllers"))
-	if err != nil {
-		return
-	}
-	available := strings.Fields(string(raw))
-	wanted := []string{"cpu", "cpuset", "io", "memory", "pids"}
-	var tokens []string
-	for _, w := range wanted {
-		if slices.Contains(available, w) {
-			tokens = append(tokens, "+"+w)
-		}
-	}
-	if len(tokens) > 0 {
-		_ = os.WriteFile(filepath.Join(cgDir, "cgroup.subtree_control"), []byte(strings.Join(tokens, " ")+"\n"), 0o644)
-	}
-}
-
 type daemonAddressPool struct {
 	Base string `json:"base"`
 	Size int    `json:"size"`
@@ -367,7 +246,6 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		DefaultRuntime:             "docker-nri-runc",
 		Runtimes: map[string]daemonRuntime{
 			"docker-nri-runc": {Path: runcWrapperPath},
-			"devbox-runc":     {Path: runcWrapperPath},
 		},
 		InitPath:          filepath.Join(hostOptDir, "bin", "docker-init"),
 		UserlandProxyPath: filepath.Join(hostOptDir, "bin", "docker-proxy"),
@@ -403,8 +281,6 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		"HOME=/root",
 		"DOCKER_NRI_POD_KEY=" + policy.PodKey,
 		"DOCKER_NRI_POLICY_FILE=" + policyFile,
-		"DEVBOX_POD_UID=" + policy.PodKey,
-		"DEVBOX_POLICY_FILE=" + policyFile,
 	}
 	return unix.Exec(dockerdBin, []string{"dockerd", "--config-file=" + cfgPath}, env)
 }
@@ -627,7 +503,7 @@ func SweepOrphanContainerdNamespaces(hostOptDir, containerdSock string, liveKeys
 	}
 	for ns := range strings.SplitSeq(string(out), "\n") {
 		ns = strings.TrimSpace(ns)
-		if !strings.HasPrefix(ns, "docker-nri-") && !strings.HasPrefix(ns, "devbox-") {
+		if !strings.HasPrefix(ns, "docker-nri-") {
 			continue
 		}
 		isLive := false
@@ -703,17 +579,48 @@ func purgeOneNamespace(ctrBin, sock, ns string) {
 	_ = exec.CommandContext(ctx, ctrBin, "--address", sock, "namespaces", "rm", ns).Run()
 }
 
-// MeasurePodStorageBytes computes the combined disk usage of dataDir plus
-// writable/unpacked snapshots in containerd namespace devbox-<podKey>.
+// StatfsVolumeBytes returns O(1) filesystem block usage (used, limit, avail)
+// for a persistent block volume mounted at dataDir.
+func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
+	if dataDir == "" {
+		return 0, 0, 0, false
+	}
+	var stfs unix.Statfs_t
+	if err := unix.Statfs(dataDir, &stfs); err != nil || stfs.Blocks == 0 || stfs.Bsize <= 0 {
+		return 0, 0, 0, false
+	}
+	bsize := int64(stfs.Bsize)
+	limit := int64(stfs.Blocks) * bsize
+	free := int64(stfs.Bfree) * bsize
+	avail := int64(stfs.Bavail) * bsize
+	used := max(limit-free, 0)
+	return used, limit, avail, true
+}
+
+// MeasurePodStorageBytes computes the combined allocated disk usage (deduplicating
+// hardlinks and sparse holes via st.Blocks) of dataDir plus writable/unpacked
+// snapshots in containerd namespace docker-nri-<podKey>.
 func MeasurePodStorageBytes(hostOptDir, containerdSock, podKey, dataDir string) int64 {
 	var total int64
+	seenInodes := map[[2]uint64]struct{}{}
 	_ = filepath.WalkDir(dataDir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() {
-			total += info.Size()
+		info, iErr := d.Info()
+		if iErr != nil || !info.Mode().IsRegular() {
+			return nil
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			inoKey := [2]uint64{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert
+			if _, dup := seenInodes[inoKey]; dup {
+				return nil
+			}
+			seenInodes[inoKey] = struct{}{}
+			total += st.Blocks * 512
+			return nil
+		}
+		total += info.Size()
 		return nil
 	})
 

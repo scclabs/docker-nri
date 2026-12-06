@@ -210,16 +210,12 @@ func ResolvePolicyPath(runtimeRoot string, env []string, inv ParsedInvocation) (
 			envMap[k] = v
 		}
 	}
-	for _, k := range []string{"DOCKER_NRI_POLICY_FILE", "DEVBOX_POLICY_FILE"} {
-		if pf := strings.TrimSpace(envMap[k]); pf != "" {
-			return pf, nil
-		}
+	if pf := strings.TrimSpace(envMap["DOCKER_NRI_POLICY_FILE"]); pf != "" {
+		return pf, nil
 	}
-	for _, k := range []string{"DOCKER_NRI_POD_KEY", "DEVBOX_POD_UID"} {
-		if uid := strings.TrimSpace(envMap[k]); uid != "" {
-			if key, err := nri.SanitizePodKey(uid, ""); err == nil {
-				return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
-			}
+	if uid := strings.TrimSpace(envMap["DOCKER_NRI_POD_KEY"]); uid != "" {
+		if key, err := nri.SanitizePodKey(uid, ""); err == nil {
+			return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
 		}
 	}
 	if ns := strings.TrimSpace(envMap["CONTAINERD_NAMESPACE"]); ns != "" {
@@ -242,10 +238,8 @@ func ResolvePolicyPath(runtimeRoot string, env []string, inv ParsedInvocation) (
 }
 
 func extractPodKeyFromNamespace(ns string) (string, bool) {
-	for _, pfx := range []string{"docker-nri-", "devbox-"} {
-		if after, ok := strings.CutPrefix(ns, pfx); ok {
-			return strings.TrimSuffix(after, "-p"), true
-		}
+	if after, ok := strings.CutPrefix(ns, "docker-nri-"); ok {
+		return strings.TrimSuffix(after, "-p"), true
 	}
 	return "", false
 }
@@ -334,7 +328,7 @@ func Run(args []string) int {
 }
 
 func locateHostRunc() (string, error) {
-	if override := strings.TrimSpace(os.Getenv("DEVBOX_HOST_RUNC")); override != "" {
+	if override := strings.TrimSpace(os.Getenv("DOCKER_NRI_HOST_RUNC")); override != "" {
 		if _, err := os.Stat(override); err == nil {
 			return override, nil
 		}
@@ -394,7 +388,7 @@ func SanitizeBundle(bundleDir string, pol nri.Policy, containerID string) error 
 	if err != nil {
 		return fmt.Errorf("marshal sanitized config.json: %w", err)
 	}
-	tmp := cfgPath + ".devbox.tmp"
+	tmp := cfgPath + ".nri.tmp"
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", tmp, err)
 	}
@@ -548,8 +542,8 @@ func SanitizeUpdateResources(res *specs.LinuxResources, pol nri.Policy) {
 
 	if res.Memory != nil {
 		res.Memory.DisableOOMKiller = nil
-		res.Memory.Kernel = nil
-		res.Memory.KernelTCP = nil
+		res.Memory.Kernel = nil    //nolint:staticcheck // strip deprecated OCI field defensively
+		res.Memory.KernelTCP = nil //nolint:staticcheck // strip deprecated OCI field defensively
 		if pol.MemoryLimitBytes > 0 {
 			if res.Memory.Limit != nil && (*res.Memory.Limit <= 0 || *res.Memory.Limit > pol.MemoryLimitBytes) {
 				res.Memory.Limit = int64Ptr(pol.MemoryLimitBytes)
@@ -691,6 +685,10 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	// or mask /proc/driver/nvidia when no GPUs are requested; then validate all mounts.
 	if hasGPU {
 		injectDriverMounts(spec, pol.DriverMounts)
+		ensureDriverLibraryPath(spec.Process, pol.DriverMounts)
+	}
+	if pol.LXCFSProcDir != "" {
+		injectLXCFSMounts(spec, pol.LXCFSProcDir)
 	}
 	if err := sanitizeMounts(spec, pol, procRoot); err != nil {
 		return err
@@ -732,8 +730,8 @@ func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
 	res := linuxSpec.Resources
 	if res.Memory != nil {
 		res.Memory.DisableOOMKiller = nil
-		res.Memory.Kernel = nil
-		res.Memory.KernelTCP = nil
+		res.Memory.Kernel = nil    //nolint:staticcheck // strip deprecated OCI field defensively
+		res.Memory.KernelTCP = nil //nolint:staticcheck // strip deprecated OCI field defensively
 	}
 
 	if pol.MemoryLimitBytes > 0 {
@@ -928,7 +926,7 @@ func isAllowedNamespacePath(nsPath, procName string, pol nri.Policy, procRoot, c
 		parts := strings.Split(rel, "/")
 		if len(parts) == 3 && parts[1] == "ns" && parts[2] == procName {
 			if pid, err := strconv.Atoi(parts[0]); err == nil && pid > 1 {
-				if pidCg, _, cgErr := nri.ResolvePodCgroups(pid, cgroupRoot); cgErr == nil {
+				if pidCg, _, cgErr := nri.ResolvePodCgroupsWithProc(pid, procRoot, cgroupRoot); cgErr == nil {
 					if hasPathPrefix(pidCg, pol.PodCgroup) {
 						return true
 					}
@@ -1034,6 +1032,54 @@ func injectDriverMounts(spec *specs.Spec, driverMounts []nri.DriverMount) {
 	}
 }
 
+// ensureDriverLibraryPath appends host NVIDIA driver library directories (such
+// as Debian/Ubuntu /usr/lib/x86_64-linux-gnu) to LD_LIBRARY_PATH so RHEL/UBI/Alpine
+// inner containers locate libcuda.so.1 without manual environment overrides.
+func ensureDriverLibraryPath(proc *specs.Process, driverMounts []nri.DriverMount) {
+	if proc == nil || len(driverMounts) == 0 {
+		return
+	}
+	var libDirs []string
+	for _, dm := range driverMounts {
+		dst := path.Clean(dm.ContainerPath)
+		if versionedSoRe.MatchString(path.Base(dst)) {
+			dir := path.Dir(dst)
+			if dir != "" && dir != "/" && !slices.Contains(libDirs, dir) {
+				libDirs = append(libDirs, dir)
+			}
+		}
+	}
+	if len(libDirs) == 0 {
+		return
+	}
+	ldIdx := -1
+	var curVal string
+	for i, kv := range proc.Env {
+		if after, ok := strings.CutPrefix(kv, "LD_LIBRARY_PATH="); ok {
+			ldIdx = i
+			curVal = after
+			break
+		}
+	}
+	var parts []string
+	for seg := range strings.SplitSeq(curVal, ":") {
+		if seg != "" && !slices.Contains(parts, seg) {
+			parts = append(parts, seg)
+		}
+	}
+	for _, d := range libDirs {
+		if !slices.Contains(parts, d) {
+			parts = append(parts, d)
+		}
+	}
+	merged := "LD_LIBRARY_PATH=" + strings.Join(parts, ":")
+	if ldIdx >= 0 {
+		proc.Env[ldIdx] = merged
+	} else {
+		proc.Env = append(proc.Env, merged)
+	}
+}
+
 func unallocatedNvidiaProcPaths(procRoot string, driverMounts []nri.DriverMount) []string {
 	allowedBDF := map[string]bool{}
 	for _, dm := range driverMounts {
@@ -1110,11 +1156,47 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 			// containerd / BuildKit snapshot mounts.
 		case isAllowedDriverSource(src, allowedDrivers):
 			m.Options = ensureReadOnlyMountOpts(m.Options)
+		case isAllowedLXCFSMount(src, path.Clean(m.Destination), pol.LXCFSProcDir):
+			m.Options = ensureReadOnlyMountOpts(m.Options)
 		default:
 			return fmt.Errorf("forbidden host bind mount source %q for destination %q", m.Source, m.Destination)
 		}
 	}
 	return nil
+}
+
+func injectLXCFSMounts(spec *specs.Spec, lxcfsProcDir string) {
+	existing := make(map[string]bool, len(spec.Mounts))
+	for _, m := range spec.Mounts {
+		existing[path.Clean(m.Destination)] = true
+	}
+	if !existing["/proc"] {
+		return
+	}
+	for _, name := range nri.AvailableLXCFSProcFiles(lxcfsProcDir, "") {
+		dst := "/proc/" + name
+		if existing[dst] {
+			continue
+		}
+		existing[dst] = true
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Destination: dst,
+			Type:        "bind",
+			Source:      filepath.Join(lxcfsProcDir, name),
+			Options:     []string{"bind", "ro", "nosuid", "nodev", "noexec"},
+		})
+	}
+}
+
+func isAllowedLXCFSMount(cleanedSrc, cleanedDst, lxcfsProcDir string) bool {
+	if lxcfsProcDir == "" {
+		return false
+	}
+	name, ok := strings.CutPrefix(cleanedDst, "/proc/")
+	if !ok || !slices.Contains(nri.LXCFSProcFiles, name) {
+		return false
+	}
+	return cleanedSrc == filepath.Clean(filepath.Join(lxcfsProcDir, name))
 }
 
 func validateDataDirMountSource(src, cleanDataDir string, persistentData bool, procRoot string) error {

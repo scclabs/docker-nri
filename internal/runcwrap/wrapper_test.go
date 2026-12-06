@@ -205,6 +205,9 @@ func TestSanitizeOCISpecLocksDownHostEscapes(t *testing.T) {
 	if err != nil || target1 != "libcuda.so.550.90.07" {
 		t.Fatalf("libcuda.so.1 symlink = (%q, %v), want libcuda.so.550.90.07", target1, err)
 	}
+	if !slices.Contains(spec.Process.Env, "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu") {
+		t.Fatalf("expected LD_LIBRARY_PATH injected for cross-distro GPU libs, got %v", spec.Process.Env)
+	}
 
 	// 6. Unauthorized host bind mount (/etc/shadow) must fail closed!
 	spec.Mounts = append(spec.Mounts, specs.Mount{
@@ -424,5 +427,65 @@ func TestSecurityRound2RuncUpdateOomAndRlimits(t *testing.T) {
 	SanitizeUpdateResources(upd, pol)
 	if *upd.Memory.Limit != (32<<30) || *upd.CPU.Quota != 800000 || *upd.Pids.Limit != 8192 || upd.Devices != nil {
 		t.Fatalf("SanitizeUpdateResources() = %+v", upd)
+	}
+}
+
+func TestSanitizeOCISpecInjectsAndValidatesLXCFSMounts(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lxcfsProcDir := filepath.Join(dir, "lxcfs", "proc")
+	if err := os.MkdirAll(lxcfsProcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"meminfo", "cpuinfo", "stat"} {
+		if err := os.WriteFile(filepath.Join(lxcfsProcDir, f), []byte("ok\n"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pol := nri.Policy{
+		PodKey:       "pod-lxcfs",
+		DevboxPID:    5678,
+		PodCgroup:    "/kubepods.slice/pod1.slice",
+		PrivateDir:   filepath.Join(dir, "priv"),
+		LXCFSProcDir: lxcfsProcDir,
+	}
+
+	spec := &specs.Spec{
+		Mounts: []specs.Mount{
+			{Destination: "/proc", Type: "proc", Source: "proc"},
+		},
+	}
+	if err := SanitizeOCISpec(spec, pol, "inner-lxcfs-1", fakeProc, filepath.Join(dir, "cgroup")); err != nil {
+		t.Fatalf("SanitizeOCISpec(lxcfs) error = %v", err)
+	}
+
+	byDst := map[string]specs.Mount{}
+	for _, m := range spec.Mounts {
+		byDst[m.Destination] = m
+	}
+	for _, name := range []string{"meminfo", "cpuinfo", "stat"} {
+		m, ok := byDst["/proc/"+name]
+		if !ok {
+			t.Fatalf("missing injected LXCFS mount /proc/%s", name)
+		}
+		if m.Source != filepath.Join(lxcfsProcDir, name) || !slices.Contains(m.Options, "ro") {
+			t.Fatalf("unexpected LXCFS mount /proc/%s: %+v", name, m)
+		}
+	}
+
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Destination: "/etc/meminfo",
+		Type:        "bind",
+		Source:      filepath.Join(lxcfsProcDir, "meminfo"),
+		Options:     []string{"bind", "ro"},
+	})
+	if err := SanitizeOCISpec(spec, pol, "inner-lxcfs-1", fakeProc, filepath.Join(dir, "cgroup")); err == nil {
+		t.Fatal("expected LXCFS source mounted outside /proc/<name> to be rejected")
 	}
 }
