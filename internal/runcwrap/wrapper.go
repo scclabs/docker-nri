@@ -244,10 +244,16 @@ func extractPodKeyFromNamespace(ns string) (string, bool) {
 	return "", false
 }
 
+const (
+	envParentPIDNS = "DOCKER_NRI_PARENT_PIDNS"
+	envReaperBin   = "DOCKER_NRI_REAPER_BIN"
+	envEmptyDir    = "DOCKER_NRI_EMPTY_DIR"
+)
+
 // Run executes the docker-nri-runc wrapper and execs the real host runc binary.
 func Run(args []string) int {
 	inv := ParseRuncArgs(args)
-	env := os.Environ()
+	env := stripNestedPIDNSEnv(os.Environ())
 
 	switch inv.Subcommand {
 	case "create", "run":
@@ -266,9 +272,13 @@ func Run(args []string) int {
 			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: parse policy %s: %v\n", policyPath, err)
 			return 1
 		}
-		if err := SanitizeBundle(inv.BundleDir, pol, inv.ContainerID); err != nil {
+		useNestedPIDNS, err := SanitizeBundleWithNestedPIDNS(inv.BundleDir, pol, inv.ContainerID)
+		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
 			return 1
+		}
+		if useNestedPIDNS {
+			env = appendNestedPIDNSEnv(env, pol, nri.DefaultHostOptDir, nri.DefaultRuntimeRoot)
 		}
 	case "exec":
 		allowedCaps := AllowedOCICapabilities
@@ -365,17 +375,25 @@ func locateHostRunc() (string, error) {
 // capability, seccomp, cgroup, device, and mount invariants, creates missing
 // GPU SONAME symlinks inside rootfs, and atomically writes config.json back.
 func SanitizeBundle(bundleDir string, pol nri.Policy, containerID string) error {
+	_, err := SanitizeBundleWithNestedPIDNS(bundleDir, pol, containerID)
+	return err
+}
+
+// SanitizeBundleWithNestedPIDNS sanitizes <bundleDir>/config.json and reports
+// whether runc-real should nest the container's new PID namespace under the
+// workload container's PID namespace.
+func SanitizeBundleWithNestedPIDNS(bundleDir string, pol nri.Policy, containerID string) (bool, error) {
 	cfgPath := filepath.Join(bundleDir, "config.json")
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", cfgPath, err)
+		return false, fmt.Errorf("read %s: %w", cfgPath, err)
 	}
 	var spec specs.Spec
 	if err := json.Unmarshal(raw, &spec); err != nil {
-		return fmt.Errorf("parse %s: %w", cfgPath, err)
+		return false, fmt.Errorf("parse %s: %w", cfgPath, err)
 	}
 	if err := SanitizeOCISpec(&spec, pol, containerID, "/proc", "/sys/fs/cgroup"); err != nil {
-		return err
+		return false, err
 	}
 	if spec.Root != nil && spec.Root.Path != "" {
 		rootfs := spec.Root.Path
@@ -386,13 +404,61 @@ func SanitizeBundle(bundleDir string, pol nri.Policy, containerID string) error 
 	}
 	out, err := json.MarshalIndent(&spec, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal sanitized config.json: %w", err)
+		return false, fmt.Errorf("marshal sanitized config.json: %w", err)
 	}
 	tmp := cfgPath + ".nri.tmp"
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", tmp, err)
+		return false, fmt.Errorf("write %s: %w", tmp, err)
 	}
-	return os.Rename(tmp, cfgPath)
+	if err := os.Rename(tmp, cfgPath); err != nil {
+		return false, err
+	}
+	return ShouldUseNestedPIDNS(&spec, pol), nil
+}
+
+// ShouldUseNestedPIDNS reports whether an inner container spec should nest its
+// fresh PID namespace beneath pol.DevboxPID's PID namespace (one-way visibility).
+func ShouldUseNestedPIDNS(spec *specs.Spec, pol nri.Policy) bool {
+	if pol.IsolatePID || pol.DevboxPID <= 1 || spec == nil || spec.Linux == nil {
+		return false
+	}
+	for _, ns := range spec.Linux.Namespaces {
+		if ns.Type == specs.PIDNamespace {
+			return ns.Path == ""
+		}
+	}
+	return false
+}
+
+func stripNestedPIDNSEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, envParentPIDNS+"=") ||
+			strings.HasPrefix(kv, envReaperBin+"=") ||
+			strings.HasPrefix(kv, envEmptyDir+"=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func appendNestedPIDNSEnv(env []string, pol nri.Policy, optDir, runtimeRoot string) []string {
+	reaperBin := filepath.Join(optDir, "bin", "docker-nri-reaper")
+	if _, err := os.Stat(reaperBin); err != nil {
+		return env
+	}
+	emptyDir := filepath.Join(runtimeRoot, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		return env
+	}
+	_ = os.Chmod(emptyDir, 0o555)
+	parentNS := filepath.Join("/proc", strconv.Itoa(pol.DevboxPID), "ns", "pid")
+	return append(env,
+		envParentPIDNS+"="+parentNS,
+		envReaperBin+"="+reaperBin,
+		envEmptyDir+"="+emptyDir,
+	)
 }
 
 // SanitizeProcessFile clamps capabilities and sets NoNewPrivileges on a runc
@@ -773,7 +839,27 @@ func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
 		res.Pids = &specs.LinuxPids{Limit: int64Ptr(maxPids)}
 	} else if res.Pids.Limit == nil || *res.Pids.Limit <= 0 || *res.Pids.Limit > maxPids {
 		res.Pids.Limit = int64Ptr(maxPids)
+	} else if !pol.IsolatePID && hasPrivatePIDNS(linuxSpec.Namespaces) && *res.Pids.Limit < maxPids {
+		// Reserve 1 extra task slot for the 4 KiB jailed docker-nri-reaper stub
+		// residing in the container cgroup when an explicit small --pids-limit is set.
+		bumped := *res.Pids.Limit + 1
+		if bumped < 2 {
+			bumped = 2
+		}
+		if bumped > maxPids {
+			bumped = maxPids
+		}
+		res.Pids.Limit = int64Ptr(bumped)
 	}
+}
+
+func hasPrivatePIDNS(namespaces []specs.LinuxNamespace) bool {
+	for _, ns := range namespaces {
+		if ns.Type == specs.PIDNamespace {
+			return ns.Path == ""
+		}
+	}
+	return false
 }
 
 func sanitizeProcess(proc *specs.Process, allowedCaps []string, minOom int, outerRlimits map[string]uint64) {

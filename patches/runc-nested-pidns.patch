@@ -1,0 +1,424 @@
+diff --git a/libcontainer/container_linux.go b/libcontainer/container_linux.go
+index c95a560..581b705 100644
+--- a/libcontainer/container_linux.go
++++ b/libcontainer/container_linux.go
+@@ -624,6 +624,20 @@ func (c *Container) newParentProcess(p *Process) (parentProcess, error) {
+ 
+ func (c *Container) newInitProcess(p *Process, cmd *exec.Cmd, comm *processComm) (*initProcess, error) {
+ 	cmd.Env = append(cmd.Env, "_LIBCONTAINER_INITTYPE="+string(initStandard))
++	nestedPIDNS := false
++	if !c.config.RootlessEUID && c.config.Namespaces.IsPrivate(configs.NEWPID) {
++		pns := os.Getenv("DOCKER_NRI_PARENT_PIDNS")
++		rbin := os.Getenv("DOCKER_NRI_REAPER_BIN")
++		edir := os.Getenv("DOCKER_NRI_EMPTY_DIR")
++		if pns != "" && rbin != "" && edir != "" {
++			nestedPIDNS = true
++			cmd.Env = append(cmd.Env,
++				"DOCKER_NRI_PARENT_PIDNS="+pns,
++				"DOCKER_NRI_REAPER_BIN="+rbin,
++				"DOCKER_NRI_EMPTY_DIR="+edir,
++			)
++		}
++	}
+ 	nsMaps := make(map[configs.NamespaceType]string)
+ 	for _, ns := range c.config.Namespaces {
+ 		if ns.Path != "" {
+@@ -646,6 +660,7 @@ func (c *Container) newInitProcess(p *Process, cmd *exec.Cmd, comm *processComm)
+ 			container:     c,
+ 		},
+ 		intelRdtManager: c.intelRdtManager,
++		nestedPIDNS:     nestedPIDNS,
+ 	}
+ 	c.initProcess = init
+ 	return init, nil
+diff --git a/libcontainer/nsenter/nsexec.c b/libcontainer/nsenter/nsexec.c
+index da625dc..eaf4cf7 100644
+--- a/libcontainer/nsenter/nsexec.c
++++ b/libcontainer/nsenter/nsexec.c
+@@ -17,11 +17,14 @@
+ #include <unistd.h>
+ 
+ #include <sys/ioctl.h>
++#include <sys/mount.h>
+ #include <sys/prctl.h>
+ #include <sys/socket.h>
++#include <sys/syscall.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+ 
++#include <linux/capability.h>
+ #include <linux/limits.h>
+ #include <linux/netlink.h>
+ #include <linux/types.h>
+@@ -326,6 +329,105 @@ static int clone_parent(jmp_buf *env, int jmpval)
+ 	return clone(child_func, ca.stack_ptr, CLONE_PARENT | SIGCHLD, &ca);
+ }
+ 
++static inline void sane_kill(pid_t pid, int signum);
++
++static int clone_child_direct(jmp_buf *env, int jmpval) __attribute__((noinline));
++static int clone_child_direct(jmp_buf *env, int jmpval)
++{
++	struct clone_t ca = {
++		.env = env,
++		.jmpval = jmpval,
++	};
++
++	return clone(child_func, ca.stack_ptr, SIGCHLD, &ca);
++}
++
++static pid_t recv_stage2_host_pid(int sockfd, pid_t stage1_pid)
++{
++	enum sync_t s = 0;
++	struct iovec iov = {
++		.iov_base = &s,
++		.iov_len = sizeof(s),
++	};
++	union {
++		char buf[CMSG_SPACE(sizeof(struct ucred))];
++		struct cmsghdr align;
++	} ctrl;
++	struct msghdr msg = {
++		.msg_iov = &iov,
++		.msg_iovlen = 1,
++		.msg_control = ctrl.buf,
++		.msg_controllen = sizeof(ctrl.buf),
++	};
++	ssize_t n;
++
++	do {
++		n = recvmsg(sockfd, &msg, 0);
++	} while (n < 0 && errno == EINTR);
++	if (n != (ssize_t)sizeof(s)) {
++		sane_kill(stage1_pid, SIGKILL);
++		bail("failed to recvmsg stage-2 SCM_CREDENTIALS (n=%zd)", n);
++	}
++	if (s != SYNC_RECVPID_PLS) {
++		sane_kill(stage1_pid, SIGKILL);
++		bailx("unexpected stage-2 cred sync value: %u", s);
++	}
++	for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
++		if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_CREDENTIALS &&
++		    cmsg->cmsg_len >= CMSG_LEN(sizeof(struct ucred))) {
++			struct ucred cred;
++			memcpy(&cred, CMSG_DATA(cmsg), sizeof(cred));
++			if (cred.pid > 1)
++				return cred.pid;
++		}
++	}
++	sane_kill(stage1_pid, SIGKILL);
++	bailx("missing valid SCM_CREDENTIALS from stage-2");
++}
++
++static void jail_stage1_before_reaper(const char *empty_dir, int keep_fd1, int keep_fd2)
++{
++	struct __user_cap_header_struct hdr = {
++		.version = _LINUX_CAPABILITY_VERSION_3,
++		.pid = 0,
++	};
++	struct __user_cap_data_struct data[2] = { { 0 }, { 0 } };
++
++	if (unshare(CLONE_NEWNS | CLONE_FS) < 0)
++		bail("nested pidns: stage-1 unshare(CLONE_NEWNS|CLONE_FS) failed");
++	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0)
++		bail("nested pidns: stage-1 mount private / failed");
++	if (mount("tmpfs", empty_dir, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k,mode=0555") < 0)
++		bail("nested pidns: stage-1 mount empty tmpfs at %s failed", empty_dir);
++	if (chdir(empty_dir) < 0)
++		bail("nested pidns: stage-1 chdir %s failed", empty_dir);
++	if (syscall(SYS_pivot_root, ".", ".") < 0)
++		bail("nested pidns: stage-1 pivot_root failed");
++	if (umount2(".", MNT_DETACH) < 0)
++		bail("nested pidns: stage-1 umount old root failed");
++	if (mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0)
++		bail("nested pidns: stage-1 remount ro / failed");
++	if (chdir("/") < 0)
++		bail("nested pidns: stage-1 chdir / failed");
++
++	for (int cap = 0; cap <= 63; cap++) {
++		if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0 && errno == EINVAL)
++			break;
++	}
++	(void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
++	if (syscall(SYS_capset, &hdr, data) < 0)
++		bail("nested pidns: stage-1 capset(0) failed");
++	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
++		bail("nested pidns: stage-1 PR_SET_NO_NEW_PRIVS failed");
++
++	int max_fd = 1024;
++	for (int fd = 0; fd < max_fd; fd++) {
++		if (fd == keep_fd1 || fd == keep_fd2)
++			continue;
++		(void)close(fd);
++	}
++}
++
+ static uint32_t readint32(char *buf)
+ {
+ 	return *(uint32_t *) buf;
+@@ -732,6 +834,11 @@ void nsexec(void)
+ 	jmp_buf env;
+ 	int sync_child_pipe[2], sync_grandchild_pipe[2];
+ 	struct nlconfig_t config = { 0 };
++	const char *parent_pidns = NULL;
++	const char *reaper_bin = NULL;
++	const char *empty_dir = NULL;
++	bool nested_pidns = false;
++	int reaper_fd = -1;
+ 
+ 	/*
+ 	 * Setup a pipe to send logs to the parent. This should happen
+@@ -782,7 +889,18 @@ void nsexec(void)
+ 	 * ourselves to be non-dumpable only breaks things (like rootless
+ 	 * containers), which is the recommendation from the kernel folks.
+ 	 */
+-	if (config.namespaces) {
++	parent_pidns = getenv("DOCKER_NRI_PARENT_PIDNS");
++	reaper_bin = getenv("DOCKER_NRI_REAPER_BIN");
++	empty_dir = getenv("DOCKER_NRI_EMPTY_DIR");
++	if (parent_pidns && parent_pidns[0] != '\0' &&
++	    reaper_bin && reaper_bin[0] != '\0' &&
++	    empty_dir && empty_dir[0] != '\0' &&
++	    (config.cloneflags & CLONE_NEWPID) &&
++	    !(config.cloneflags & CLONE_NEWUSER)) {
++		nested_pidns = true;
++	}
++
++	if (config.namespaces || nested_pidns) {
+ 		write_log(DEBUG, "set process as non-dumpable");
+ 		if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
+ 			bail("failed to set process as non-dumpable");
+@@ -867,10 +985,30 @@ void nsexec(void)
+ 			write_log(DEBUG, "~> nsexec stage-0");
+ 
+ 			/* Start the process of getting a container. */
++			if (nested_pidns) {
++				int pfd, one = 1;
++
++				reaper_fd = open(reaper_bin, O_RDONLY | O_CLOEXEC);
++				if (reaper_fd < 0)
++					bail("failed to open DOCKER_NRI_REAPER_BIN %s", reaper_bin);
++				if (setsockopt(sync_grandchild_pipe[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) < 0)
++					bail("failed to set SO_PASSCRED on sync_grandchild_pipe");
++				pfd = open(parent_pidns, O_RDONLY | O_CLOEXEC);
++				if (pfd < 0)
++					bail("failed to open DOCKER_NRI_PARENT_PIDNS %s", parent_pidns);
++				if (setns(pfd, CLONE_NEWPID) < 0)
++					bail("failed to setns parent pidns %s", parent_pidns);
++				close(pfd);
++			}
++
+ 			write_log(DEBUG, "spawn stage-1");
+ 			stage1_pid = clone_parent(&env, STAGE_CHILD);
+ 			if (stage1_pid < 0)
+ 				bail("unable to spawn stage-1");
++			if (reaper_fd >= 0) {
++				close(reaper_fd);
++				reaper_fd = -1;
++			}
+ 
+ 			syncfd = sync_child_pipe[1];
+ 			if (close(sync_child_pipe[0]) < 0) {
+@@ -921,6 +1059,15 @@ void nsexec(void)
+ 					/* Get the stage-2 pid. */
+ 					xread(syncfd, &stage2_pid, sizeof(stage2_pid),
+ 					      "failed to sync with stage-1: read(stage2_pid)", stage1_pid, -1);
++					if (nested_pidns) {
++						/*
++						 * stage-1 runs inside DOCKER_NRI_PARENT_PIDNS, so its
++						 * raw clone() return value is a child-PIDNS PID. Read
++						 * the real host-namespace PID from stage-2 via
++						 * SCM_CREDENTIALS over sync_grandchild_pipe.
++						 */
++						stage2_pid = recv_stage2_host_pid(sync_grandchild_pipe[1], stage1_pid);
++					}
+ 
+ 					/* Send ACK. */
+ 					s = SYNC_RECVPID_ACK;
+@@ -1133,9 +1280,17 @@ void nsexec(void)
+ 			 * to actually enter the new PID namespace.
+ 			 */
+ 			write_log(DEBUG, "spawn stage-2");
+-			stage2_pid = clone_parent(&env, STAGE_INIT);
++			if (nested_pidns) {
++				stage2_pid = clone_child_direct(&env, STAGE_INIT);
++			} else {
++				stage2_pid = clone_parent(&env, STAGE_INIT);
++			}
+ 			if (stage2_pid < 0)
+ 				bail("unable to spawn stage-2");
++			if (nested_pidns) {
++				(void)close(sync_grandchild_pipe[0]);
++				(void)close(sync_grandchild_pipe[1]);
++			}
+ 
+ 			/* Send the child to our parent, which knows what it's doing. */
+ 			write_log(DEBUG, "request stage-0 to forward stage-2 pid (%d)", stage2_pid);
+@@ -1153,6 +1308,28 @@ void nsexec(void)
+ 				bailx("failed to sync with parent: SYNC_RECVPID_ACK: got %u", s);
+ 			}
+ 
++			if (nested_pidns) {
++				char pid_str[32];
++				char *reaper_argv[] = { "docker-ctr-shim", pid_str, NULL };
++				char *reaper_envp[] = { NULL };
++				sigset_t mask;
++
++				snprintf(pid_str, sizeof(pid_str), "%d", stage2_pid);
++				write_log(DEBUG, "<~ nsexec stage-1 entering jailed reaper for local pid %d", stage2_pid);
++
++				jail_stage1_before_reaper(empty_dir, syncfd, reaper_fd);
++
++				s = SYNC_CHILD_FINISH;
++				if (write(syncfd, &s, sizeof(s)) != (ssize_t)sizeof(s))
++					_exit(127);
++				(void)close(syncfd);
++
++				sigfillset(&mask);
++				(void)sigprocmask(SIG_BLOCK, &mask, NULL);
++				(void)syscall(SYS_execveat, reaper_fd, "", reaper_argv, reaper_envp, AT_EMPTY_PATH);
++				_exit(127);
++			}
++
+ 			write_log(DEBUG, "signal completion to stage-0");
+ 			s = SYNC_CHILD_FINISH;
+ 			xwrite(syncfd, &s, sizeof(s),
+@@ -1188,10 +1365,22 @@ void nsexec(void)
+ 			if (close(sync_child_pipe[0]) < 0)
+ 				bail("failed to close sync_child_pipe[0] fd");
+ 
++			if (reaper_fd >= 0) {
++				close(reaper_fd);
++				reaper_fd = -1;
++			}
++
+ 			/* For debugging. */
+ 			prctl(PR_SET_NAME, (unsigned long)"runc:[2:INIT]", 0, 0, 0);
+ 			write_log(DEBUG, "~> nsexec stage-2");
+ 
++			if (nested_pidns) {
++				(void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
++				s = SYNC_RECVPID_PLS;
++				xwrite(syncfd, &s, sizeof(s),
++				       "failed to sync with parent: write(stage-2 cred ping)", -1, -1);
++			}
++
+ 			xread(syncfd, &s, sizeof(s), "failed to sync with parent: read(SYNC_GRANDCHILD)", -1, -1);
+ 			if (s != SYNC_GRANDCHILD)
+ 				bailx("failed to sync with parent: SYNC_GRANDCHILD: got %u", s);
+@@ -1210,6 +1399,9 @@ void nsexec(void)
+ 					bail("setgroups failed");
+ 			}
+ 
++			if (nested_pidns)
++				(void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
++
+ 			write_log(DEBUG, "signal completion to stage-0");
+ 			s = SYNC_CHILD_FINISH;
+ 			xwrite(syncfd, &s, sizeof(s), "failed to sync with parent: write(SYNC_CHILD_FINISH)", -1, -1);
+diff --git a/libcontainer/process.go b/libcontainer/process.go
+index 25cabbe..24014bb 100644
+--- a/libcontainer/process.go
++++ b/libcontainer/process.go
+@@ -144,6 +144,18 @@ func (p *Process) Pid() (int, error) {
+ 	return p.ops.pid(), nil
+ }
+ 
++// PidFilePid returns the PID to write into --pid-file. In nested PID namespace
++// mode this is the jailed stage-1 reaper PID so the caller's subreaper can reap it.
++func (p *Process) PidFilePid() (int, error) {
++	if p.ops == nil {
++		return math.MinInt32, errInvalidProcess
++	}
++	if rp, ok := p.ops.(interface{ pidFilePid() int }); ok {
++		return rp.pidFilePid(), nil
++	}
++	return p.ops.pid(), nil
++}
++
+ // Signal sends a signal to the Process.
+ func (p *Process) Signal(sig os.Signal) error {
+ 	if p.ops == nil {
+diff --git a/libcontainer/process_linux.go b/libcontainer/process_linux.go
+index 03de83d..ceba817 100644
+--- a/libcontainer/process_linux.go
++++ b/libcontainer/process_linux.go
+@@ -644,6 +644,38 @@ func (p *setnsProcess) execSetns() error {
+ type initProcess struct {
+ 	containerProcess
+ 	intelRdtManager *intelrdt.Manager
++	nestedPIDNS     bool
++	reaperPid       int
++}
++
++func (p *initProcess) pidFilePid() int {
++	if p.reaperPid > 0 {
++		return p.reaperPid
++	}
++	return p.pid()
++}
++
++func (p *initProcess) wait() (*os.ProcessState, error) {
++	if p.reaperPid > 0 {
++		rp, err := os.FindProcess(p.reaperPid)
++		if err != nil {
++			return nil, err
++		}
++		return rp.Wait()
++	}
++	return p.containerProcess.wait()
++}
++
++func (p *initProcess) terminate() error {
++	if p.reaperPid > 0 {
++		if p.cmd.Process != nil {
++			_ = p.cmd.Process.Kill()
++		}
++		_ = unix.Kill(p.reaperPid, unix.SIGKILL)
++		_, err := p.wait()
++		return err
++	}
++	return p.containerProcess.terminate()
+ }
+ 
+ // getChildPid receives the final child's pid over the provided pipe.
+@@ -654,6 +686,13 @@ func (p *initProcess) getChildPid() (int, error) {
+ 		return -1, err
+ 	}
+ 
++	if p.nestedPIDNS && pid.PidFirstChild > 0 {
++		// In nested PID namespace mode stage-1 stays alive as the jailed reaper
++		// inside the parent PIDNS and will be reparented to our caller's subreaper.
++		p.reaperPid = pid.PidFirstChild
++		return pid.Pid, nil
++	}
++
+ 	// Clean up the zombie parent process
+ 	// On Unix systems FindProcess always succeeds.
+ 	firstChildProcess, _ := os.FindProcess(pid.PidFirstChild)
+diff --git a/signals.go b/signals.go
+index 0138ad5..996d464 100644
+--- a/signals.go
++++ b/signals.go
+@@ -71,7 +71,7 @@ type signalHandler struct {
+ func (h *signalHandler) forward(process *libcontainer.Process, tty *tty) (int, error) {
+ 	// make sure we know the pid of our main process so that we can return
+ 	// after it dies.
+-	pid1, err := process.Pid()
++	pid1, err := process.PidFilePid()
+ 	if err != nil {
+ 		return -1, err
+ 	}
+diff --git a/utils_linux.go b/utils_linux.go
+index 3b4c92e..80cd69a 100644
+--- a/utils_linux.go
++++ b/utils_linux.go
+@@ -161,7 +161,7 @@ func setupIO(process *libcontainer.Process, container *libcontainer.Container, c
+ // createPidFile creates a file containing the PID,
+ // doing so atomically (via create and rename).
+ func createPidFile(path string, process *libcontainer.Process) error {
+-	pid, err := process.Pid()
++	pid, err := process.PidFilePid()
+ 	if err != nil {
+ 		return err
+ 	}

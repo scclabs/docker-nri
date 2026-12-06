@@ -489,3 +489,86 @@ func TestSanitizeOCISpecInjectsAndValidatesLXCFSMounts(t *testing.T) {
 		t.Fatal("expected LXCFS source mounted outside /proc/<name> to be rejected")
 	}
 }
+
+func TestNestedPIDNSSelectionPidsCompensationAndEnvSanitization(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := nri.Policy{
+		PodKey:     "pod-nested",
+		DevboxPID:  5678,
+		PodCgroup:  "/kubepods.slice/pod1.slice",
+		PrivateDir: filepath.Join(dir, "priv"),
+		PidsLimit:  4096,
+	}
+
+	// 1. Default private PIDNS -> nested mode enabled; explicit --pids-limit=1 bumped to 2 for reaper slot.
+	limitOne := int64(1)
+	specDefault := &specs.Spec{
+		Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{{Type: specs.PIDNamespace}},
+			Resources:  &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: &limitOne}},
+		},
+	}
+	if err := SanitizeOCISpec(specDefault, pol, "ctr-nested", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(default) error = %v", err)
+	}
+	if !ShouldUseNestedPIDNS(specDefault, pol) {
+		t.Fatal("expected ShouldUseNestedPIDNS = true for default private PIDNS")
+	}
+	if specDefault.Linux.Resources.Pids == nil || *specDefault.Linux.Resources.Pids.Limit != 2 {
+		t.Fatalf("pids.limit = %+v, want 2 (1+1 reaper slot)", specDefault.Linux.Resources.Pids)
+	}
+
+	// 2. Explicit --pid=host (omitted PIDNS redirected to /proc/5678/ns/pid) -> nested mode disabled!
+	specHostPID := &specs.Spec{
+		Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace}},
+		},
+	}
+	if err := SanitizeOCISpec(specHostPID, pol, "ctr-hostpid", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(hostpid) error = %v", err)
+	}
+	if ShouldUseNestedPIDNS(specHostPID, pol) {
+		t.Fatal("expected ShouldUseNestedPIDNS = false for --pid=host")
+	}
+
+	// 3. Pod annotation pid-mode=isolated -> nested mode disabled!
+	polIso := pol
+	polIso.IsolatePID = true
+	if ShouldUseNestedPIDNS(specDefault, polIso) {
+		t.Fatal("expected ShouldUseNestedPIDNS = false when Policy.IsolatePID is true")
+	}
+
+	// 4. stripNestedPIDNSEnv removes spoofed vars, appendNestedPIDNSEnv injects them when reaper exists.
+	optDir := filepath.Join(dir, "opt")
+	runRoot := filepath.Join(dir, "run")
+	if err := os.MkdirAll(filepath.Join(optDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reaperPath := filepath.Join(optDir, "bin", "docker-nri-reaper")
+	if err := os.WriteFile(reaperPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cleaned := stripNestedPIDNSEnv([]string{
+		"PATH=/usr/bin",
+		envParentPIDNS + "=/proc/1/ns/pid",
+		envReaperBin + "=/evil",
+		envEmptyDir + "=/etc",
+	})
+	if len(cleaned) != 1 || cleaned[0] != "PATH=/usr/bin" {
+		t.Fatalf("stripNestedPIDNSEnv() = %v, want [PATH=/usr/bin]", cleaned)
+	}
+	injected := appendNestedPIDNSEnv(cleaned, pol, optDir, runRoot)
+	wantParent := envParentPIDNS + "=/proc/5678/ns/pid"
+	wantReaper := envReaperBin + "=" + reaperPath
+	wantEmpty := envEmptyDir + "=" + filepath.Join(runRoot, "empty")
+	if !slices.Contains(injected, wantParent) || !slices.Contains(injected, wantReaper) || !slices.Contains(injected, wantEmpty) {
+		t.Fatalf("appendNestedPIDNSEnv() = %v, missing expected vars", injected)
+	}
+}
