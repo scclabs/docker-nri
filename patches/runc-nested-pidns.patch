@@ -32,7 +32,7 @@ index c95a560..581b705 100644
  	c.initProcess = init
  	return init, nil
 diff --git a/libcontainer/nsenter/nsexec.c b/libcontainer/nsenter/nsexec.c
-index da625dc..0f114c4 100644
+index da625dc..2872ded 100644
 --- a/libcontainer/nsenter/nsexec.c
 +++ b/libcontainer/nsenter/nsexec.c
 @@ -19,6 +19,7 @@
@@ -106,7 +106,7 @@ index da625dc..0f114c4 100644
  static uint32_t readint32(char *buf)
  {
  	return *(uint32_t *) buf;
-@@ -732,6 +789,11 @@ void nsexec(void)
+@@ -732,6 +789,10 @@ void nsexec(void)
  	jmp_buf env;
  	int sync_child_pipe[2], sync_grandchild_pipe[2];
  	struct nlconfig_t config = { 0 };
@@ -114,11 +114,10 @@ index da625dc..0f114c4 100644
 +	const char *reaper_bin = NULL;
 +	const char *empty_dir = NULL;
 +	bool nested_pidns = false;
-+	int reaper_fd = -1;
  
  	/*
  	 * Setup a pipe to send logs to the parent. This should happen
-@@ -782,7 +844,18 @@ void nsexec(void)
+@@ -782,7 +843,18 @@ void nsexec(void)
  	 * ourselves to be non-dumpable only breaks things (like rootless
  	 * containers), which is the recommendation from the kernel folks.
  	 */
@@ -138,20 +137,12 @@ index da625dc..0f114c4 100644
  		write_log(DEBUG, "set process as non-dumpable");
  		if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0)
  			bail("failed to set process as non-dumpable");
-@@ -799,6 +872,20 @@ void nsexec(void)
+@@ -799,6 +871,12 @@ void nsexec(void)
  	if (socketpair(AF_LOCAL, SOCK_STREAM, 0, sync_grandchild_pipe) < 0)
  		bail("failed to setup sync pipe between parent and grandchild");
  
-+	/*
-+	 * Open reaper_fd BEFORE setjmp(env) so longjmp() in STAGE_CHILD never
-+	 * clobbers a non-volatile local modified after setjmp() (C99 7.13.2.1).
-+	 */
 +	if (nested_pidns) {
 +		int one = 1;
-+
-+		reaper_fd = open(reaper_bin, O_RDONLY | O_CLOEXEC);
-+		if (reaper_fd < 0)
-+			bail("failed to open DOCKER_NRI_REAPER_BIN %s", reaper_bin);
 +		if (setsockopt(sync_grandchild_pipe[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) < 0)
 +			bail("failed to set SO_PASSCRED on sync_grandchild_pipe");
 +	}
@@ -159,7 +150,7 @@ index da625dc..0f114c4 100644
  	/* TODO: Currently we aren't dealing with child deaths properly. */
  
  	/*
-@@ -867,10 +954,23 @@ void nsexec(void)
+@@ -867,6 +945,15 @@ void nsexec(void)
  			write_log(DEBUG, "~> nsexec stage-0");
  
  			/* Start the process of getting a container. */
@@ -175,15 +166,7 @@ index da625dc..0f114c4 100644
  			write_log(DEBUG, "spawn stage-1");
  			stage1_pid = clone_parent(&env, STAGE_CHILD);
  			if (stage1_pid < 0)
- 				bail("unable to spawn stage-1");
-+			if (reaper_fd >= 0) {
-+				close(reaper_fd);
-+				reaper_fd = -1;
-+			}
- 
- 			syncfd = sync_child_pipe[1];
- 			if (close(sync_child_pipe[0]) < 0) {
-@@ -921,6 +1021,15 @@ void nsexec(void)
+@@ -921,6 +1008,15 @@ void nsexec(void)
  					/* Get the stage-2 pid. */
  					xread(syncfd, &stage2_pid, sizeof(stage2_pid),
  					      "failed to sync with stage-1: read(stage2_pid)", stage1_pid, -1);
@@ -199,7 +182,7 @@ index da625dc..0f114c4 100644
  
  					/* Send ACK. */
  					s = SYNC_RECVPID_ACK;
-@@ -1133,9 +1242,17 @@ void nsexec(void)
+@@ -1133,9 +1229,17 @@ void nsexec(void)
  			 * to actually enter the new PID namespace.
  			 */
  			write_log(DEBUG, "spawn stage-2");
@@ -218,7 +201,7 @@ index da625dc..0f114c4 100644
  
  			/* Send the child to our parent, which knows what it's doing. */
  			write_log(DEBUG, "request stage-0 to forward stage-2 pid (%d)", stage2_pid);
-@@ -1153,6 +1270,23 @@ void nsexec(void)
+@@ -1153,6 +1257,23 @@ void nsexec(void)
  				bailx("failed to sync with parent: SYNC_RECVPID_ACK: got %u", s);
  			}
  
@@ -230,28 +213,19 @@ index da625dc..0f114c4 100644
 +
 +				snprintf(pid_str, sizeof(pid_str), "%d", stage2_pid);
 +				snprintf(syncfd_str, sizeof(syncfd_str), "%d", syncfd);
-+				write_log(DEBUG, "<~ nsexec stage-1 execveat reaper for local pid %d", stage2_pid);
++				write_log(DEBUG, "<~ nsexec stage-1 execve reaper %s for local pid %d", reaper_bin, stage2_pid);
 +
 +				/* Clear FD_CLOEXEC on syncfd so docker-nri-reaper can signal SYNC_CHILD_FINISH after jailing. */
 +				(void)fcntl(syncfd, F_SETFD, 0);
-+				(void)syscall(SYS_execveat, reaper_fd, "", reaper_argv, reaper_envp, AT_EMPTY_PATH);
++				execve(reaper_bin, reaper_argv, reaper_envp);
 +				sane_kill(stage2_pid, SIGKILL);
-+				bail("nested pidns: execveat(%s) failed", reaper_bin);
++				bail("nested pidns: execve(%s) failed", reaper_bin);
 +			}
 +
  			write_log(DEBUG, "signal completion to stage-0");
  			s = SYNC_CHILD_FINISH;
  			xwrite(syncfd, &s, sizeof(s),
-@@ -1188,10 +1322,22 @@ void nsexec(void)
- 			if (close(sync_child_pipe[0]) < 0)
- 				bail("failed to close sync_child_pipe[0] fd");
- 
-+			if (reaper_fd >= 0) {
-+				close(reaper_fd);
-+				reaper_fd = -1;
-+			}
-+
- 			/* For debugging. */
+@@ -1192,6 +1313,13 @@ void nsexec(void)
  			prctl(PR_SET_NAME, (unsigned long)"runc:[2:INIT]", 0, 0, 0);
  			write_log(DEBUG, "~> nsexec stage-2");
  
@@ -265,7 +239,7 @@ index da625dc..0f114c4 100644
  			xread(syncfd, &s, sizeof(s), "failed to sync with parent: read(SYNC_GRANDCHILD)", -1, -1);
  			if (s != SYNC_GRANDCHILD)
  				bailx("failed to sync with parent: SYNC_GRANDCHILD: got %u", s);
-@@ -1210,6 +1356,9 @@ void nsexec(void)
+@@ -1210,6 +1338,9 @@ void nsexec(void)
  					bail("setgroups failed");
  			}
  
