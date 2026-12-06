@@ -18,12 +18,7 @@ limitations under the License.
 
 package nri
 
-import (
-	"errors"
-	"fmt"
-	"path"
-	"strings"
-)
+import "errors"
 
 var errLinuxOnly = errors.New("docker-nri mount staging requires linux")
 
@@ -34,33 +29,6 @@ func BindMountDataDisk(string, string) error { return errLinuxOnly }
 func PrepareGuestClientMounts(string, string) error { return errLinuxOnly }
 
 func EnforceGuestReadOnlyInContainerNS(int, string) {}
-
-func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
-	if !strings.HasPrefix(rawSrc, "/") {
-		return "", fmt.Errorf("bind source %q must be an absolute path", rawSrc)
-	}
-	cleaned := path.Clean(rawSrc)
-	blockedPrefixes := []string{
-		"/proc",
-		"/sys",
-		"/dev",
-		"/run/devbox",
-		"/run/devbox-ssh",
-		"/run/devbox-docker",
-		"/run/docker-nri",
-		"/mnt/.devbox-rootdisk",
-		"/mnt/.devbox-docker",
-	}
-	if containerMountPath != "" {
-		blockedPrefixes = append(blockedPrefixes, path.Clean(containerMountPath))
-	}
-	for _, pfx := range blockedPrefixes {
-		if cleaned == pfx || strings.HasPrefix(cleaned, pfx+"/") {
-			return "", fmt.Errorf("bind-mounting %q is forbidden", rawSrc)
-		}
-	}
-	return cleaned, nil
-}
 
 func StageContainerBind(int, string, string, string) (string, string, bool, error) {
 	return "", "", false, errLinuxOnly

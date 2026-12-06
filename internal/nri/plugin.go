@@ -66,6 +66,12 @@ type Plugin struct {
 	podsByKey    map[string]*podEntry
 	keyBySandbox map[string]string
 	tearingDown  map[string]chan struct{}
+
+	lxcfsCacheMu    sync.Mutex
+	lxcfsCachedAt   time.Time
+	lxcfsCachedKey  string
+	lxcfsCachedProc string
+	lxcfsCachedFile []string
 }
 
 func (p *Plugin) initMapsLocked() {
@@ -129,10 +135,10 @@ func (p *Plugin) hostRoot() string {
 	return "/proc/1/root"
 }
 
-func (p *Plugin) activeLXCFSProcDir() string {
+func (p *Plugin) activeLXCFSProc() (string, []string) {
 	root := strings.TrimSpace(p.LXCFSRoot)
 	if root == "" || root == "-" || strings.EqualFold(root, "disabled") {
-		return ""
+		return "", nil
 	}
 	mountInfo := p.HostMountInfo
 	hostRoot := p.HostRoot
@@ -140,7 +146,32 @@ func (p *Plugin) activeLXCFSProcDir() string {
 		mountInfo = "/proc/1/mountinfo"
 		hostRoot = "/proc/1/root"
 	}
-	return ResolveActiveLXCFSProcDir(root, mountInfo, hostRoot)
+	cacheKey := root + "|" + mountInfo + "|" + hostRoot
+	p.lxcfsCacheMu.Lock()
+	if p.lxcfsCachedKey == cacheKey && time.Since(p.lxcfsCachedAt) < 5*time.Second {
+		procDir, files := p.lxcfsCachedProc, p.lxcfsCachedFile
+		p.lxcfsCacheMu.Unlock()
+		return procDir, files
+	}
+	p.lxcfsCacheMu.Unlock()
+
+	procDir := ResolveActiveLXCFSProcDir(root, mountInfo, hostRoot)
+	var files []string
+	if procDir != "" {
+		files = AvailableLXCFSProcFiles(procDir, p.lxcfsHostRoot())
+	}
+	p.lxcfsCacheMu.Lock()
+	p.lxcfsCachedKey = cacheKey
+	p.lxcfsCachedProc = procDir
+	p.lxcfsCachedFile = files
+	p.lxcfsCachedAt = time.Now()
+	p.lxcfsCacheMu.Unlock()
+	return procDir, files
+}
+
+func (p *Plugin) activeLXCFSProcDir() string {
+	dir, _ := p.activeLXCFSProc()
+	return dir
 }
 
 func (p *Plugin) lxcfsHostRoot() string {
@@ -203,7 +234,7 @@ func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containe
 	}
 
 	// Recover persisted pod states from /run/docker-nri/*/private/state.json
-	// and sweep any orphaned docker-nri-* / devbox-* containerd namespaces.
+	// and sweep any orphaned docker-nri-* containerd namespaces.
 	p.recoverFromDisk(liveKeys)
 	SweepOrphanContainerdNamespaces(p.hostOptDir(), p.containerdSock(), liveKeys)
 
@@ -336,10 +367,7 @@ func (p *Plugin) CreateContainer(
 	prevWait := p.tearingDown[podKey]
 	p.mu.Unlock()
 	if prevWait != nil {
-		select {
-		case <-prevWait:
-		case <-time.After(p.teardownWaitMax()):
-		}
+		waitBounded(prevWait, p.teardownWaitMax())
 	}
 
 	podDir := filepath.Join(p.runtimeRoot(), podKey)
@@ -348,14 +376,8 @@ func (p *Plugin) CreateContainer(
 	bindsDir := filepath.Join(privateDir, "binds")
 	dataDir := filepath.Join(p.dataRoot(), podKey)
 
-	for _, dir := range []string{guestDir, privateDir, bindsDir, dataDir} {
-		mode := fs.FileMode(0o700)
-		if dir == podDir || dir == guestDir {
-			mode = 0o755
-		}
-		if mkErr := os.MkdirAll(dir, mode); mkErr != nil {
-			return nil, nil, fmt.Errorf("docker-nri: mkdir %s: %w", dir, mkErr)
-		}
+	if err := ensurePodDirs(guestDir, privateDir, bindsDir, dataDir); err != nil {
+		return nil, nil, err
 	}
 
 	persistentData := false
@@ -412,7 +434,7 @@ func (p *Plugin) CreateContainer(
 		_ = os.MkdirAll(filepath.Join(guestDir, "storage"), 0o555)
 	}
 
-	lxcfsProcDir := p.activeLXCFSProcDir()
+	lxcfsProcDir, lxcfsFiles := p.activeLXCFSProc()
 	guestSock := filepath.Join(guestDir, "docker.sock")
 	daemonSock := filepath.Join(privateDir, "daemon.sock")
 
@@ -436,13 +458,20 @@ func (p *Plugin) CreateContainer(
 		LXCFSProcDir:      lxcfsProcDir,
 	}
 
-	// Shut down any stale proxy from a recreated container in the same sandbox.
+	// Shut down any stale proxy from a recreated container or previous sandbox with the same podKey.
+	var prevProxy *PodProxy
 	p.mu.Lock()
 	p.initMapsLocked()
-	if prev := p.podsByKey[podKey]; prev != nil && prev.proxy != nil {
-		prev.proxy.CloseListener()
+	if prev := p.podsByKey[podKey]; prev != nil {
+		prevProxy = prev.proxy
+		if prevSB := prev.state.Policy.SandboxID; prevSB != "" && prevSB != pod.GetId() {
+			delete(p.keyBySandbox, prevSB)
+		}
 	}
 	p.mu.Unlock()
+	if prevProxy != nil {
+		prevProxy.CloseListener()
+	}
 
 	proxy := p.newConfiguredProxy(pol, guestSock, daemonSock)
 	if err := proxy.ListenAndServeGuestSocket(); err != nil {
@@ -506,12 +535,12 @@ func (p *Plugin) CreateContainer(
 			Options:     []string{"bind", "ro", "nosuid", "nodev", "noexec"},
 		})
 	}
-	if lxcfsProcDir != "" {
+	if lxcfsProcDir != "" && len(lxcfsFiles) > 0 {
 		existingMounts := make(map[string]bool, len(ctr.GetMounts()))
 		for _, m := range ctr.GetMounts() {
 			existingMounts[path.Clean(m.GetDestination())] = true
 		}
-		for _, name := range AvailableLXCFSProcFiles(lxcfsProcDir, p.lxcfsHostRoot()) {
+		for _, name := range lxcfsFiles {
 			dst := "/proc/" + name
 			if existingMounts[dst] {
 				continue
@@ -587,7 +616,7 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 	if err != nil {
 		return nil
 	}
-	pid := p.resolveContainerPID(ctr)
+	pid := p.resolveContainerPID(pod, ctr)
 	if pid <= 1 {
 		return nil
 	}
@@ -601,9 +630,7 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 		privateDir := filepath.Join(podDir, "private")
 		bindsDir := filepath.Join(privateDir, "binds")
 		dataDir := filepath.Join(p.dataRoot(), podKey)
-		for _, d := range []string{guestDir, privateDir, bindsDir, dataDir} {
-			_ = os.MkdirAll(d, 0o700)
-		}
+		_ = ensurePodDirs(guestDir, privateDir, bindsDir, dataDir)
 		guestSock := filepath.Join(guestDir, "docker.sock")
 		daemonSock := filepath.Join(privateDir, "daemon.sock")
 		pol := Policy{
@@ -802,15 +829,11 @@ func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
 	}
 	if waitCh, busy := p.tearingDown[podKey]; busy {
 		p.mu.Unlock()
-		select {
-		case <-waitCh:
-		case <-time.After(p.teardownWaitMax()):
-		}
+		waitBounded(waitCh, p.teardownWaitMax())
 		return
 	}
 
 	entry := p.podsByKey[podKey]
-	delete(p.podsByKey, podKey)
 	if entry == nil {
 		stateFile := filepath.Join(p.runtimeRoot(), podKey, "private", "state.json")
 		raw, err := os.ReadFile(stateFile)
@@ -825,6 +848,18 @@ func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
 		}
 		entry = &podEntry{state: st}
 	}
+	// Never allow a delayed Stop/Remove event for a superseded SandboxID to
+	// tear down a newer live sandbox sharing the same deterministic podKey.
+	if podID := pod.GetId(); podID != "" {
+		entry.mu.Lock()
+		ownerSB := entry.state.Policy.SandboxID
+		entry.mu.Unlock()
+		if ownerSB != "" && ownerSB != podID {
+			p.mu.Unlock()
+			return
+		}
+	}
+	delete(p.podsByKey, podKey)
 	doneCh := make(chan struct{})
 	p.tearingDown[podKey] = doneCh
 	p.mu.Unlock()
@@ -846,16 +881,34 @@ func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
 		p.teardownByState(st)
 	}()
 
+	waitBounded(doneCh, p.teardownWaitMax())
+}
+
+func waitBounded(ch <-chan struct{}, d time.Duration) {
 	select {
-	case <-doneCh:
-	case <-time.After(p.teardownWaitMax()):
+	case <-ch:
+		return
+	default:
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ch:
+	case <-t.C:
 	}
 }
 
 func (p *Plugin) teardownByState(st PodState) {
 	podKey := st.Policy.PodKey
-	if podKey == "" {
+	if podKey == "" || !validPodKeyRe.MatchString(podKey) {
 		return
+	}
+	if st.Policy.SandboxID != "" {
+		p.mu.Lock()
+		if p.keyBySandbox != nil && p.keyBySandbox[st.Policy.SandboxID] == podKey {
+			delete(p.keyBySandbox, st.Policy.SandboxID)
+		}
+		p.mu.Unlock()
 	}
 	dockerdPID := st.DockerdPID
 	if pidBytes, err := os.ReadFile(filepath.Join(st.Policy.PrivateDir, "dockerd.pid")); err == nil {
@@ -893,7 +946,19 @@ func (p *Plugin) newConfiguredProxy(pol Policy, guestSock, daemonSock string) *P
 	return proxy
 }
 
-func (p *Plugin) resolveContainerPID(ctr *api.Container) int {
+func ensurePodDirs(guestDir, privateDir, bindsDir, dataDir string) error {
+	if err := os.MkdirAll(guestDir, 0o755); err != nil {
+		return fmt.Errorf("docker-nri: mkdir %s: %w", guestDir, err)
+	}
+	for _, dir := range [3]string{privateDir, bindsDir, dataDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("docker-nri: mkdir %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+func (p *Plugin) resolveContainerPID(pod *api.PodSandbox, ctr *api.Container) int {
 	if pid := int(ctr.GetPid()); pid > 1 {
 		return pid
 	}
@@ -901,8 +966,17 @@ func (p *Plugin) resolveContainerPID(ctr *api.Container) int {
 	if cid == "" {
 		return 0
 	}
+	walkRoot := p.cgroupRoot()
+	if pod != nil && int(pod.GetPid()) > 1 {
+		if podCg, _, err := ResolvePodCgroupsWithProc(int(pod.GetPid()), p.procRoot(), p.cgroupRoot()); err == nil && podCg != "" && podCg != "/" {
+			cand := filepath.Join(p.cgroupRoot(), strings.TrimPrefix(podCg, "/"))
+			if fi, sErr := os.Stat(cand); sErr == nil && fi.IsDir() {
+				walkRoot = cand
+			}
+		}
+	}
 	var found int
-	_ = filepath.WalkDir(p.cgroupRoot(), func(pathStr string, d fs.DirEntry, err error) error {
+	_ = filepath.WalkDir(walkRoot, func(pathStr string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil
 		}
@@ -965,14 +1039,14 @@ func prependPathEnv(rawEnv []string, binDir string) string {
 }
 
 func writeStateFiles(privateDir string, st PodState) error {
-	polBytes, err := json.MarshalIndent(st.Policy, "", "  ")
+	polBytes, err := json.Marshal(st.Policy)
 	if err != nil {
 		return err
 	}
 	if err := writeFileAtomic(filepath.Join(privateDir, "policy.json"), polBytes, 0o600); err != nil {
 		return err
 	}
-	stBytes, err := json.MarshalIndent(st, "", "  ")
+	stBytes, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}

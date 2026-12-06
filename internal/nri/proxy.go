@@ -30,7 +30,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,7 +37,28 @@ import (
 	"time"
 )
 
-var apiVersionPrefixRe = regexp.MustCompile(`^/v[0-9]+\.[0-9]+(/|$)`)
+var (
+	dockerTargetURL, _ = url.Parse("http://docker")
+	proxyBufferPool    = &byteSlicePool{
+		pool: sync.Pool{
+			New: func() any { return new([32 * 1024]byte) },
+		},
+	}
+)
+
+type byteSlicePool struct {
+	pool sync.Pool
+}
+
+func (p *byteSlicePool) Get() []byte {
+	return p.pool.Get().(*[32 * 1024]byte)[:]
+}
+
+func (p *byteSlicePool) Put(b []byte) {
+	if len(b) == 32*1024 {
+		p.pool.Put((*[32 * 1024]byte)(b))
+	}
+}
 
 // BaselineAllowedCapNames lists the Linux capabilities allowed inside inner
 // containers (matching DevBox PSA baseline without CAP_SYS_ADMIN, CAP_NET_ADMIN,
@@ -69,11 +89,14 @@ type PodProxy struct {
 	guestSock     string
 	listener      net.Listener
 	server        *http.Server
+	transport     *http.Transport
 	reverseProxy  *httputil.ReverseProxy
 	daemonClient  *http.Client
 	readyCh       chan struct{}
 	readyOnce     sync.Once
 	closedCh      chan struct{}
+	closeCtx      context.Context
+	closeCancel   context.CancelFunc
 	closeOnce     sync.Once
 	readyTimeout  time.Duration
 	Logf          func(format string, args ...any)
@@ -87,6 +110,10 @@ type PodProxy struct {
 	usageRefreshing bool
 	usageCachedAt   time.Time
 	usageBytes      int64
+
+	// Coalesced staged-bind reconciliation state.
+	reconcileRunning bool
+	reconcilePending bool
 
 	// Staged bind reference tracking.
 	stagedPaths      map[string]string   // bindKey -> stagedHostPath
@@ -102,22 +129,29 @@ func NewPodProxy(policy Policy, guestSock, daemonSock string) *PodProxy {
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", daemonSock)
 		},
-		DisableCompression: true,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+		DisableCompression:  true,
 	}
-	targetURL, _ := url.Parse("http://docker")
-	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	rp := httputil.NewSingleHostReverseProxy(dockerTargetURL)
 	rp.Transport = transport
+	rp.BufferPool = proxyBufferPool
 	rp.FlushInterval = -1
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	p := &PodProxy{
-		policy:         policy,
-		daemonSock:     daemonSock,
-		guestSock:      guestSock,
-		reverseProxy:   rp,
-		daemonClient:   &http.Client{Transport: transport, Timeout: 5 * time.Second},
-		readyCh:        make(chan struct{}),
-		closedCh:       make(chan struct{}),
-		readyTimeout:   35 * time.Second,
+		policy:           policy,
+		daemonSock:       daemonSock,
+		guestSock:        guestSock,
+		transport:        transport,
+		reverseProxy:     rp,
+		daemonClient:     &http.Client{Transport: transport, Timeout: 5 * time.Second},
+		readyCh:          make(chan struct{}),
+		closedCh:         make(chan struct{}),
+		closeCtx:         closeCtx,
+		closeCancel:      closeCancel,
+		readyTimeout:     35 * time.Second,
 		StageBindFn:      StageContainerBind,
 		UnmountBindFn:    UnmountStagedBind,
 		StatfsFn:         StatfsVolumeBytes,
@@ -187,29 +221,37 @@ func (p *PodProxy) MarkReady() {
 	})
 }
 
-// WaitUntilDaemonReady polls GET /_ping on daemon.sock until 200 OK or close.
+// WaitUntilDaemonReady polls GET /_ping on daemon.sock until 200 OK or close,
+// using bounded exponential backoff so stalled daemons never churn CPU or heap.
 func (p *PodProxy) WaitUntilDaemonReady() {
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
+	backoff := 25 * time.Millisecond
+	const maxBackoff = 500 * time.Millisecond
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+
+	req, err := http.NewRequestWithContext(p.closeCtx, http.MethodGet, "http://docker/_ping", nil)
+	if err != nil {
+		return
+	}
 	for {
 		select {
 		case <-p.closedCh:
 			return
 		case <-p.readyCh:
 			return
-		case <-ticker.C:
-			req, err := http.NewRequest(http.MethodGet, "http://docker/_ping", nil)
-			if err != nil {
-				continue
-			}
-			resp, err := p.daemonClient.Do(req)
-			if err == nil {
+		case <-timer.C:
+			resp, doErr := p.daemonClient.Do(req)
+			if doErr == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
 					p.MarkReady()
 					return
 				}
 			}
+			if backoff < maxBackoff {
+				backoff = min(backoff*2, maxBackoff)
+			}
+			timer.Reset(backoff)
 		}
 	}
 }
@@ -218,11 +260,13 @@ func (p *PodProxy) WaitUntilDaemonReady() {
 // DaemonSet graceful shutdown so live DevBoxes seamlessly reconnect to the new pod).
 func (p *PodProxy) CloseListener() {
 	p.closeOnce.Do(func() {
+		p.closeCancel()
 		close(p.closedCh)
 	})
 	p.mu.Lock()
 	srv := p.server
 	ln := p.listener
+	tr := p.transport
 	p.mu.Unlock()
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -230,6 +274,9 @@ func (p *PodProxy) CloseListener() {
 		cancel()
 	} else if ln != nil {
 		_ = ln.Close()
+	}
+	if tr != nil {
+		tr.CloseIdleConnections()
 	}
 }
 
@@ -290,7 +337,7 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if isContainerRemovalEndpoint(r.Method, normPath) {
 		p.triggerAsyncQuotaRefresh()
-		go p.reconcileStagedBinds()
+		p.triggerReconcileStagedBinds()
 	}
 }
 
@@ -315,19 +362,36 @@ func (p *PodProxy) waitReady(ctx context.Context) bool {
 }
 
 func stripAPIVersion(rawPath string) string {
-	cleaned := path.Clean("/" + strings.TrimPrefix(rawPath, "/"))
-	if loc := apiVersionPrefixRe.FindStringIndex(cleaned); loc != nil {
-		rest := cleaned[loc[1]:]
-		if !strings.HasPrefix(rest, "/") {
-			rest = "/" + rest
+	cleaned := rawPath
+	if rawPath == "" || rawPath[0] != '/' || strings.Contains(rawPath, "//") || strings.Contains(rawPath, "/.") || (len(rawPath) > 1 && rawPath[len(rawPath)-1] == '/') {
+		cleaned = path.Clean("/" + strings.TrimPrefix(rawPath, "/"))
+	}
+	// Match ^/v[0-9]+\.[0-9]+(/|$) without regex overhead.
+	if len(cleaned) >= 5 && cleaned[0] == '/' && cleaned[1] == 'v' {
+		i := 2
+		for i < len(cleaned) && cleaned[i] >= '0' && cleaned[i] <= '9' {
+			i++
 		}
-		return path.Clean(rest)
+		if i > 2 && i < len(cleaned) && cleaned[i] == '.' {
+			j := i + 1
+			for j < len(cleaned) && cleaned[j] >= '0' && cleaned[j] <= '9' {
+				j++
+			}
+			if j > i+1 {
+				if j == len(cleaned) {
+					return "/"
+				}
+				if cleaned[j] == '/' {
+					return cleaned[j:]
+				}
+			}
+		}
 	}
 	return cleaned
 }
 
 func isBlockedEndpoint(normPath string) bool {
-	for _, blocked := range []string{"/plugins", "/swarm", "/nodes", "/services", "/secrets", "/configs"} {
+	for _, blocked := range [6]string{"/plugins", "/swarm", "/nodes", "/services", "/secrets", "/configs"} {
 		if normPath == blocked || strings.HasPrefix(normPath, blocked+"/") {
 			return true
 		}
@@ -465,10 +529,33 @@ func (p *PodProxy) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
+func readBodyLimited(r *http.Request, maxBytes int64) ([]byte, error) {
+	defer func() { _ = r.Body.Close() }()
+	lr := io.LimitReader(r.Body, maxBytes+1)
+	if r.ContentLength > 0 && r.ContentLength <= maxBytes {
+		buf := make([]byte, 0, r.ContentLength)
+		b := bytes.NewBuffer(buf)
+		if _, err := b.ReadFrom(lr); err != nil {
+			return nil, err
+		}
+		if int64(b.Len()) > maxBytes {
+			return nil, fmt.Errorf("request body exceeds %d bytes", maxBytes)
+		}
+		return b.Bytes(), nil
+	}
+	data, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("request body exceeds %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
 func (p *PodProxy) handleContainerUpdate(w http.ResponseWriter, r *http.Request) {
 	const maxUpdateBody = 1 << 20 // 1 MiB
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxUpdateBody))
-	_ = r.Body.Close()
+	bodyBytes, err := readBodyLimited(r, maxUpdateBody)
 	if err != nil {
 		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("read container update payload: %v", err))
 		return
@@ -502,27 +589,49 @@ func (p *PodProxy) handleContainerUpdate(w http.ResponseWriter, r *http.Request)
 	p.reverseProxy.ServeHTTP(w, r)
 }
 
-func sanitizeContainerUpdate(pol Policy, payload map[string]any) error {
-	canon := canonicalizeMapKeys(payload)
+var canonicalUpdateKeys = map[string]string{
+	"devices":           "Devices",
+	"devicecgrouprules": "DeviceCgroupRules",
+	"kernelmemory":      "KernelMemory",
+	"kernelmemorytcp":   "KernelMemoryTCP",
+	"oomkilldisable":    "OomKillDisable",
+	"cpusetcpus":        "CpusetCpus",
+	"cpusetmems":        "CpusetMems",
+	"blkioweight":       "BlkioWeight",
+	"memory":            "Memory",
+	"memoryswap":        "MemorySwap",
+	"memoryreservation": "MemoryReservation",
+	"nanocpus":          "NanoCpus",
+	"cpuquota":          "CpuQuota",
+	"cpuperiod":         "CpuPeriod",
+	"pidslimit":         "PidsLimit",
+}
 
-	if rawDevs, ok := canon["devices"]; ok && rawDevs != nil {
+func sanitizeContainerUpdate(pol Policy, payload map[string]any) error {
+	if err := normalizeMapKeys(payload, canonicalUpdateKeys); err != nil {
+		return err
+	}
+
+	if rawDevs, ok := payload["Devices"]; ok && rawDevs != nil {
 		if s, isSlice := rawDevs.([]any); !isSlice || len(s) > 0 {
 			return errors.New("docker-nri: updating container Devices is forbidden")
 		}
 	}
-	if rawRules, ok := canon["devicecgrouprules"]; ok && rawRules != nil {
+	if rawRules, ok := payload["DeviceCgroupRules"]; ok && rawRules != nil {
 		if s, isSlice := rawRules.([]any); !isSlice || len(s) > 0 {
 			return errors.New("docker-nri: custom DeviceCgroupRules are forbidden")
 		}
 	}
-	deleteCI(payload, "Devices", "DeviceCgroupRules", "KernelMemory", "KernelMemoryTCP", "OomKillDisable", "CpusetCpus", "CpusetMems", "BlkioWeight")
+	for _, k := range []string{"Devices", "DeviceCgroupRules", "KernelMemory", "KernelMemoryTCP", "OomKillDisable", "CpusetCpus", "CpusetMems", "BlkioWeight"} {
+		delete(payload, k)
+	}
 
 	if pol.MemoryLimitBytes > 0 {
-		for _, k := range []string{"Memory", "MemorySwap", "MemoryReservation"} {
-			if raw, exists := getCI(payload, k); exists && raw != nil {
+		for _, k := range [3]string{"Memory", "MemorySwap", "MemoryReservation"} {
+			if raw, exists := payload[k]; exists && raw != nil {
 				if v, ok := toInt64(raw); ok {
 					if v < 0 || (v > 0 && v > pol.MemoryLimitBytes) {
-						setCI(payload, k, pol.MemoryLimitBytes)
+						payload[k] = pol.MemoryLimitBytes
 					}
 				}
 			}
@@ -531,22 +640,22 @@ func sanitizeContainerUpdate(pol Policy, payload map[string]any) error {
 
 	if pol.CPUQuota > 0 && pol.CPUPeriod > 0 {
 		maxNano := int64(float64(pol.CPUQuota) / float64(pol.CPUPeriod) * 1e9)
-		if raw, exists := getCI(payload, "NanoCpus"); exists && raw != nil {
+		if raw, exists := payload["NanoCpus"]; exists && raw != nil {
 			if v, ok := toInt64(raw); ok && (v < 0 || (v > 0 && v > maxNano)) {
-				setCI(payload, "NanoCpus", maxNano)
+				payload["NanoCpus"] = maxNano
 			}
 		}
-		if rawQ, exists := getCI(payload, "CpuQuota"); exists && rawQ != nil {
+		if rawQ, exists := payload["CpuQuota"]; exists && rawQ != nil {
 			if q, ok := toInt64(rawQ); ok {
 				per := int64(100000)
-				if rawP, pExists := getCI(payload, "CpuPeriod"); pExists && rawP != nil {
+				if rawP, pExists := payload["CpuPeriod"]; pExists && rawP != nil {
 					if pVal, pOK := toInt64(rawP); pOK && pVal > 0 {
 						per = pVal
 					}
 				}
 				if q < 0 || (q > 0 && float64(q)/float64(per) > float64(pol.CPUQuota)/float64(pol.CPUPeriod)) {
-					setCI(payload, "CpuQuota", pol.CPUQuota)
-					setCI(payload, "CpuPeriod", pol.CPUPeriod)
+					payload["CpuQuota"] = pol.CPUQuota
+					payload["CpuPeriod"] = pol.CPUPeriod
 				}
 			}
 		}
@@ -556,9 +665,9 @@ func sanitizeContainerUpdate(pol Policy, payload map[string]any) error {
 	if pol.PidsLimit > 0 && pol.PidsLimit < maxPids {
 		maxPids = pol.PidsLimit
 	}
-	if rawPids, exists := getCI(payload, "PidsLimit"); exists && rawPids != nil {
+	if rawPids, exists := payload["PidsLimit"]; exists && rawPids != nil {
 		if p, ok := toInt64(rawPids); ok && (p <= 0 || p > maxPids) {
-			setCI(payload, "PidsLimit", maxPids)
+			payload["PidsLimit"] = maxPids
 		}
 	}
 	return nil
@@ -705,25 +814,44 @@ func formatBytesIEC(b int64) string {
 	}
 }
 
+var canonicalVolumeCreateKeys = map[string]string{
+	"name":       "Name",
+	"driver":     "Driver",
+	"driveropts": "DriverOpts",
+	"opts":       "Opts",
+}
+
 func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
 	const maxVolumeBody = 1 << 20 // 1 MiB
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxVolumeBody))
-	_ = r.Body.Close()
+	bodyBytes, err := readBodyLimited(r, maxVolumeBody)
 	if err != nil {
 		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("read volume create payload: %v", err))
 		return
 	}
 
-	var payload map[string]any
 	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		var payload map[string]any
 		if err := json.Unmarshal(bodyBytes, &payload); err != nil {
 			writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("invalid volume create JSON: %v", err))
+			return
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		if err := normalizeMapKeys(payload, canonicalVolumeCreateKeys); err != nil {
+			writeDockerError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := validateVolumeCreatePayload(payload); err != nil {
 			writeDockerError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		rewritten, mErr := json.Marshal(payload)
+		if mErr != nil {
+			writeDockerError(w, http.StatusInternalServerError, fmt.Sprintf("marshal volume create payload: %v", mErr))
+			return
+		}
+		bodyBytes = rewritten
 	}
 
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -733,25 +861,27 @@ func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateVolumeCreatePayload(payload map[string]any) error {
-	for k, v := range payload {
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "name":
-			if s, ok := v.(string); ok {
-				if err := validateVolumeName(s); err != nil {
-					return err
-				}
-			}
-		case "driver":
-			if s, ok := v.(string); ok {
-				drv := strings.TrimSpace(s)
-				if drv != "" && !strings.EqualFold(drv, "local") {
-					return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", drv)
-				}
-			}
-		case "driveropts", "opts":
-			if v == nil {
-				continue
-			}
+	if rawName, ok := payload["Name"]; ok && rawName != nil {
+		s, isStr := rawName.(string)
+		if !isStr {
+			return errors.New("docker-nri: invalid volume Name")
+		}
+		if err := validateVolumeName(s); err != nil {
+			return err
+		}
+	}
+	if rawDrv, ok := payload["Driver"]; ok && rawDrv != nil {
+		s, isStr := rawDrv.(string)
+		if !isStr {
+			return errors.New("docker-nri: invalid volume Driver")
+		}
+		drv := strings.TrimSpace(s)
+		if drv != "" && !strings.EqualFold(drv, "local") {
+			return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", drv)
+		}
+	}
+	for _, optKey := range [2]string{"DriverOpts", "Opts"} {
+		if v, exists := payload[optKey]; exists && v != nil {
 			optsMap, ok := v.(map[string]any)
 			if !ok || len(optsMap) > 0 {
 				return errors.New("docker-nri: volume driver options (o=bind, device, type) are forbidden")
@@ -763,8 +893,7 @@ func validateVolumeCreatePayload(payload map[string]any) error {
 
 func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	const maxCreateBody = 16 << 20 // 16 MiB
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBody))
-	_ = r.Body.Close()
+	bodyBytes, err := readBodyLimited(r, maxCreateBody)
 	if err != nil {
 		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("read create payload: %v", err))
 		return
@@ -795,7 +924,7 @@ func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request)
 	r.ContentLength = int64(len(newBody))
 	r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
 
-	rec := &statusCaptureWriter{ResponseWriter: w, buf: &bytes.Buffer{}}
+	rec := &statusCaptureWriter{ResponseWriter: w, buf: bytes.NewBuffer(make([]byte, 0, 128))}
 	p.reverseProxy.ServeHTTP(rec, r)
 
 	var createdID string
@@ -810,32 +939,130 @@ func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request)
 	p.releasePendingBinds(stagedKeys, createdID)
 }
 
+var canonicalTopLevelKeys = map[string]string{
+	"hostconfig": "HostConfig",
+	"env":        "Env",
+	"labels":     "Labels",
+}
+
+var canonicalHostConfigKeys = map[string]string{
+	"binds":             "Binds",
+	"mounts":            "Mounts",
+	"devicerequests":    "DeviceRequests",
+	"devices":           "Devices",
+	"devicecgrouprules": "DeviceCgroupRules",
+	"pidmode":           "PidMode",
+	"networkmode":       "NetworkMode",
+	"ipcmode":           "IpcMode",
+	"utsmode":           "UTSMode",
+	"usernsmode":        "UsernsMode",
+	"cgroup":            "Cgroup",
+	"cgroupnsmode":      "CgroupnsMode",
+	"cgroupparent":      "CgroupParent",
+	"privileged":        "Privileged",
+	"securityopt":       "SecurityOpt",
+	"runtime":           "Runtime",
+	"volumedriver":      "VolumeDriver",
+	"capadd":            "CapAdd",
+	"logconfig":         "LogConfig",
+	"oomkilldisable":    "OomKillDisable",
+	"oomscoreadj":       "OomScoreAdj",
+	"shmsize":           "ShmSize",
+	"ulimits":           "Ulimits",
+	"kernelmemory":      "KernelMemory",
+	"kernelmemorytcp":   "KernelMemoryTCP",
+	"sysctls":           "Sysctls",
+	"tmpfs":             "Tmpfs",
+	"maskedpaths":       "MaskedPaths",
+	"readonlypaths":     "ReadonlyPaths",
+}
+
+var canonicalMountKeys = map[string]string{
+	"type":          "Type",
+	"source":        "Source",
+	"target":        "Target",
+	"readonly":      "ReadOnly",
+	"bindoptions":   "BindOptions",
+	"volumeoptions": "VolumeOptions",
+	"tmpfsoptions":  "TmpfsOptions",
+}
+
+var canonicalDeviceReqKeys = map[string]string{
+	"driver":       "Driver",
+	"count":        "Count",
+	"deviceids":    "DeviceIDs",
+	"capabilities": "Capabilities",
+	"options":      "Options",
+}
+
+var canonicalLogConfigKeys = map[string]string{
+	"type":   "Type",
+	"config": "Config",
+}
+
+var canonicalUlimitKeys = map[string]string{
+	"name": "Name",
+	"soft": "Soft",
+	"hard": "Hard",
+}
+
 func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (map[string]any, []string, int, error) {
-	hc, _ := payload["HostConfig"].(map[string]any)
-	if hc == nil {
+	if payload == nil {
+		return nil, nil, http.StatusBadRequest, errors.New("docker-nri: empty container create payload")
+	}
+	if err := normalizeMapKeys(payload, canonicalTopLevelKeys); err != nil {
+		return nil, nil, http.StatusBadRequest, err
+	}
+
+	var hc map[string]any
+	if rawHC, exists := payload["HostConfig"]; exists && rawHC != nil {
+		var ok bool
+		hc, ok = rawHC.(map[string]any)
+		if !ok {
+			return nil, nil, http.StatusBadRequest, errors.New("docker-nri: invalid HostConfig")
+		}
+		if err := normalizeMapKeys(hc, canonicalHostConfigKeys); err != nil {
+			return nil, nil, http.StatusBadRequest, err
+		}
+	} else {
 		hc = map[string]any{}
 	}
 	payload["HostConfig"] = hc
 
 	// 1. Strip privileged / host-escape knobs at the API boundary (docker-nri-runc
 	// enforces the identical invariants again on OCI config.json).
-	if rawVD, ok := getCI(hc, "VolumeDriver"); ok && rawVD != nil {
-		if s, isStr := rawVD.(string); isStr {
-			vd := strings.TrimSpace(s)
-			if vd != "" && !strings.EqualFold(vd, "local") {
-				return nil, nil, http.StatusBadRequest, fmt.Errorf("docker-nri: custom VolumeDriver %q is forbidden", vd)
-			}
+	if rawVD, ok := hc["VolumeDriver"]; ok && rawVD != nil {
+		s, isStr := rawVD.(string)
+		if !isStr {
+			return nil, nil, http.StatusBadRequest, errors.New("docker-nri: invalid HostConfig.VolumeDriver")
+		}
+		vd := strings.TrimSpace(s)
+		if vd != "" && !strings.EqualFold(vd, "local") {
+			return nil, nil, http.StatusBadRequest, fmt.Errorf("docker-nri: custom VolumeDriver %q is forbidden", vd)
 		}
 	}
 	if err := sanitizeHostConfigSecurityKnobs(pol, hc); err != nil {
 		return nil, nil, http.StatusBadRequest, err
 	}
-	deleteCI(hc, "VolumeDriver", "SecurityOpt", "CgroupParent", "UsernsMode", "Devices", "DeviceCgroupRules", "OomKillDisable", "KernelMemory", "KernelMemoryTCP")
-	setCI(hc, "Privileged", false)
-	setCI(hc, "CgroupnsMode", "private")
-	setCI(hc, "Runtime", "docker-nri-runc")
-	sanitizeCapAdd(hc)
-
+	for _, k := range [12]string{
+		"VolumeDriver", "SecurityOpt", "CgroupParent", "UsernsMode",
+		"Devices", "DeviceCgroupRules", "OomKillDisable", "KernelMemory",
+		"KernelMemoryTCP", "Cgroup", "MaskedPaths", "ReadonlyPaths",
+	} {
+		delete(hc, k)
+	}
+	hc["Privileged"] = false
+	hc["CgroupnsMode"] = "private"
+	hc["Runtime"] = "docker-nri-runc"
+	if err := sanitizeCapAdd(hc); err != nil {
+		return nil, nil, http.StatusBadRequest, err
+	}
+	if err := sanitizeSysctls(hc); err != nil {
+		return nil, nil, http.StatusBadRequest, err
+	}
+	if err := sanitizeTmpfsMap(pol, hc); err != nil {
+		return nil, nil, http.StatusBadRequest, err
+	}
 	if err := rewritePIDMode(pol, payload, hc); err != nil {
 		return nil, nil, http.StatusBadRequest, err
 	}
@@ -854,30 +1081,38 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 
 	// 2. Rewrite HostConfig.Binds.
 	var rewrittenBinds []string
-	mountedDestinations := map[string]struct{}{}
-	if rawBinds, ok := hc["Binds"].([]any); ok {
+	if rawBindsVal, hasBinds := hc["Binds"]; hasBinds && rawBindsVal != nil {
+		rawBinds, ok := rawBindsVal.([]any)
+		if !ok {
+			return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: HostConfig.Binds must be an array")
+		}
+		rewrittenBinds = make([]string, 0, len(rawBinds))
 		for _, item := range rawBinds {
 			specStr, ok := item.(string)
 			if !ok {
 				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: HostConfig.Binds entry must be string")
 			}
-			newSpec, dst, bErr := rewriteBindSpec(specStr, stageOne)
+			newSpec, _, bErr := rewriteBindSpec(specStr, stageOne)
 			if bErr != nil {
 				return nil, stagedKeys, http.StatusBadRequest, bErr
-			}
-			if dst != "" {
-				mountedDestinations[path.Clean(dst)] = struct{}{}
 			}
 			rewrittenBinds = append(rewrittenBinds, newSpec)
 		}
 	}
 
 	// 3. Rewrite HostConfig.Mounts.
-	if rawMounts, ok := hc["Mounts"].([]any); ok {
+	if rawMountsVal, hasMounts := hc["Mounts"]; hasMounts && rawMountsVal != nil {
+		rawMounts, ok := rawMountsVal.([]any)
+		if !ok {
+			return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: HostConfig.Mounts must be an array")
+		}
 		for _, item := range rawMounts {
 			m, ok := item.(map[string]any)
 			if !ok {
 				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: HostConfig.Mounts entry must be object")
+			}
+			if err := normalizeMapKeys(m, canonicalMountKeys); err != nil {
+				return nil, stagedKeys, http.StatusBadRequest, err
 			}
 			mType, _ := m["Type"].(string)
 			mType = strings.ToLower(strings.TrimSpace(mType))
@@ -886,9 +1121,6 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 			}
 			src, _ := m["Source"].(string)
 			target, _ := m["Target"].(string)
-			if target != "" {
-				mountedDestinations[path.Clean(target)] = struct{}{}
-			}
 			switch mType {
 			case "volume":
 				if err := validateVolumeName(src); err != nil {
@@ -898,7 +1130,21 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 					return nil, stagedKeys, http.StatusBadRequest, err
 				}
 			case "tmpfs":
-				// Safe in-memory mount inside container MountNS.
+				if err := validateTmpfsDestination(pol, target); err != nil {
+					return nil, stagedKeys, http.StatusBadRequest, err
+				}
+				if rawOpts, hasOpts := m["TmpfsOptions"]; hasOpts && rawOpts != nil {
+					tOpts, ok := rawOpts.(map[string]any)
+					if !ok {
+						return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: invalid Mounts.TmpfsOptions")
+					}
+					if err := normalizeMapKeys(tOpts, nil); err != nil {
+						return nil, stagedKeys, http.StatusBadRequest, err
+					}
+					if err := sanitizeTmpfsOptions(pol, tOpts); err != nil {
+						return nil, stagedKeys, http.StatusBadRequest, err
+					}
+				}
 			case "bind":
 				if !strings.HasPrefix(src, "/") {
 					return nil, stagedKeys, http.StatusBadRequest,
@@ -910,7 +1156,14 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 				}
 				m["Source"] = stagedPath
 				if bindOpts, ok := m["BindOptions"].(map[string]any); ok {
-					delete(bindOpts, "Propagation")
+					if err := normalizeMapKeys(bindOpts, nil); err != nil {
+						return nil, stagedKeys, http.StatusBadRequest, err
+					}
+					for bk := range bindOpts {
+						if strings.EqualFold(strings.TrimSpace(bk), "propagation") {
+							delete(bindOpts, bk)
+						}
+					}
 				}
 			default:
 				return nil, stagedKeys, http.StatusBadRequest,
@@ -920,26 +1173,39 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 	}
 
 	// 4. Expand HostConfig.DeviceRequests (--gpus) from the Pod's GPU snapshot.
-	if rawReqs, ok := hc["DeviceRequests"].([]any); ok && len(rawReqs) > 0 {
-		gpuDevs, needGPU, gErr := resolveDeviceRequests(pol.GPUDevices, rawReqs)
-		if gErr != nil {
-			return nil, stagedKeys, http.StatusBadRequest, gErr
+	if rawReqsVal, hasReqs := hc["DeviceRequests"]; hasReqs && rawReqsVal != nil {
+		rawReqs, ok := rawReqsVal.([]any)
+		if !ok {
+			return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: HostConfig.DeviceRequests must be an array")
 		}
-		if needGPU {
-			devList := make([]map[string]any, 0, len(gpuDevs))
-			for _, d := range gpuDevs {
-				hostDev := d.HostPath
-				if hostDev == "" {
-					hostDev = d.Path
+		if len(rawReqs) > 0 {
+			for _, item := range rawReqs {
+				if req, isMap := item.(map[string]any); isMap {
+					if err := normalizeMapKeys(req, canonicalDeviceReqKeys); err != nil {
+						return nil, stagedKeys, http.StatusBadRequest, err
+					}
 				}
-				devList = append(devList, map[string]any{
-					"PathOnHost":        hostDev,
-					"PathInContainer":   d.Path,
-					"CgroupPermissions": "rwm",
-				})
 			}
-			hc["Devices"] = devList
-			injectVoidNvidiaEnv(payload)
+			gpuDevs, needGPU, gErr := resolveDeviceRequests(pol.GPUDevices, rawReqs)
+			if gErr != nil {
+				return nil, stagedKeys, http.StatusBadRequest, gErr
+			}
+			if needGPU {
+				devList := make([]map[string]any, 0, len(gpuDevs))
+				for _, d := range gpuDevs {
+					hostDev := d.HostPath
+					if hostDev == "" {
+						hostDev = d.Path
+					}
+					devList = append(devList, map[string]any{
+						"PathOnHost":        hostDev,
+						"PathInContainer":   d.Path,
+						"CgroupPermissions": "rwm",
+					})
+				}
+				hc["Devices"] = devList
+				injectVoidNvidiaEnv(payload)
+			}
 		}
 		delete(hc, "DeviceRequests")
 	}
@@ -950,6 +1216,160 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 		delete(hc, "Binds")
 	}
 	return payload, stagedKeys, http.StatusOK, nil
+}
+
+func sanitizeSysctls(hc map[string]any) error {
+	raw, exists := hc["Sysctls"]
+	if !exists || raw == nil {
+		return nil
+	}
+	sysctls, ok := raw.(map[string]any)
+	if !ok {
+		return errors.New("docker-nri: invalid HostConfig.Sysctls")
+	}
+	if len(sysctls) == 0 {
+		return nil
+	}
+	netMode, _ := hc["NetworkMode"].(string)
+	nm := strings.ToLower(strings.TrimSpace(netMode))
+	if nm == "host" || strings.HasPrefix(nm, "container:") {
+		return errors.New("docker-nri: sysctls are forbidden when sharing Pod or sibling network namespace")
+	}
+	for k := range sysctls {
+		if !isAllASCII(k) {
+			return fmt.Errorf("docker-nri: non-ASCII sysctl key %q is forbidden", k)
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !strings.HasPrefix(lk, "net.ipv4.") && !strings.HasPrefix(lk, "net.ipv6.") {
+			return fmt.Errorf("docker-nri: sysctl %q is forbidden in Pod sandbox mode (only net.ipv4.*/net.ipv6.* allowed)", k)
+		}
+	}
+	return nil
+}
+
+func validateTmpfsDestination(pol Policy, dst string) error {
+	trimmed := strings.TrimSpace(dst)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("docker-nri: tmpfs destination %q must be an absolute path", dst)
+	}
+	cleaned := path.Clean(trimmed)
+	for _, pfx := range []string{"/proc", "/sys", "/dev"} {
+		if cleaned == pfx || strings.HasPrefix(cleaned, pfx+"/") {
+			return fmt.Errorf("docker-nri: tmpfs destination %q is forbidden", dst)
+		}
+	}
+	for _, p := range []string{pol.MountPath, pol.DataMountPath} {
+		if p != "" {
+			cp := path.Clean(p)
+			if cleaned == cp || strings.HasPrefix(cleaned, cp+"/") {
+				return fmt.Errorf("docker-nri: tmpfs destination %q is forbidden", dst)
+			}
+		}
+	}
+	return nil
+}
+
+func sanitizeTmpfsOptions(pol Policy, opts map[string]any) error {
+	for k, v := range opts {
+		if strings.EqualFold(strings.TrimSpace(k), "sizebytes") && v != nil {
+			sz, ok := toInt64(v)
+			if !ok || sz < 0 {
+				return errors.New("docker-nri: invalid TmpfsOptions.SizeBytes")
+			}
+			if pol.MemoryLimitBytes > 0 && sz > pol.MemoryLimitBytes {
+				opts[k] = pol.MemoryLimitBytes
+			}
+		}
+	}
+	return nil
+}
+
+func sanitizeTmpfsMap(pol Policy, hc map[string]any) error {
+	raw, exists := hc["Tmpfs"]
+	if !exists || raw == nil {
+		return nil
+	}
+	tmpfsMap, ok := raw.(map[string]any)
+	if !ok {
+		return errors.New("docker-nri: invalid HostConfig.Tmpfs")
+	}
+	for dst, optVal := range tmpfsMap {
+		if !isAllASCII(dst) {
+			return fmt.Errorf("docker-nri: non-ASCII tmpfs destination %q is forbidden", dst)
+		}
+		if err := validateTmpfsDestination(pol, dst); err != nil {
+			return err
+		}
+		optStr, _ := optVal.(string)
+		tmpfsMap[dst] = sanitizeTmpfsMountOpts(pol, optStr)
+	}
+	return nil
+}
+
+func sanitizeTmpfsMountOpts(pol Policy, rawOpts string) string {
+	var out []string
+	hasNosuid, hasNodev := false, false
+	for tok := range strings.SplitSeq(rawOpts, ",") {
+		t := strings.TrimSpace(tok)
+		if t == "" {
+			continue
+		}
+		lt := strings.ToLower(t)
+		switch lt {
+		case "suid", "dev":
+			continue
+		case "nosuid":
+			hasNosuid = true
+		case "nodev":
+			hasNodev = true
+		}
+		if after, ok := strings.CutPrefix(lt, "size="); ok && pol.MemoryLimitBytes > 0 {
+			if sz, okSz := parseTmpfsSizeBytes(after); !okSz || sz > pol.MemoryLimitBytes {
+				t = "size=" + strconv.FormatInt(pol.MemoryLimitBytes, 10)
+			}
+		}
+		out = append(out, t)
+	}
+	if !hasNosuid {
+		out = append(out, "nosuid")
+	}
+	if !hasNodev {
+		out = append(out, "nodev")
+	}
+	return strings.Join(out, ",")
+}
+
+func parseTmpfsSizeBytes(lowerVal string) (int64, bool) {
+	s := strings.TrimSpace(lowerVal)
+	if s == "" || strings.HasSuffix(s, "%") {
+		return 0, false
+	}
+	mult := int64(1)
+	numPart := s
+	for _, item := range []struct {
+		suf  string
+		mult int64
+	}{
+		{"ti", 1 << 40},
+		{"gi", 1 << 30},
+		{"mi", 1 << 20},
+		{"ki", 1 << 10},
+		{"t", 1 << 40},
+		{"g", 1 << 30},
+		{"m", 1 << 20},
+		{"k", 1 << 10},
+	} {
+		if strings.HasSuffix(s, item.suf) {
+			mult = item.mult
+			numPart = strings.TrimSpace(strings.TrimSuffix(s, item.suf))
+			break
+		}
+	}
+	v, err := strconv.ParseInt(numPart, 10, 64)
+	if err != nil || v <= 0 || v > (1<<62)/mult {
+		return 0, false
+	}
+	return v * mult, true
 }
 
 func rewritePIDMode(_ Policy, payload, hc map[string]any) error {
@@ -1008,16 +1428,19 @@ func injectDefaultEnvIfUnset(payload map[string]any, key, val string) {
 	payload["Env"] = envList
 }
 
-func sanitizeCapAdd(hc map[string]any) {
-	rawVal, ok := getCI(hc, "CapAdd")
+func sanitizeCapAdd(hc map[string]any) error {
+	rawVal, ok := hc["CapAdd"]
 	if !ok || rawVal == nil {
-		deleteCI(hc, "CapAdd")
-		return
+		delete(hc, "CapAdd")
+		return nil
 	}
 	rawCaps, ok := rawVal.([]any)
-	if !ok || len(rawCaps) == 0 {
-		deleteCI(hc, "CapAdd")
-		return
+	if !ok {
+		return errors.New("docker-nri: HostConfig.CapAdd must be an array")
+	}
+	if len(rawCaps) == 0 {
+		delete(hc, "CapAdd")
+		return nil
 	}
 	var kept []string
 	for _, item := range rawCaps {
@@ -1030,10 +1453,11 @@ func sanitizeCapAdd(hc map[string]any) {
 			kept = append(kept, norm)
 		}
 	}
-	deleteCI(hc, "CapAdd")
+	delete(hc, "CapAdd")
 	if len(kept) > 0 {
 		hc["CapAdd"] = kept
 	}
+	return nil
 }
 
 var allowedLogConfigKeys = map[string]bool{
@@ -1070,19 +1494,22 @@ var dockerUlimitToOCI = map[string]string{
 
 func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 	// N-4a: Reject custom DeviceCgroupRules.
-	if rawRules, exists := getCI(hc, "DeviceCgroupRules"); exists && rawRules != nil {
+	if rawRules, exists := hc["DeviceCgroupRules"]; exists && rawRules != nil {
 		if list, ok := rawRules.([]any); !ok || len(list) > 0 {
 			return errors.New("docker-nri: custom DeviceCgroupRules are forbidden")
 		}
 	}
 
 	// N-2: Restrict LogConfig to local/json-file/none so dockerd never dials host Unix sockets.
-	if rawLog, exists := getCI(hc, "LogConfig"); exists && rawLog != nil {
+	if rawLog, exists := hc["LogConfig"]; exists && rawLog != nil {
 		logCfg, ok := rawLog.(map[string]any)
 		if !ok {
 			return errors.New("docker-nri: invalid HostConfig.LogConfig")
 		}
-		if rawType, tExists := getCI(logCfg, "Type"); tExists && rawType != nil {
+		if err := normalizeMapKeys(logCfg, canonicalLogConfigKeys); err != nil {
+			return err
+		}
+		if rawType, tExists := logCfg["Type"]; tExists && rawType != nil {
 			logType, _ := rawType.(string)
 			lt := strings.ToLower(strings.TrimSpace(logType))
 			switch lt {
@@ -1091,10 +1518,13 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 				return fmt.Errorf("docker-nri: log driver %q is forbidden in Pod sandbox mode (allowed: json-file, local, none)", logType)
 			}
 		}
-		if rawCfgMap, cExists := getCI(logCfg, "Config"); cExists && rawCfgMap != nil {
+		if rawCfgMap, cExists := logCfg["Config"]; cExists && rawCfgMap != nil {
 			cfgMap, ok := rawCfgMap.(map[string]any)
 			if !ok {
 				return errors.New("docker-nri: invalid HostConfig.LogConfig.Config")
+			}
+			if err := normalizeMapKeys(cfgMap, nil); err != nil {
+				return err
 			}
 			for k, v := range cfgMap {
 				lk := strings.ToLower(strings.TrimSpace(k))
@@ -1117,55 +1547,56 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 	// N-3: Clamp OomScoreAdj >= MinInnerOomScoreAdj(pol.DevboxPID) so inner containers
 	// never outrank the outer DevBox init/sshd or Guaranteed Pods on the node.
 	minOom := MinInnerOomScoreAdj("/proc", pol.DevboxPID)
-	if rawOom, exists := getCI(hc, "OomScoreAdj"); exists && rawOom != nil {
+	if rawOom, exists := hc["OomScoreAdj"]; exists && rawOom != nil {
 		if oomVal, ok := toInt64(rawOom); ok {
-			clamped := max(int(oomVal), minOom)
-			if clamped > 1000 {
-				clamped = 1000
-			}
-			setCI(hc, "OomScoreAdj", clamped)
+			clamped := min(max(int(oomVal), minOom), 1000)
+			hc["OomScoreAdj"] = clamped
 		} else {
-			setCI(hc, "OomScoreAdj", minOom)
+			hc["OomScoreAdj"] = minOom
 		}
 	} else {
 		hc["OomScoreAdj"] = minOom
 	}
 
 	// N-4b: Clamp ShmSize <= Pod MemoryLimitBytes.
-	if rawShm, exists := getCI(hc, "ShmSize"); exists && rawShm != nil {
+	if rawShm, exists := hc["ShmSize"]; exists && rawShm != nil {
 		shmVal, ok := toInt64(rawShm)
 		if !ok || shmVal < 0 {
 			return errors.New("docker-nri: invalid HostConfig.ShmSize")
 		}
 		if pol.MemoryLimitBytes > 0 && shmVal > pol.MemoryLimitBytes {
-			setCI(hc, "ShmSize", pol.MemoryLimitBytes)
+			hc["ShmSize"] = pol.MemoryLimitBytes
 		}
 	}
 
 	// N-4c: Clamp Ulimits against outer DevBox hard rlimits.
-	if rawUlimits, exists := getCI(hc, "Ulimits"); exists && rawUlimits != nil {
+	if rawUlimits, exists := hc["Ulimits"]; exists && rawUlimits != nil {
 		uList, ok := rawUlimits.([]any)
 		if !ok {
 			return errors.New("docker-nri: invalid HostConfig.Ulimits")
 		}
+		if len(uList) == 0 {
+			delete(hc, "Ulimits")
+			return nil
+		}
 		outerLimits := ReadProcessRlimits("/proc", pol.DevboxPID)
-		var sanitized []map[string]any
+		sanitized := make([]map[string]any, 0, len(uList))
 		for _, item := range uList {
 			uMap, ok := item.(map[string]any)
 			if !ok {
 				return errors.New("docker-nri: Ulimits entry must be object")
 			}
-			rawName, _ := getCI(uMap, "Name")
-			nameStr, _ := rawName.(string)
+			if err := normalizeMapKeys(uMap, canonicalUlimitKeys); err != nil {
+				return err
+			}
+			nameStr, _ := uMap["Name"].(string)
 			normName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(nameStr), "rlimit_"))
 			ociKey, known := dockerUlimitToOCI[normName]
 			if !known {
 				return fmt.Errorf("docker-nri: unsupported ulimit %q", nameStr)
 			}
-			rawSoft, _ := getCI(uMap, "Soft")
-			rawHard, _ := getCI(uMap, "Hard")
-			softVal, sOK := toInt64(rawSoft)
-			hardVal, hOK := toInt64(rawHard)
+			softVal, sOK := toInt64(uMap["Soft"])
+			hardVal, hOK := toInt64(uMap["Hard"])
 			if !sOK || !hOK {
 				return fmt.Errorf("docker-nri: ulimit %q requires integer Soft and Hard", nameStr)
 			}
@@ -1185,9 +1616,10 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 				"Hard": clampedHard,
 			})
 		}
-		deleteCI(hc, "Ulimits")
 		if len(sanitized) > 0 {
 			hc["Ulimits"] = sanitized
+		} else {
+			delete(hc, "Ulimits")
 		}
 	}
 	return nil
@@ -1204,41 +1636,96 @@ func clampRlimitValue(requested int64, ceil uint64, hasCeil bool) int64 {
 	return requested
 }
 
-func canonicalizeMapKeys(m map[string]any) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[strings.ToLower(strings.TrimSpace(k))] = v
+// normalizeMapKeys rejects non-ASCII keys (preventing Unicode case-folding
+// bypasses such as 'ſ' U+017F -> 's' in encoding/json) and duplicate
+// case-folded keys, and renames known keys to canonical PascalCase in place.
+func normalizeMapKeys(m map[string]any, canonical map[string]string) error {
+	if len(m) == 0 {
+		return nil
 	}
-	return out
-}
-
-func getCI(m map[string]any, key string) (any, bool) {
-	if v, ok := m[key]; ok {
-		return v, true
-	}
-	for k, v := range m {
-		if strings.EqualFold(strings.TrimSpace(k), key) {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
-func setCI(m map[string]any, canonicalKey string, val any) {
-	deleteCI(m, canonicalKey)
-	m[canonicalKey] = val
-}
-
-func deleteCI(m map[string]any, keys ...string) {
+	var renames [][2]string
+	var stackSeen [32]string
+	var heapSeen map[string]struct{}
+	seenCount := 0
 	for k := range m {
 		trimmed := strings.TrimSpace(k)
-		for _, target := range keys {
-			if strings.EqualFold(trimmed, target) {
-				delete(m, k)
-				break
+		if !isAllASCII(trimmed) {
+			return fmt.Errorf("docker-nri: non-ASCII JSON key %q is forbidden", k)
+		}
+		if seenCount < len(stackSeen) {
+			for i := range seenCount {
+				if strings.EqualFold(stackSeen[i], trimmed) {
+					return fmt.Errorf("docker-nri: duplicate case-variant JSON key %q", k)
+				}
+			}
+			stackSeen[seenCount] = trimmed
+			seenCount++
+		} else {
+			if heapSeen == nil {
+				heapSeen = make(map[string]struct{}, len(m))
+				for i := range seenCount {
+					heapSeen[lowerASCII(stackSeen[i])] = struct{}{}
+				}
+			}
+			lk := lowerASCII(trimmed)
+			if _, dup := heapSeen[lk]; dup {
+				return fmt.Errorf("docker-nri: duplicate case-variant JSON key %q", k)
+			}
+			heapSeen[lk] = struct{}{}
+		}
+		if len(trimmed) <= 64 {
+			var buf [64]byte
+			for i := 0; i < len(trimmed); i++ {
+				c := trimmed[i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				buf[i] = c
+			}
+			if canonK, ok := canonical[string(buf[:len(trimmed)])]; ok && k != canonK {
+				renames = append(renames, [2]string{k, canonK})
+			}
+		} else {
+			if canonK, ok := canonical[lowerASCII(trimmed)]; ok && k != canonK {
+				renames = append(renames, [2]string{k, canonK})
 			}
 		}
 	}
+	for _, pair := range renames {
+		v := m[pair[0]]
+		delete(m, pair[0])
+		m[pair[1]] = v
+	}
+	return nil
+}
+
+func lowerASCII(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+func isAllASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func toInt64(v any) (int64, bool) {
@@ -1298,37 +1785,49 @@ func validateVolumeName(name string) error {
 	return nil
 }
 
+var (
+	canonicalVolumeOptionsKeys = map[string]string{
+		"driverconfig": "DriverConfig",
+	}
+	canonicalDriverConfigKeys = map[string]string{
+		"name":    "Name",
+		"options": "Options",
+	}
+)
+
 func validateMountVolumeOptions(m map[string]any) error {
 	volOpts, ok := m["VolumeOptions"].(map[string]any)
 	if !ok || volOpts == nil {
 		return nil
 	}
-	for k, v := range volOpts {
-		if !strings.EqualFold(strings.TrimSpace(k), "DriverConfig") || v == nil {
-			continue
+	if err := normalizeMapKeys(volOpts, canonicalVolumeOptionsKeys); err != nil {
+		return err
+	}
+	rawDrvCfg, exists := volOpts["DriverConfig"]
+	if !exists || rawDrvCfg == nil {
+		return nil
+	}
+	drvCfg, ok := rawDrvCfg.(map[string]any)
+	if !ok {
+		return errors.New("docker-nri: invalid VolumeOptions.DriverConfig")
+	}
+	if err := normalizeMapKeys(drvCfg, canonicalDriverConfigKeys); err != nil {
+		return err
+	}
+	if rawName, hasName := drvCfg["Name"]; hasName && rawName != nil {
+		s, isStr := rawName.(string)
+		if !isStr {
+			return errors.New("docker-nri: invalid VolumeOptions.DriverConfig.Name")
 		}
-		drvCfg, ok := v.(map[string]any)
-		if !ok {
-			return errors.New("docker-nri: invalid VolumeOptions.DriverConfig")
+		name := strings.TrimSpace(s)
+		if name != "" && !strings.EqualFold(name, "local") {
+			return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", name)
 		}
-		for dk, dv := range drvCfg {
-			switch strings.ToLower(strings.TrimSpace(dk)) {
-			case "name":
-				if s, ok := dv.(string); ok {
-					name := strings.TrimSpace(s)
-					if name != "" && !strings.EqualFold(name, "local") {
-						return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", name)
-					}
-				}
-			case "options":
-				if dv == nil {
-					continue
-				}
-				optsMap, ok := dv.(map[string]any)
-				if !ok || len(optsMap) > 0 {
-					return errors.New("docker-nri: volume DriverConfig options are forbidden")
-				}
-			}
+	}
+	if rawOpts, hasOpts := drvCfg["Options"]; hasOpts && rawOpts != nil {
+		optsMap, ok := rawOpts.(map[string]any)
+		if !ok || len(optsMap) > 0 {
+			return errors.New("docker-nri: volume DriverConfig options are forbidden")
 		}
 	}
 	return nil
@@ -1339,8 +1838,8 @@ func sanitizeBindOpts(opts string) string {
 	for tok := range strings.SplitSeq(opts, ",") {
 		tok = strings.TrimSpace(tok)
 		switch tok {
-		case "ro", "rw", "z", "Z", "nocopy", " delegated", "cached", "consistent", "rprivate", "private":
-			kept = append(kept, strings.TrimSpace(tok))
+		case "ro", "rw", "z", "Z", "nocopy", "delegated", "cached", "consistent", "rprivate", "private":
+			kept = append(kept, tok)
 		case "shared", "rshared", "slave", "rslave":
 			// Strip host propagation modes.
 		}
@@ -1443,18 +1942,21 @@ func injectVoidNvidiaEnv(payload map[string]any) {
 
 func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	stageFn := p.StageBindFn
+	p.mu.Unlock()
 
-	key, stagePath, _, err := p.StageBindFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, rawSrc)
+	key, stagePath, _, err := stageFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, rawSrc)
 	if err != nil {
 		return "", "", fmt.Errorf("docker-nri: %w", err)
 	}
+	p.mu.Lock()
 	p.stagedPaths[key] = stagePath
 	p.pendingCounts[key]++
 	if pol.PersistentData && pol.DataDir != "" {
 		p.persistedSources[key] = path.Clean(rawSrc)
 		p.savePersistedBindsLocked(pol.DataDir)
 	}
+	p.mu.Unlock()
 	return key, stagePath, nil
 }
 
@@ -1476,20 +1978,31 @@ func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	stageFn := p.StageBindFn
+	p.mu.Unlock()
+
+	staged := make(map[string][2]string, len(saved))
 	for _, ctrPath := range saved {
 		ctrPath = strings.TrimSpace(ctrPath)
 		if ctrPath == "" {
 			continue
 		}
-		key, stagePath, _, sErr := p.StageBindFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, ctrPath)
+		key, stagePath, _, sErr := stageFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, ctrPath)
 		if sErr != nil {
 			p.logf("Warning: could not restage persistent bind %q for pod=%s: %v", ctrPath, pol.PodKey, sErr)
 			continue
 		}
-		p.stagedPaths[key] = stagePath
-		p.persistedSources[key] = path.Clean(ctrPath)
+		staged[key] = [2]string{stagePath, path.Clean(ctrPath)}
 	}
+	if len(staged) == 0 {
+		return
+	}
+	p.mu.Lock()
+	for key, pair := range staged {
+		p.stagedPaths[key] = pair[0]
+		p.persistedSources[key] = pair[1]
+	}
+	p.mu.Unlock()
 }
 
 func (p *PodProxy) savePersistedBindsLocked(dataDir string) {
@@ -1549,8 +2062,47 @@ func (p *PodProxy) isBindReferencedLocked(key string) bool {
 	return false
 }
 
+func (p *PodProxy) triggerReconcileStagedBinds() {
+	p.mu.Lock()
+	select {
+	case <-p.closedCh:
+		p.mu.Unlock()
+		return
+	default:
+	}
+	if p.reconcileRunning {
+		p.reconcilePending = true
+		p.mu.Unlock()
+		return
+	}
+	p.reconcileRunning = true
+	p.mu.Unlock()
+
+	go func() {
+		for {
+			p.reconcileStagedBinds()
+			p.mu.Lock()
+			if !p.reconcilePending {
+				p.reconcileRunning = false
+				p.mu.Unlock()
+				return
+			}
+			select {
+			case <-p.closedCh:
+				p.reconcilePending = false
+				p.reconcileRunning = false
+				p.mu.Unlock()
+				return
+			default:
+			}
+			p.reconcilePending = false
+			p.mu.Unlock()
+		}
+	}()
+}
+
 func (p *PodProxy) reconcileStagedBinds() {
-	req, err := http.NewRequest(http.MethodGet, "http://docker/containers/json?all=1", nil)
+	req, err := http.NewRequestWithContext(p.closeCtx, http.MethodGet, "http://docker/containers/json?all=1", nil)
 	if err != nil {
 		return
 	}
@@ -1636,5 +2188,9 @@ func (w *statusCaptureWriter) Write(b []byte) (int, error) {
 func writeDockerError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
+	var stackBuf [256]byte
+	b := append(stackBuf[:0], `{"message":`...)
+	b = strconv.AppendQuote(b, msg)
+	b = append(b, "}\n"...)
+	_, _ = w.Write(b)
 }

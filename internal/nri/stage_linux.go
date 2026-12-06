@@ -20,6 +20,7 @@ package nri
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -61,26 +62,19 @@ func checkMountPointShared(mountInfoFile, target string) (isMountPoint, isShared
 	}
 	defer func() { _ = f.Close() }()
 
+	// Fast substring prefilter using basename (works even if parent path contains spaces).
+	baseBytes := []byte(filepath.Base(cleaned))
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for sc.Scan() {
-		line := sc.Text()
-		before, _, ok := strings.Cut(line, " - ")
-		if !ok {
+		lineBytes := sc.Bytes()
+		if len(baseBytes) > 0 && !bytes.Contains(lineBytes, baseBytes) {
 			continue
 		}
-		fields := strings.Fields(before)
-		if len(fields) < 5 {
-			continue
-		}
-		mp := unescapeMountPath(fields[4])
-		if mp == cleaned {
+		_, mp, _, shared, ok := ParseMountInfoLine(string(lineBytes))
+		if ok && mp == cleaned {
 			isMountPoint = true
-			isShared = false
-			for _, opt := range fields[6:] {
-				if strings.HasPrefix(opt, "shared:") {
-					isShared = true
-				}
-			}
+			isShared = shared
 		}
 	}
 	return isMountPoint, isShared
@@ -184,35 +178,6 @@ func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
 	<-done
 }
 
-// ValidateBindSourcePath rejects pseudo-filesystems and NRI/init runtime
-// directories from being bind-mounted into inner containers.
-func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
-	if !strings.HasPrefix(rawSrc, "/") {
-		return "", fmt.Errorf("bind source %q must be an absolute path", rawSrc)
-	}
-	cleaned := path.Clean(rawSrc)
-	blockedPrefixes := []string{
-		"/proc",
-		"/sys",
-		"/dev",
-		"/run/devbox",
-		"/run/devbox-ssh",
-		"/run/devbox-docker",
-		"/run/docker-nri",
-		"/mnt/.devbox-rootdisk",
-		"/mnt/.devbox-docker",
-	}
-	if containerMountPath != "" {
-		blockedPrefixes = append(blockedPrefixes, path.Clean(containerMountPath))
-	}
-	for _, pfx := range blockedPrefixes {
-		if cleaned == pfx || strings.HasPrefix(cleaned, pfx+"/") {
-			return "", fmt.Errorf("bind-mounting %q is forbidden", rawSrc)
-		}
-	}
-	return cleaned, nil
-}
-
 // StageContainerBind resolves rawSrc strictly inside /proc/<devboxPID>/root via
 // openat2(RESOLVE_IN_ROOT) (creating missing leaf directories inside the
 // container root when needed) and clones the mount across mount namespaces onto
@@ -288,7 +253,7 @@ func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
 	}
 	shmFD, err := unix.Openat2(rootFD, "dev/shm", &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	})
 	if err != nil {
 		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
@@ -385,20 +350,27 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 	}
 
 	fdProcPath := fmt.Sprintf("/proc/self/fd/%d", targetFD)
-	if resolvedLink, lErr := os.Readlink(fdProcPath); lErr == nil && rootLinkErr == nil {
-		if ctrRootReal != "/" {
-			if rel, ok := strings.CutPrefix(resolvedLink, ctrRootReal); ok {
-				if rel == "" {
-					rel = "/"
-				}
-				if _, vErr := ValidateBindSourcePath(containerMountPath, rel); vErr != nil {
-					return "", "", false, vErr
-				}
+	resolvedLink, lErr := os.Readlink(fdProcPath)
+	if lErr != nil || rootLinkErr != nil {
+		return "", "", false, fmt.Errorf("verify resolved bind source %q: %w", rawSrc, errors.Join(lErr, rootLinkErr))
+	}
+	checkPath := resolvedLink
+	if ctrRootReal != "/" {
+		if rel, ok := strings.CutPrefix(resolvedLink, ctrRootReal); ok {
+			if rel == "" {
+				rel = "/"
 			}
-		} else {
-			if _, vErr := ValidateBindSourcePath(containerMountPath, resolvedLink); vErr != nil {
-				return "", "", false, vErr
-			}
+			checkPath = rel
+		}
+	}
+	if _, vErr := ValidateBindSourcePath(containerMountPath, checkPath); vErr != nil {
+		return "", "", false, vErr
+	}
+	runtimeRoot := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Clean(bindsDir))))
+	for _, hostPfx := range []string{runtimeRoot, DefaultHostOptDir, DefaultDataRoot} {
+		cleanedPfx := filepath.Clean(hostPfx)
+		if cleanedPfx != "" && cleanedPfx != "/" && (resolvedLink == cleanedPfx || strings.HasPrefix(resolvedLink, cleanedPfx+"/")) {
+			return "", "", false, fmt.Errorf("bind-mounting %q (resolved to %q) is forbidden", rawSrc, resolvedLink)
 		}
 	}
 
@@ -440,7 +412,7 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 	}
 	how := &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
 	}
 	fd, err := unix.Openat2(rootFD, rel, how)
 	if err == nil {
@@ -465,7 +437,7 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 		if errors.Is(stepErr, unix.ENOENT) {
 			dirFD, openDirErr := unix.Openat2(curFD, ".", &unix.OpenHow{
 				Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-				Resolve: unix.RESOLVE_IN_ROOT,
+				Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
 			})
 			if openDirErr != nil {
 				_ = unix.Close(curFD)
@@ -529,9 +501,15 @@ func unmountSubtreeFromMountInfo(mountInfoPath, cleanedPrefix string) {
 		return
 	}
 	var mounts []string
+	prefixBytes := []byte(cleanedPrefix)
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for sc.Scan() {
-		_, mp, _, ok := parseMountInfoFields(sc.Text())
+		lineBytes := sc.Bytes()
+		if !bytes.Contains(lineBytes, prefixBytes) {
+			continue
+		}
+		_, mp, _, _, ok := ParseMountInfoLine(string(lineBytes))
 		if !ok {
 			continue
 		}

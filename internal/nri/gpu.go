@@ -25,11 +25,21 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 )
 
-var primaryNvidiaCardRe = regexp.MustCompile(`^/dev/nvidia[0-9]+$`)
+var (
+	primaryNvidiaCardRe = regexp.MustCompile(`^/dev/nvidia[0-9]+$`)
+	mountInfoBufPool    = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 64*1024)
+			return &b
+		},
+	}
+)
 
 // DiscoverPodGPU inspects <procRoot>/<pid>/root/dev and <procRoot>/<pid>/mountinfo
 // to snapshot the exact NVIDIA GPU device nodes and host driver mounts assigned
@@ -41,7 +51,7 @@ func DiscoverPodGPU(procRoot, hostRoot string, pid int) ([]GPUDevice, []DriverMo
 	if hostRoot == "" {
 		hostRoot = "/proc/1/root"
 	}
-	pidStr := itoa(pid)
+	pidStr := strconv.Itoa(pid)
 	devRoot := filepath.Join(procRoot, pidStr, "root", "dev")
 	hostDevRoot := filepath.Join(hostRoot, "dev")
 	devices := scanGPUDevices(devRoot, hostDevRoot)
@@ -59,15 +69,15 @@ func DiscoverPodGPU(procRoot, hostRoot string, pid int) ([]GPUDevice, []DriverMo
 }
 
 func scanGPUDevices(devRoot, hostDevRoot string) []GPUDevice {
-	hostByDevNum := indexHostNvidiaDevs(hostDevRoot)
-	var out []GPUDevice
 	entries, err := os.ReadDir(devRoot)
 	if err != nil {
 		return nil
 	}
+	var hostByDevNum map[[2]int64]string
+	var out []GPUDevice
 	collect := func(hostEntryPath, containerDevPath string) {
-		info, err := os.Lstat(hostEntryPath)
-		if err != nil {
+		info, lErr := os.Lstat(hostEntryPath)
+		if lErr != nil {
 			return
 		}
 		if info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice == 0 {
@@ -76,6 +86,9 @@ func scanGPUDevices(devRoot, hostDevRoot string) []GPUDevice {
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok {
 			return
+		}
+		if hostByDevNum == nil {
+			hostByDevNum = indexHostNvidiaDevs(hostDevRoot)
 		}
 		major, minor := splitRdev(uint64(st.Rdev)) //nolint:unconvert
 		hostPath := hostByDevNum[[2]int64{major, minor}]
@@ -96,19 +109,20 @@ func scanGPUDevices(devRoot, hostDevRoot string) []GPUDevice {
 
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, "nvidia") {
-			full := filepath.Join(devRoot, name)
-			if e.IsDir() && name == "nvidia-caps" {
-				subEntries, subErr := os.ReadDir(full)
-				if subErr == nil {
-					for _, sub := range subEntries {
-						collect(filepath.Join(full, sub.Name()), "/dev/nvidia-caps/"+sub.Name())
-					}
-				}
-				continue
-			}
-			collect(full, "/dev/"+name)
+		if !strings.HasPrefix(name, "nvidia") {
+			continue
 		}
+		full := filepath.Join(devRoot, name)
+		if e.IsDir() && name == "nvidia-caps" {
+			subEntries, subErr := os.ReadDir(full)
+			if subErr == nil {
+				for _, sub := range subEntries {
+					collect(filepath.Join(full, sub.Name()), "/dev/nvidia-caps/"+sub.Name())
+				}
+			}
+			continue
+		}
+		collect(full, "/dev/"+name)
 	}
 	slices.SortFunc(out, func(a, b GPUDevice) int {
 		return strings.Compare(a.Path, b.Path)
@@ -117,7 +131,7 @@ func scanGPUDevices(devRoot, hostDevRoot string) []GPUDevice {
 }
 
 func splitRdev(rdev uint64) (int64, int64) {
-	major := int64((rdev >> 8) & 0xfff) | int64((rdev>>32)&^uint64(0xfff))
+	major := int64((rdev>>8)&0xfff) | int64((rdev>>32)&^uint64(0xfff))
 	minor := int64(rdev&0xff) | int64((rdev>>12)&^uint64(0xff))
 	return major, minor
 }
@@ -159,11 +173,24 @@ func indexHostNvidiaDevs(hostDevRoot string) map[[2]int64]string {
 
 func parseNvidiaDriverMounts(r io.Reader, hostRoot, containerRoot string) []DriverMount {
 	var out []DriverMount
-	seen := map[string]struct{}{}
+	var seen map[string]struct{}
+	bufPtr := mountInfoBufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	defer func() {
+		if cap(buf) <= 256*1024 {
+			*bufPtr = buf[:0]
+			mountInfoBufPool.Put(bufPtr)
+		}
+	}()
+
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(buf, 1024*1024)
 	for sc.Scan() {
-		rootField, mountPoint, fsType, ok := parseMountInfoFields(sc.Text())
+		lineBytes := sc.Bytes()
+		if !lineHasNvidiaHint(lineBytes) {
+			continue
+		}
+		rootField, mountPoint, fsType, _, ok := ParseMountInfoLine(string(lineBytes))
 		if !ok {
 			continue
 		}
@@ -181,6 +208,9 @@ func parseNvidiaDriverMounts(r io.Reader, hostRoot, containerRoot string) []Driv
 		if hostPath == "" {
 			continue
 		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
 		seen[mountPoint] = struct{}{}
 		out = append(out, DriverMount{
 			HostPath:      hostPath,
@@ -193,25 +223,50 @@ func parseNvidiaDriverMounts(r io.Reader, hostRoot, containerRoot string) []Driv
 	return out
 }
 
-func parseMountInfoFields(line string) (rootField, mountPoint, fsType string, ok bool) {
-	before, after, found := strings.Cut(line, " - ")
-	if !found {
-		return "", "", "", false
+func lineHasNvidiaHint(line []byte) bool {
+	n := len(line)
+	for i := 0; i < n; i++ {
+		switch line[i] | 0x20 {
+		case 'n':
+			if i+6 <= n && matchFoldAt(line[i:], "nvidia") {
+				return true
+			}
+		case 'l':
+			if i+5 <= n && matchFoldAt(line[i:], "libnv") {
+				return true
+			}
+			if i+7 <= n && matchFoldAt(line[i:], "libcuda") {
+				return true
+			}
+			if i+6 <= n && matchFoldAt(line[i:], "libglx") {
+				return true
+			}
+			if i+6 <= n && matchFoldAt(line[i:], "libegl") {
+				return true
+			}
+			if i+8 <= n && matchFoldAt(line[i:], "libglesv") {
+				return true
+			}
+		case 'g':
+			if i+4 <= n && matchFoldAt(line[i:], "gsp_") {
+				return true
+			}
+		}
 	}
-	left := strings.Fields(before)
-	right := strings.Fields(after)
-	if len(left) < 5 || len(right) < 2 {
-		return "", "", "", false
-	}
-	return unescapeMountPath(left[3]), unescapeMountPath(left[4]), right[0], true
+	return false
 }
 
-func unescapeMountPath(s string) string {
-	s = strings.ReplaceAll(s, `\040`, " ")
-	s = strings.ReplaceAll(s, `\011`, "\t")
-	s = strings.ReplaceAll(s, `\012`, "\n")
-	s = strings.ReplaceAll(s, `\134`, `\`)
-	return s
+func matchFoldAt(b []byte, lower string) bool {
+	for j := range len(lower) {
+		c := b[j]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[j] {
+			return false
+		}
+	}
+	return true
 }
 
 func isNvidiaDriverMountPath(mountPoint, rootField string) bool {
@@ -255,7 +310,7 @@ func resolveHostDriverSource(hostRoot, containerRoot, rootField, mountPoint, fsT
 	if err != nil {
 		return ""
 	}
-	candidates := []string{
+	candidates := [4]string{
 		mountPoint,
 		rootField,
 		path.Join("/run", strings.TrimPrefix(rootField, "/")),
@@ -310,7 +365,7 @@ func SelectGPUDevices(all []GPUDevice, count int, deviceIDs []string) ([]GPUDevi
 				chosen = cards
 				break
 			}
-			idx, err := strconvAtoi(id)
+			idx, err := strconv.Atoi(id)
 			if err != nil || idx < 0 || idx >= len(cards) {
 				// Also allow matching by exact /dev/nvidiaN suffix if the user passed device=/dev/nvidia2
 				matched := false
@@ -328,8 +383,10 @@ func SelectGPUDevices(all []GPUDevice, count int, deviceIDs []string) ([]GPUDevi
 			}
 			chosen = append(chosen, cards[idx])
 		}
-	case count < 0:
+	case count == -1:
 		chosen = cards
+	case count < -1:
+		return nil, os.ErrInvalid
 	case count > 0:
 		if count > len(cards) {
 			return nil, os.ErrInvalid
@@ -342,45 +399,4 @@ func SelectGPUDevices(all []GPUDevice, count int, deviceIDs []string) ([]GPUDevi
 	out = append(out, chosen...)
 	out = append(out, control...)
 	return out, nil
-}
-
-func itoa(v int) string {
-	return strconvFormatInt(int64(v))
-}
-
-func strconvFormatInt(v int64) string {
-	const digits = "0123456789"
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = digits[v%10]
-		v /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
-}
-
-func strconvAtoi(s string) (int, error) {
-	if s == "" {
-		return 0, os.ErrInvalid
-	}
-	n := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, os.ErrInvalid
-		}
-		n = n*10 + int(s[i]-'0')
-	}
-	return n, nil
 }

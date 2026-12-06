@@ -18,6 +18,7 @@ package nri
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -239,10 +240,16 @@ func isLXCFSMounted(mountInfoPath, targetMountPoint string) bool {
 	}
 	defer func() { _ = f.Close() }()
 
+	fuseBytes := []byte("fuse")
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	found := false
 	for sc.Scan() {
-		_, mp, fsType, ok := parseMountInfoFields(sc.Text())
+		lineBytes := sc.Bytes()
+		if !bytes.Contains(lineBytes, fuseBytes) {
+			continue
+		}
+		_, mp, fsType, _, ok := ParseMountInfoLine(string(lineBytes))
 		if !ok || mp != targetMountPoint {
 			continue
 		}

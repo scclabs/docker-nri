@@ -35,7 +35,7 @@ func createMissingSymlinksInRootfs(rootfs, relDir string, links [][2]string) {
 
 	how := &unix.OpenHow{
 		Flags:   unix.O_PATH | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
 	}
 	curFD, err := unix.Dup(rootFD)
 	if err != nil {

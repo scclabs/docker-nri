@@ -170,8 +170,8 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	if err := setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("join host mntns: %w", err)
 	}
-	// Ensure both the runtime root (/run/devbox-docker) and data root
-	// (/var/lib/devbox-docker) are genuine MS_SHARED mount points in host
+	// Ensure both the runtime root (/run/docker-nri) and data root
+	// (/var/lib/docker-nri) are genuine MS_SHARED mount points in host
 	// /proc/1/ns/mnt before cloning our private MountNS, so dockerd's container
 	// rootfs mounts (<dataRoot>/rootfs/overlayfs/<cid>) and netns mounts
 	// (<runtimeRoot>/<pod>/private/exec/netns/<id>) propagate to host runc.
@@ -203,7 +203,7 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		return fmt.Errorf("unshare private mntns: %w", err)
 	}
 	// Make root mount non-recursively slave so our /etc overlay never leaks to
-	// the host while shared submounts (/run/devbox-docker, /var/lib/devbox-docker)
+	// the host while shared submounts (/run/docker-nri, /var/lib/docker-nri)
 	// remain bidirectionally shared with host containerd and runc.
 	if err := unix.Mount("", "/", "", unix.MS_SLAVE, ""); err != nil {
 		return fmt.Errorf("make / slave: %w", err)
@@ -281,6 +281,8 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		"HOME=/root",
 		"DOCKER_NRI_POD_KEY=" + policy.PodKey,
 		"DOCKER_NRI_POLICY_FILE=" + policyFile,
+		"DOCKER_NRI_RUNTIME_ROOT=" + hostRuntimeRoot,
+		"DOCKER_NRI_OPT_DIR=" + hostOptDir,
 	}
 	return unix.Exec(dockerdBin, []string{"dockerd", "--config-file=" + cfgPath}, env)
 }
@@ -461,7 +463,6 @@ func CleanupPodCgroups(cgroupRoot, podCgroup string) {
 }
 
 // PurgeContainerdNamespace removes all tasks, containers, leases, images,
-// PurgeContainerdNamespace removes all tasks, containers, leases, images,
 // snapshots, content references, and the namespace itself (including BuildKit's
 // <ns>_history and <ns>-p plugin namespaces) via static ctr.
 func PurgeContainerdNamespace(hostOptDir, containerdSock, ns string) {
@@ -488,7 +489,7 @@ func PurgeContainerdNamespace(hostOptDir, containerdSock, ns string) {
 	}
 }
 
-// SweepOrphanContainerdNamespaces purges any `devbox-*` containerd namespaces
+// SweepOrphanContainerdNamespaces purges any `docker-nri-*` containerd namespaces
 // whose PodKey is not in liveKeys (e.g. leftover <ns>_history or crash orphans).
 func SweepOrphanContainerdNamespaces(hostOptDir, containerdSock string, liveKeys map[string]struct{}) {
 	ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
@@ -601,46 +602,27 @@ func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
 // hardlinks and sparse holes via st.Blocks) of dataDir plus writable/unpacked
 // snapshots in containerd namespace docker-nri-<podKey>.
 func MeasurePodStorageBytes(hostOptDir, containerdSock, podKey, dataDir string) int64 {
-	var total int64
-	seenInodes := map[[2]uint64]struct{}{}
-	_ = filepath.WalkDir(dataDir, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, iErr := d.Info()
-		if iErr != nil || !info.Mode().IsRegular() {
-			return nil
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			inoKey := [2]uint64{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert
-			if _, dup := seenInodes[inoKey]; dup {
-				return nil
-			}
-			seenInodes[inoKey] = struct{}{}
-			total += st.Blocks * 512
-			return nil
-		}
-		total += info.Size()
-		return nil
-	})
+	total := measureDirDiskBytes(dataDir)
 
-	ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
-	if _, err := os.Stat(ctrBin); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(ctx, ctrBin,
-			"--address", containerdSock,
-			"-n", ContainerdNamespace(podKey),
-			"snapshots", "usage",
-		).Output()
-		if err == nil {
-			for line := range strings.SplitSeq(string(out), "\n") {
-				fields := strings.Fields(line)
-				if len(fields) < 2 || fields[0] == "KEY" {
-					continue
-				}
-				if b, pErr := parseCtrUsageField(fields[1], fields); pErr == nil {
-					total += b
+	if hostOptDir != "" && containerdSock != "" && podKey != "" {
+		ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
+		if _, err := os.Stat(ctrBin); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, ctrBin,
+				"--address", containerdSock,
+				"-n", ContainerdNamespace(podKey),
+				"snapshots", "usage",
+			).Output()
+			if err == nil {
+				for line := range strings.SplitSeq(string(out), "\n") {
+					fields := strings.Fields(line)
+					if len(fields) < 2 || fields[0] == "KEY" {
+						continue
+					}
+					if b, pErr := parseCtrUsageField(fields[1], fields); pErr == nil {
+						total += b
+					}
 				}
 			}
 		}

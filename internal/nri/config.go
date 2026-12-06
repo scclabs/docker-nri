@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -179,10 +180,24 @@ func ParseContainerConfig(annotations map[string]string, containerName string) (
 	}, nil
 }
 
+var forbiddenAnnotationPrefixes = []string{
+	"/proc",
+	"/sys",
+	"/dev",
+	"/var/lib/docker-nri",
+	"/opt/docker-nri",
+}
+
 func validateAnnotationMountPath(rawVal, field string) (string, error) {
 	trimmed := strings.TrimSpace(rawVal)
 	if !strings.HasPrefix(trimmed, "/") {
 		return "", fmt.Errorf("docker-nri: %s path %q must be absolute", field, rawVal)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c < 0x20 || c == 0x7f || c == ' ' || c == '\t' || c == ':' || c == ',' {
+			return "", fmt.Errorf("docker-nri: %s path %q contains invalid character", field, rawVal)
+		}
 	}
 	cleaned := path.Clean(trimmed)
 	if cleaned != trimmed {
@@ -191,7 +206,122 @@ func validateAnnotationMountPath(rawVal, field string) (string, error) {
 	if _, bad := forbiddenContainerMounts[cleaned]; bad {
 		return "", fmt.Errorf("docker-nri: %s path %q cannot shadow system directory", field, cleaned)
 	}
+	for _, pfx := range forbiddenAnnotationPrefixes {
+		if cleaned == pfx || strings.HasPrefix(cleaned, pfx+"/") {
+			return "", fmt.Errorf("docker-nri: %s path %q cannot shadow protected path %s", field, cleaned, pfx)
+		}
+	}
 	return cleaned, nil
+}
+
+// ValidateBindSourcePath rejects pseudo-filesystems and NRI/init runtime
+// directories from being bind-mounted into inner containers.
+func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
+	if !strings.HasPrefix(rawSrc, "/") {
+		return "", fmt.Errorf("bind source %q must be an absolute path", rawSrc)
+	}
+	cleaned := path.Clean(rawSrc)
+	blockedPrefixes := [10]string{
+		"/proc",
+		"/sys",
+		"/dev",
+		"/run/devbox",
+		"/run/devbox-ssh",
+		"/run/devbox-docker",
+		"/run/docker-nri",
+		"/mnt/.devbox-rootdisk",
+		"/mnt/.devbox-docker",
+		"",
+	}
+	n := 9
+	if containerMountPath != "" {
+		blockedPrefixes[n] = path.Clean(containerMountPath)
+		n++
+	}
+	for _, pfx := range blockedPrefixes[:n] {
+		if cleaned == pfx || strings.HasPrefix(cleaned, pfx+"/") {
+			return "", fmt.Errorf("bind-mounting %q is forbidden", rawSrc)
+		}
+	}
+	return cleaned, nil
+}
+
+// UnescapeMountPath decodes octal escapes (\040, \011, \012, \134) from Linux
+// /proc/<pid>/mountinfo paths with zero allocations in the common unescaped case.
+func UnescapeMountPath(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
+	s = strings.ReplaceAll(s, `\040`, " ")
+	s = strings.ReplaceAll(s, `\011`, "\t")
+	s = strings.ReplaceAll(s, `\012`, "\n")
+	s = strings.ReplaceAll(s, `\134`, `\`)
+	return s
+}
+
+// ParseMountInfoLine parses rootField, mountPoint, fsType, and whether the mount
+// has a shared peer group from a single /proc/<pid>/mountinfo line without slice allocations.
+func ParseMountInfoLine(line string) (rootField, mountPoint, fsType string, isShared, ok bool) {
+	before, after, found := strings.Cut(line, " - ")
+	if !found {
+		return "", "", "", false, false
+	}
+	// Left side fields: 0:id 1:parent 2:major:minor 3:root 4:mountPoint 5:opts 6+:optional...
+	pos := 0
+	n := len(before)
+	fieldIdx := 0
+	for pos < n {
+		for pos < n && (before[pos] == ' ' || before[pos] == '\t') {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		start := pos
+		for pos < n && before[pos] != ' ' && before[pos] != '\t' {
+			pos++
+		}
+		tok := before[start:pos]
+		switch fieldIdx {
+		case 3:
+			rootField = UnescapeMountPath(tok)
+		case 4:
+			mountPoint = UnescapeMountPath(tok)
+		default:
+			if fieldIdx >= 6 && strings.HasPrefix(tok, "shared:") {
+				isShared = true
+			}
+		}
+		fieldIdx++
+	}
+	if fieldIdx < 5 {
+		return "", "", "", false, false
+	}
+
+	// Right side fields: 0:fsType 1:mountSource ...
+	pos = 0
+	n = len(after)
+	rIdx := 0
+	for pos < n {
+		for pos < n && (after[pos] == ' ' || after[pos] == '\t') {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		start := pos
+		for pos < n && after[pos] != ' ' && after[pos] != '\t' {
+			pos++
+		}
+		if rIdx == 0 {
+			fsType = after[start:pos]
+		}
+		rIdx++
+		if rIdx >= 2 {
+			return rootField, mountPoint, fsType, isShared, true
+		}
+	}
+	return "", "", "", false, false
 }
 
 // SanitizePodKey validates and normalizes a Pod UID (or sandbox ID fallback)
@@ -463,69 +593,278 @@ func MinInnerOomScoreAdj(procRoot string, pid int) int {
 	return val
 }
 
-var procLimitsToOCI = map[string]string{
-	"max cpu time":          "RLIMIT_CPU",
-	"max file size":         "RLIMIT_FSIZE",
-	"max data size":         "RLIMIT_DATA",
-	"max stack size":        "RLIMIT_STACK",
-	"max core file size":    "RLIMIT_CORE",
-	"max resident set":      "RLIMIT_RSS",
-	"max processes":         "RLIMIT_NPROC",
-	"max open files":        "RLIMIT_NOFILE",
-	"max locked memory":     "RLIMIT_MEMLOCK",
-	"max address space":     "RLIMIT_AS",
-	"max file locks":        "RLIMIT_LOCKS",
-	"max pending signals":   "RLIMIT_SIGPENDING",
-	"max msgqueue size":     "RLIMIT_MSGQUEUE",
-	"max nice priority":     "RLIMIT_NICE",
-	"max realtime priority": "RLIMIT_RTPRIO",
-	"max realtime timeout":  "RLIMIT_RTTIME",
-}
-
 // ReadProcessRlimits parses hard limits from <procRoot>/<pid>/limits keyed by
 // OCI RLIMIT_* names, enforcing DefaultMaxNofile as an upper ceiling on NOFILE.
 func ReadProcessRlimits(procRoot string, pid int) map[string]uint64 {
-	out := map[string]uint64{
-		"RLIMIT_NOFILE": DefaultMaxNofile,
-		"RLIMIT_NICE":   0,
-		"RLIMIT_RTPRIO": 0,
-	}
 	if pid <= 0 {
-		return out
+		return map[string]uint64{
+			"RLIMIT_NOFILE": DefaultMaxNofile,
+			"RLIMIT_NICE":   0,
+			"RLIMIT_RTPRIO": 0,
+		}
 	}
 	if procRoot == "" {
 		procRoot = "/proc"
 	}
 	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "limits"))
 	if err != nil {
-		return out
-	}
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		lower := strings.ToLower(strings.TrimSpace(line))
-		for label, ociName := range procLimitsToOCI {
-			if !strings.HasPrefix(lower, label) {
-				continue
-			}
-			rest := strings.Fields(strings.TrimSpace(lower[len(label):]))
-			if len(rest) < 2 {
-				continue
-			}
-			hardTok := rest[1]
-			var hard uint64
-			if hardTok == "unlimited" {
-				hard = RlimitUnlimited
-			} else {
-				parsed, pErr := strconv.ParseUint(hardTok, 10, 64)
-				if pErr != nil {
-					continue
-				}
-				hard = parsed
-			}
-			if ociName == "RLIMIT_NOFILE" && hard > DefaultMaxNofile {
-				hard = DefaultMaxNofile
-			}
-			out[ociName] = hard
+		return map[string]uint64{
+			"RLIMIT_NOFILE": DefaultMaxNofile,
+			"RLIMIT_NICE":   0,
+			"RLIMIT_RTPRIO": 0,
 		}
 	}
+	out := make(map[string]uint64, 16)
+	out["RLIMIT_NOFILE"] = DefaultMaxNofile
+	out["RLIMIT_NICE"] = 0
+	out["RLIMIT_RTPRIO"] = 0
+	for len(raw) > 0 {
+		var line []byte
+		if nl := indexByte(raw, '\n'); nl >= 0 {
+			line = raw[:nl]
+			raw = raw[nl+1:]
+		} else {
+			line = raw
+			raw = nil
+		}
+		line = trimSpaceBytes(line)
+		if len(line) < 5 || (line[0]|0x20) != 'm' || (line[1]|0x20) != 'a' || (line[2]|0x20) != 'x' || (line[3] != ' ' && line[3] != '\t') {
+			continue
+		}
+		ociName, rest, ok := matchProcLimitLabelBytes(line[4:])
+		if !ok {
+			continue
+		}
+		hardTok := secondSpaceFieldBytes(rest)
+		if len(hardTok) == 0 {
+			continue
+		}
+		var hard uint64
+		if equalFoldBytesASCII(hardTok, "unlimited") {
+			hard = RlimitUnlimited
+		} else {
+			parsed, pOK := parseUintBytes(hardTok)
+			if !pOK {
+				continue
+			}
+			hard = parsed
+		}
+		if ociName == "RLIMIT_NOFILE" && hard > DefaultMaxNofile {
+			hard = DefaultMaxNofile
+		}
+		out[ociName] = hard
+	}
 	return out
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, v := range b {
+		if v == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func trimSpaceBytes(b []byte) []byte {
+	start := 0
+	for start < len(b) && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r') {
+		start++
+	}
+	end := len(b)
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\r') {
+		end--
+	}
+	return b[start:end]
+}
+
+func equalFoldBytesASCII(b []byte, lowerLiteral string) bool {
+	if len(b) != len(lowerLiteral) {
+		return false
+	}
+	for i := range b {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerLiteral[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func parseUintBytes(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if v > (^uint64(0)-uint64(c-'0'))/10 {
+			return 0, false
+		}
+		v = v*10 + uint64(c-'0')
+	}
+	return v, true
+}
+
+func hasLimitPrefix(b []byte, lowerLabel string) ([]byte, bool) {
+	if len(b) <= len(lowerLabel) {
+		return nil, false
+	}
+	sep := b[len(lowerLabel)]
+	if sep != ' ' && sep != '\t' {
+		return nil, false
+	}
+	if !equalFoldBytesASCII(b[:len(lowerLabel)], lowerLabel) {
+		return nil, false
+	}
+	return b[len(lowerLabel):], true
+}
+
+func matchProcLimitLabelBytes(afterMax []byte) (ociName string, rest []byte, ok bool) {
+	switch afterMax[0] | 0x20 {
+	case 'a':
+		if r, hit := hasLimitPrefix(afterMax, "address space"); hit {
+			return "RLIMIT_AS", r, true
+		}
+	case 'c':
+		if r, hit := hasLimitPrefix(afterMax, "cpu time"); hit {
+			return "RLIMIT_CPU", r, true
+		}
+		if r, hit := hasLimitPrefix(afterMax, "core file size"); hit {
+			return "RLIMIT_CORE", r, true
+		}
+	case 'd':
+		if r, hit := hasLimitPrefix(afterMax, "data size"); hit {
+			return "RLIMIT_DATA", r, true
+		}
+	case 'f':
+		if r, hit := hasLimitPrefix(afterMax, "file size"); hit {
+			return "RLIMIT_FSIZE", r, true
+		}
+		if r, hit := hasLimitPrefix(afterMax, "file locks"); hit {
+			return "RLIMIT_LOCKS", r, true
+		}
+	case 'l':
+		if r, hit := hasLimitPrefix(afterMax, "locked memory"); hit {
+			return "RLIMIT_MEMLOCK", r, true
+		}
+	case 'm':
+		if r, hit := hasLimitPrefix(afterMax, "msgqueue size"); hit {
+			return "RLIMIT_MSGQUEUE", r, true
+		}
+	case 'n':
+		if r, hit := hasLimitPrefix(afterMax, "nice priority"); hit {
+			return "RLIMIT_NICE", r, true
+		}
+	case 'o':
+		if r, hit := hasLimitPrefix(afterMax, "open files"); hit {
+			return "RLIMIT_NOFILE", r, true
+		}
+	case 'p':
+		if r, hit := hasLimitPrefix(afterMax, "processes"); hit {
+			return "RLIMIT_NPROC", r, true
+		}
+		if r, hit := hasLimitPrefix(afterMax, "pending signals"); hit {
+			return "RLIMIT_SIGPENDING", r, true
+		}
+	case 'r':
+		if r, hit := hasLimitPrefix(afterMax, "resident set"); hit {
+			return "RLIMIT_RSS", r, true
+		}
+		if r, hit := hasLimitPrefix(afterMax, "realtime priority"); hit {
+			return "RLIMIT_RTPRIO", r, true
+		}
+		if r, hit := hasLimitPrefix(afterMax, "realtime timeout"); hit {
+			return "RLIMIT_RTTIME", r, true
+		}
+	case 's':
+		if r, hit := hasLimitPrefix(afterMax, "stack size"); hit {
+			return "RLIMIT_STACK", r, true
+		}
+	}
+	return "", nil, false
+}
+
+func secondSpaceFieldBytes(b []byte) []byte {
+	i := 0
+	n := len(b)
+	for i < n && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	for i < n && b[i] != ' ' && b[i] != '\t' {
+		i++
+	}
+	for i < n && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	start := i
+	for i < n && b[i] != ' ' && b[i] != '\t' {
+		i++
+	}
+	return b[start:i]
+}
+
+func measureDirDiskBytes(root string) int64 {
+	if root == "" {
+		return 0
+	}
+	var total int64
+	var seenInodes map[[2]uint64]struct{}
+	stack := []string{filepath.Clean(root)}
+
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		f, err := os.Open(dir)
+		if err != nil {
+			continue
+		}
+		for {
+			entries, rErr := f.ReadDir(256)
+			for _, d := range entries {
+				full := dir + "/" + d.Name()
+				typ := d.Type()
+				if typ.IsDir() {
+					stack = append(stack, full)
+					continue
+				}
+				if typ != 0 && !typ.IsRegular() {
+					continue
+				}
+				var st syscall.Stat_t
+				if syscall.Lstat(full, &st) != nil {
+					continue
+				}
+				if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
+					stack = append(stack, full)
+					continue
+				}
+				if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+					continue
+				}
+				if st.Nlink > 1 {
+					inoKey := [2]uint64{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert
+					if _, dup := seenInodes[inoKey]; dup {
+						continue
+					}
+					if seenInodes == nil {
+						seenInodes = make(map[[2]uint64]struct{})
+					}
+					seenInodes[inoKey] = struct{}{}
+				}
+				total += st.Blocks * 512
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		_ = f.Close()
+	}
+	return total
 }

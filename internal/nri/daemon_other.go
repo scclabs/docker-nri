@@ -19,8 +19,6 @@ limitations under the License.
 package nri
 
 import (
-	"io/fs"
-	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -60,27 +58,5 @@ func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
 }
 
 func MeasurePodStorageBytes(_, _, _, dataDir string) int64 {
-	var total int64
-	seenInodes := map[[2]uint64]struct{}{}
-	_ = filepath.WalkDir(dataDir, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, iErr := d.Info()
-		if iErr != nil || !info.Mode().IsRegular() {
-			return nil
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			inoKey := [2]uint64{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert
-			if _, dup := seenInodes[inoKey]; dup {
-				return nil
-			}
-			seenInodes[inoKey] = struct{}{}
-			total += st.Blocks * 512
-			return nil
-		}
-		total += info.Size()
-		return nil
-	})
-	return total
+	return measureDirDiskBytes(dataDir)
 }
