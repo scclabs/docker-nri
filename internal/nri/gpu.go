@@ -258,7 +258,11 @@ func lineHasNvidiaHint(line []byte) bool {
 
 func matchFoldAt(b []byte, lower string) bool {
 	for j := range len(lower) {
-		if (b[j] | 0x20) != lower[j] {
+		c := b[j]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[j] {
 			return false
 		}
 	}

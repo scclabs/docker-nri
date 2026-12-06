@@ -1207,21 +1207,21 @@ func TestSecurityAdversarialCaseBypassDuplicateKeysAndSysctls(t *testing.T) {
 		},
 	}
 
-	// 1. Case-variant HostConfig + binds bypass attempt (/proc:/leak) -> MUST 400!
+	// 1. Case-variant & Unicode case-folding ('ſ' U+017F -> 's') bypass attempts -> MUST 400!
 	casesMust400 := []struct {
 		name string
 		body string
 	}{
 		{"lowercase hostconfig binds", `{"Image":"alpine","hostconfig":{"binds":["/proc:/leak"],"privileged":true}}`},
+		{"unicode HoſtConfig bypass", `{"Image":"alpine","HoſtConfig":{"Binds":["/proc:/leak"],"Privileged":true}}`},
 		{"duplicate HostConfig keys", `{"Image":"alpine","HostConfig":{},"hostconfig":{"Privileged":true}}`},
 		{"duplicate Binds keys", `{"Image":"alpine","HostConfig":{"Binds":[],"binds":["/proc:/leak"]}}`},
 		{"kernel sysctl injection", `{"Image":"alpine","HostConfig":{"Sysctls":{"kernel.core_pattern":"|/evil"}}}`},
 		{"sysctl on host networkMode", `{"Image":"alpine","HostConfig":{"NetworkMode":"host","Sysctls":{"net.ipv4.ip_forward":"1"}}}`},
 		{"tmpfs over /proc/meminfo", `{"Image":"alpine","HostConfig":{"Tmpfs":{"/proc/meminfo":"rw"}}}`},
 		{"tmpfs over MountPath", `{"Image":"alpine","HostConfig":{"Mounts":[{"Type":"tmpfs","Target":"/run/devbox-docker/bin"}]}}`},
-		{"secret blocked endpoint", `{"Name":"s"}`},
 	}
-	for _, tc := range casesMust400[:len(casesMust400)-1] {
+	for _, tc := range casesMust400 {
 		resp, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(tc.body))
 		if err != nil {
 			t.Fatalf("%s error = %v", tc.name, err)
@@ -1230,6 +1230,48 @@ func TestSecurityAdversarialCaseBypassDuplicateKeysAndSysctls(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("%s status = %d, want 400", tc.name, resp.StatusCode)
 		}
+	}
+
+	// Verify >32 keys in normalizeMapKeys still catches case collisions in heapSeen.
+	bigMap := map[string]any{}
+	for i := range 35 {
+		bigMap["k"+string(rune('A'+(i%26)))+string(rune('0'+(i/26)))] = i
+	}
+	bigMap["HostConfig"] = map[string]any{}
+	bigMap["hostconfig"] = map[string]any{}
+	if err := normalizeMapKeys(bigMap, canonicalTopLevelKeys); err == nil {
+		t.Fatal("expected duplicate case-variant key in >32-key map to fail")
+	}
+
+	// 1b. Volume create Unicode/duplicate key hardening + re-marshaling.
+	for _, badVol := range []string{
+		`{"Name":"v","DriverOptſ":{"o":"bind","device":"/","type":"none"}}`,
+		`{"Name":"v","DriverOpts":{"o":"bind"},"driveropts":{}}`,
+	} {
+		vResp, vErr := client.Post("http://docker/v1.47/volumes/create", "application/json", strings.NewReader(badVol))
+		if vErr != nil {
+			t.Fatal(vErr)
+		}
+		_ = vResp.Body.Close()
+		if vResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("volume create %s status = %d, want 400", badVol, vResp.StatusCode)
+		}
+	}
+	// Identical duplicate key where last value is empty {} must forward ONLY the re-marshaled empty {}.
+	dupVolResp, err := client.Post("http://docker/v1.47/volumes/create", "application/json",
+		strings.NewReader(`{"Name":"v","DriverOpts":{"type":"none","o":"bind","device":"/"},"DriverOpts":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dupVolResp.Body.Close()
+	if dupVolResp.StatusCode != http.StatusCreated {
+		t.Fatalf("re-marshaled clean duplicate DriverOpts status = %d, want 201", dupVolResp.StatusCode)
+	}
+	mu.Lock()
+	gotVolOpts, _ := lastCreate["DriverOpts"].(map[string]any)
+	mu.Unlock()
+	if len(gotVolOpts) != 0 {
+		t.Fatalf("forwarded volume DriverOpts = %+v, want empty {} (re-marshaled)", gotVolOpts)
 	}
 
 	// 2. /secrets and /configs endpoints blocked with 403.
@@ -1280,11 +1322,17 @@ func TestSecurityAdversarialCaseBypassDuplicateKeysAndSysctls(t *testing.T) {
 func TestSecurityAdversarialAnnotationPathsAndCrossSandboxIsolation(t *testing.T) {
 	t.Parallel()
 
+	// /run/docker-nri must remain allowed as container mount annotation path (Dockerfile cli-plugins search path).
+	if cfg, err := ParseContainerConfig(map[string]string{
+		AnnotationMountPrefix + "devbox": "/run/docker-nri",
+	}, "devbox"); err != nil || cfg == nil || cfg.MountPath != "/run/docker-nri" {
+		t.Fatalf("expected /run/docker-nri mount annotation to be allowed, got (%+v, %v)", cfg, err)
+	}
+
 	for _, badMount := range []string{
 		"/proc/self",
 		"/sys/fs/cgroup",
 		"/dev/shm",
-		"/run/docker-nri/p1",
 		"/var/lib/docker-nri/p1",
 		"/opt/docker-nri/bin",
 		"/run/devbox:evil",
@@ -1296,6 +1344,44 @@ func TestSecurityAdversarialAnnotationPathsAndCrossSandboxIsolation(t *testing.T
 		}, "devbox"); err == nil {
 			t.Fatalf("expected annotation mount %q to be rejected", badMount)
 		}
+	}
+
+	// Verify gsp_*.bin mount without "nvidia" anywhere in the line is matched by prefilter.
+	hostRoot := t.TempDir()
+	ctrRoot := t.TempDir()
+	gspRel := filepath.Join("lib", "firmware", "gsp_ga10x.bin")
+	if err := os.MkdirAll(filepath.Join(hostRoot, "lib", "firmware"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ctrRoot, "lib", "firmware"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostRoot, gspRel), []byte("fw"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(hostRoot, gspRel), filepath.Join(ctrRoot, gspRel)); err != nil {
+		t.Fatal(err)
+	}
+	mi := "101 1 0:50 / /lib/firmware/gsp_ga10x.bin ro,relatime - ext4 /dev/sda1 ro\n"
+	gspMounts := parseNvidiaDriverMounts(strings.NewReader(mi), hostRoot, ctrRoot)
+	if len(gspMounts) != 1 || gspMounts[0].ContainerPath != "/lib/firmware/gsp_ga10x.bin" {
+		t.Fatalf("parseNvidiaDriverMounts(gsp_ga10x.bin) = %+v, want 1 match", gspMounts)
+	}
+
+	// Verify measureDirDiskBytes traverses deeply nested dirs (>32 levels) without holding O(depth) FDs.
+	deepRoot := t.TempDir()
+	cur := deepRoot
+	for range 40 {
+		cur = filepath.Join(cur, "d")
+	}
+	if err := os.MkdirAll(cur, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cur, "f.bin"), bytes.Repeat([]byte("x"), 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if gotBytes := measureDirDiskBytes(deepRoot); gotBytes <= 0 {
+		t.Fatalf("measureDirDiskBytes(deepRoot) = %d, want > 0", gotBytes)
 	}
 
 	if _, err := SelectGPUDevices([]GPUDevice{{HostPath: "/dev/nvidia0", Path: "/dev/nvidia0", Major: 195, Minor: 0, IsPrimaryCard: true}}, -5, nil); err == nil {

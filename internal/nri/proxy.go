@@ -814,6 +814,13 @@ func formatBytesIEC(b int64) string {
 	}
 }
 
+var canonicalVolumeCreateKeys = map[string]string{
+	"name":       "Name",
+	"driver":     "Driver",
+	"driveropts": "DriverOpts",
+	"opts":       "Opts",
+}
+
 func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
 	const maxVolumeBody = 1 << 20 // 1 MiB
 	bodyBytes, err := readBodyLimited(r, maxVolumeBody)
@@ -822,16 +829,29 @@ func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var payload map[string]any
 	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		var payload map[string]any
 		if err := json.Unmarshal(bodyBytes, &payload); err != nil {
 			writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("invalid volume create JSON: %v", err))
+			return
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		if err := normalizeMapKeys(payload, canonicalVolumeCreateKeys); err != nil {
+			writeDockerError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := validateVolumeCreatePayload(payload); err != nil {
 			writeDockerError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		rewritten, mErr := json.Marshal(payload)
+		if mErr != nil {
+			writeDockerError(w, http.StatusInternalServerError, fmt.Sprintf("marshal volume create payload: %v", mErr))
+			return
+		}
+		bodyBytes = rewritten
 	}
 
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -841,25 +861,27 @@ func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateVolumeCreatePayload(payload map[string]any) error {
-	for k, v := range payload {
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "name":
-			if s, ok := v.(string); ok {
-				if err := validateVolumeName(s); err != nil {
-					return err
-				}
-			}
-		case "driver":
-			if s, ok := v.(string); ok {
-				drv := strings.TrimSpace(s)
-				if drv != "" && !strings.EqualFold(drv, "local") {
-					return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", drv)
-				}
-			}
-		case "driveropts", "opts":
-			if v == nil {
-				continue
-			}
+	if rawName, ok := payload["Name"]; ok && rawName != nil {
+		s, isStr := rawName.(string)
+		if !isStr {
+			return errors.New("docker-nri: invalid volume Name")
+		}
+		if err := validateVolumeName(s); err != nil {
+			return err
+		}
+	}
+	if rawDrv, ok := payload["Driver"]; ok && rawDrv != nil {
+		s, isStr := rawDrv.(string)
+		if !isStr {
+			return errors.New("docker-nri: invalid volume Driver")
+		}
+		drv := strings.TrimSpace(s)
+		if drv != "" && !strings.EqualFold(drv, "local") {
+			return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", drv)
+		}
+	}
+	for _, optKey := range [2]string{"DriverOpts", "Opts"} {
+		if v, exists := payload[optKey]; exists && v != nil {
 			optsMap, ok := v.(map[string]any)
 			if !ok || len(optsMap) > 0 {
 				return errors.New("docker-nri: volume driver options (o=bind, device, type) are forbidden")
@@ -1116,6 +1138,9 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 					if !ok {
 						return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: invalid Mounts.TmpfsOptions")
 					}
+					if err := normalizeMapKeys(tOpts, nil); err != nil {
+						return nil, stagedKeys, http.StatusBadRequest, err
+					}
 					if err := sanitizeTmpfsOptions(pol, tOpts); err != nil {
 						return nil, stagedKeys, http.StatusBadRequest, err
 					}
@@ -1131,6 +1156,9 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 				}
 				m["Source"] = stagedPath
 				if bindOpts, ok := m["BindOptions"].(map[string]any); ok {
+					if err := normalizeMapKeys(bindOpts, nil); err != nil {
+						return nil, stagedKeys, http.StatusBadRequest, err
+					}
 					for bk := range bindOpts {
 						if strings.EqualFold(strings.TrimSpace(bk), "propagation") {
 							delete(bindOpts, bk)
@@ -1208,6 +1236,9 @@ func sanitizeSysctls(hc map[string]any) error {
 		return errors.New("docker-nri: sysctls are forbidden when sharing Pod or sibling network namespace")
 	}
 	for k := range sysctls {
+		if !isAllASCII(k) {
+			return fmt.Errorf("docker-nri: non-ASCII sysctl key %q is forbidden", k)
+		}
 		lk := strings.ToLower(strings.TrimSpace(k))
 		if !strings.HasPrefix(lk, "net.ipv4.") && !strings.HasPrefix(lk, "net.ipv6.") {
 			return fmt.Errorf("docker-nri: sysctl %q is forbidden in Pod sandbox mode (only net.ipv4.*/net.ipv6.* allowed)", k)
@@ -1263,6 +1294,9 @@ func sanitizeTmpfsMap(pol Policy, hc map[string]any) error {
 		return errors.New("docker-nri: invalid HostConfig.Tmpfs")
 	}
 	for dst, optVal := range tmpfsMap {
+		if !isAllASCII(dst) {
+			return fmt.Errorf("docker-nri: non-ASCII tmpfs destination %q is forbidden", dst)
+		}
 		if err := validateTmpfsDestination(pol, dst); err != nil {
 			return err
 		}
@@ -1489,6 +1523,9 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 			if !ok {
 				return errors.New("docker-nri: invalid HostConfig.LogConfig.Config")
 			}
+			if err := normalizeMapKeys(cfgMap, nil); err != nil {
+				return err
+			}
 			for k, v := range cfgMap {
 				lk := strings.ToLower(strings.TrimSpace(k))
 				if !allowedLogConfigKeys[lk] {
@@ -1599,9 +1636,9 @@ func clampRlimitValue(requested int64, ceil uint64, hasCeil bool) int64 {
 	return requested
 }
 
-// normalizeMapKeys rejects duplicate case-folded keys (preventing Moby's
-// case-insensitive JSON decoder from reading an unvalidated duplicate key) and
-// renames any known key to its canonical PascalCase spelling in place.
+// normalizeMapKeys rejects non-ASCII keys (preventing Unicode case-folding
+// bypasses such as 'ſ' U+017F -> 's' in encoding/json) and duplicate
+// case-folded keys, and renames known keys to canonical PascalCase in place.
 func normalizeMapKeys(m map[string]any, canonical map[string]string) error {
 	if len(m) == 0 {
 		return nil
@@ -1612,6 +1649,9 @@ func normalizeMapKeys(m map[string]any, canonical map[string]string) error {
 	seenCount := 0
 	for k := range m {
 		trimmed := strings.TrimSpace(k)
+		if !isAllASCII(trimmed) {
+			return fmt.Errorf("docker-nri: non-ASCII JSON key %q is forbidden", k)
+		}
 		if seenCount < len(stackSeen) {
 			for i := range seenCount {
 				if strings.EqualFold(stackSeen[i], trimmed) {
@@ -1624,16 +1664,16 @@ func normalizeMapKeys(m map[string]any, canonical map[string]string) error {
 			if heapSeen == nil {
 				heapSeen = make(map[string]struct{}, len(m))
 				for i := range seenCount {
-					heapSeen[strings.ToLower(stackSeen[i])] = struct{}{}
+					heapSeen[lowerASCII(stackSeen[i])] = struct{}{}
 				}
 			}
-			lk := strings.ToLower(trimmed)
+			lk := lowerASCII(trimmed)
 			if _, dup := heapSeen[lk]; dup {
 				return fmt.Errorf("docker-nri: duplicate case-variant JSON key %q", k)
 			}
 			heapSeen[lk] = struct{}{}
 		}
-		if len(trimmed) <= 64 && isAllASCII(trimmed) {
+		if len(trimmed) <= 64 {
 			var buf [64]byte
 			for i := 0; i < len(trimmed); i++ {
 				c := trimmed[i]
@@ -1646,7 +1686,7 @@ func normalizeMapKeys(m map[string]any, canonical map[string]string) error {
 				renames = append(renames, [2]string{k, canonK})
 			}
 		} else {
-			if canonK, ok := canonical[strings.ToLower(trimmed)]; ok && k != canonK {
+			if canonK, ok := canonical[lowerASCII(trimmed)]; ok && k != canonK {
 				renames = append(renames, [2]string{k, canonK})
 			}
 		}
@@ -1657,6 +1697,26 @@ func normalizeMapKeys(m map[string]any, canonical map[string]string) error {
 		m[pair[1]] = v
 	}
 	return nil
+}
+
+func lowerASCII(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
 }
 
 func isAllASCII(s string) bool {
@@ -1725,37 +1785,49 @@ func validateVolumeName(name string) error {
 	return nil
 }
 
+var (
+	canonicalVolumeOptionsKeys = map[string]string{
+		"driverconfig": "DriverConfig",
+	}
+	canonicalDriverConfigKeys = map[string]string{
+		"name":    "Name",
+		"options": "Options",
+	}
+)
+
 func validateMountVolumeOptions(m map[string]any) error {
 	volOpts, ok := m["VolumeOptions"].(map[string]any)
 	if !ok || volOpts == nil {
 		return nil
 	}
-	for k, v := range volOpts {
-		if !strings.EqualFold(strings.TrimSpace(k), "DriverConfig") || v == nil {
-			continue
+	if err := normalizeMapKeys(volOpts, canonicalVolumeOptionsKeys); err != nil {
+		return err
+	}
+	rawDrvCfg, exists := volOpts["DriverConfig"]
+	if !exists || rawDrvCfg == nil {
+		return nil
+	}
+	drvCfg, ok := rawDrvCfg.(map[string]any)
+	if !ok {
+		return errors.New("docker-nri: invalid VolumeOptions.DriverConfig")
+	}
+	if err := normalizeMapKeys(drvCfg, canonicalDriverConfigKeys); err != nil {
+		return err
+	}
+	if rawName, hasName := drvCfg["Name"]; hasName && rawName != nil {
+		s, isStr := rawName.(string)
+		if !isStr {
+			return errors.New("docker-nri: invalid VolumeOptions.DriverConfig.Name")
 		}
-		drvCfg, ok := v.(map[string]any)
-		if !ok {
-			return errors.New("docker-nri: invalid VolumeOptions.DriverConfig")
+		name := strings.TrimSpace(s)
+		if name != "" && !strings.EqualFold(name, "local") {
+			return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", name)
 		}
-		for dk, dv := range drvCfg {
-			switch strings.ToLower(strings.TrimSpace(dk)) {
-			case "name":
-				if s, ok := dv.(string); ok {
-					name := strings.TrimSpace(s)
-					if name != "" && !strings.EqualFold(name, "local") {
-						return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", name)
-					}
-				}
-			case "options":
-				if dv == nil {
-					continue
-				}
-				optsMap, ok := dv.(map[string]any)
-				if !ok || len(optsMap) > 0 {
-					return errors.New("docker-nri: volume DriverConfig options are forbidden")
-				}
-			}
+	}
+	if rawOpts, hasOpts := drvCfg["Options"]; hasOpts && rawOpts != nil {
+		optsMap, ok := rawOpts.(map[string]any)
+		if !ok || len(optsMap) > 0 {
+			return errors.New("docker-nri: volume DriverConfig options are forbidden")
 		}
 	}
 	return nil

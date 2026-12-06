@@ -184,7 +184,6 @@ var forbiddenAnnotationPrefixes = []string{
 	"/proc",
 	"/sys",
 	"/dev",
-	"/run/docker-nri",
 	"/var/lib/docker-nri",
 	"/opt/docker-nri",
 }
@@ -816,20 +815,23 @@ func measureDirDiskBytes(root string) int64 {
 	}
 	var total int64
 	var seenInodes map[[2]uint64]struct{}
-	var walk func(dir string)
-	walk = func(dir string) {
+	stack := []string{filepath.Clean(root)}
+
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
 		f, err := os.Open(dir)
 		if err != nil {
-			return
+			continue
 		}
 		for {
 			entries, rErr := f.ReadDir(256)
 			for _, d := range entries {
-				name := d.Name()
-				full := dir + "/" + name
+				full := dir + "/" + d.Name()
 				typ := d.Type()
 				if typ.IsDir() {
-					walk(full)
+					stack = append(stack, full)
 					continue
 				}
 				if typ != 0 && !typ.IsRegular() {
@@ -840,7 +842,7 @@ func measureDirDiskBytes(root string) int64 {
 					continue
 				}
 				if st.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-					walk(full)
+					stack = append(stack, full)
 					continue
 				}
 				if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
@@ -864,6 +866,5 @@ func measureDirDiskBytes(root string) int64 {
 		}
 		_ = f.Close()
 	}
-	walk(filepath.Clean(root))
 	return total
 }

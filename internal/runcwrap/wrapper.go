@@ -362,9 +362,13 @@ func locateHostRunc() (string, error) {
 			return override, nil
 		}
 	}
+	optDir := nri.DefaultHostOptDir
+	if od := strings.TrimSpace(os.Getenv("DOCKER_NRI_OPT_DIR")); od != "" && filepath.IsAbs(od) {
+		optDir = filepath.Clean(od)
+	}
 	selfInfo, _ := os.Stat("/proc/self/exe")
 	candidates := []string{
-		filepath.Join(nri.DefaultHostOptDir, "bin", "runc-real"),
+		filepath.Join(optDir, "bin", "runc-real"),
 		"/usr/bin/runc",
 		"/usr/sbin/runc",
 		"/usr/local/sbin/runc",

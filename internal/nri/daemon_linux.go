@@ -203,7 +203,7 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		return fmt.Errorf("unshare private mntns: %w", err)
 	}
 	// Make root mount non-recursively slave so our /etc overlay never leaks to
-	// the host while shared submounts (/run/devbox-docker, /var/lib/devbox-docker)
+	// the host while shared submounts (/run/docker-nri, /var/lib/docker-nri)
 	// remain bidirectionally shared with host containerd and runc.
 	if err := unix.Mount("", "/", "", unix.MS_SLAVE, ""); err != nil {
 		return fmt.Errorf("make / slave: %w", err)

@@ -114,9 +114,6 @@ func benchmarkRewriteContainerCreate(b *testing.B, count int) {
 	proxy.MarkReady()
 	b.Cleanup(proxy.CloseListener)
 
-	body := []byte(`{"Image":"ubuntu:24.04","Env":["FOO=bar"],"HostConfig":{"Privileged":true,"CapAdd":["SYS_ADMIN","CHOWN"],"Binds":["/workspace:/w:rw,rshared"],"LogConfig":{"Type":"json-file","Config":{"max-size":"50m"}},"OomScoreAdj":-1000,"ShmSize":68719476736,"Ulimits":[{"Name":"nofile","Soft":1048576,"Hard":1048576}],"DeviceRequests":[{"Count":-1,"Capabilities":[["gpu"]]}]}}`)
-	_ = body
-
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
