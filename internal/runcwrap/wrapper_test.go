@@ -237,6 +237,49 @@ func TestSanitizeExecArgsStripsPrivilegedCaps(t *testing.T) {
 	if !slices.Contains(got, "--cap=CAP_CHOWN") {
 		t.Fatalf("expected CAP_CHOWN kept: %v", got)
 	}
+
+	// Container command flags like `sh -c "echo hi"` must not be mistaken for runc --cap/-c,
+	// while `-c=SYS_ADMIN` before <container-id> must be stripped.
+	got2 := sanitizeExecCLIArgs([]string{
+		"--root", "/r", "exec", "-u", "0", "-c=CAP_SYS_ADMIN", "-c", "NET_BIND_SERVICE",
+		"cid", "sh", "-c", "echo hi",
+	})
+	want2 := []string{
+		"--root", "/r", "exec", "--no-new-privs", "-u", "0", "-c", "CAP_NET_BIND_SERVICE",
+		"cid", "sh", "-c", "echo hi",
+	}
+	if !slices.Equal(got2, want2) {
+		t.Fatalf("sanitizeExecCLIArgs mismatch:\n got: %v\nwant: %v", got2, want2)
+	}
+
+	// Explicit `--` terminates runc exec flags.
+	got3 := sanitizeExecCLIArgs([]string{"exec", "--", "cid", "sh", "-c", "id"})
+	want3 := []string{"exec", "--no-new-privs", "--", "cid", "sh", "-c", "id"}
+	if !slices.Equal(got3, want3) {
+		t.Fatalf("sanitizeExecCLIArgs (--) mismatch:\n got: %v\nwant: %v", got3, want3)
+	}
+
+	// Known value-taking flag `--pidfd-socket` consumes its socket argument so following
+	// `--cap CAP_SYS_ADMIN` is still stripped while container `sh -c` stays intact.
+	got4 := sanitizeExecCLIArgs([]string{
+		"exec", "--pidfd-socket", "/run/pidfd.sock", "--cap", "CAP_SYS_ADMIN", "cid", "sh", "-c", "echo ok",
+	})
+	want4 := []string{
+		"exec", "--no-new-privs", "--pidfd-socket", "/run/pidfd.sock", "cid", "sh", "-c", "echo ok",
+	}
+	if !slices.Equal(got4, want4) {
+		t.Fatalf("sanitizeExecCLIArgs (--pidfd-socket) mismatch:\n got: %v\nwant: %v", got4, want4)
+	}
+
+	// Unknown value-taking flag must fail closed and still strip --cap CAP_SYS_ADMIN.
+	got5 := sanitizeExecCLIArgs([]string{
+		"exec", "--future-runc-flag", "/some/val", "--cap", "CAP_SYS_ADMIN", "cid", "sh",
+	})
+	for _, tok := range got5 {
+		if strings.Contains(tok, "SYS_ADMIN") {
+			t.Fatalf("unknown flag bypassed cap filtering: %v", got5)
+		}
+	}
 }
 
 func TestSanitizeMountsRedirectsHostShmToPodShm(t *testing.T) {
@@ -659,6 +702,20 @@ func TestSecurityAdversarialOCIHardening(t *testing.T) {
 	if slices.Contains(tmpfsOpts, "suid") || slices.Contains(tmpfsOpts, "dev") ||
 		!slices.Contains(tmpfsOpts, "nosuid") || !slices.Contains(tmpfsOpts, "nodev") {
 		t.Fatalf("tmpfs options not hardened: %v", tmpfsOpts)
+	}
+
+	// /dev tmpfs must enforce nosuid but NEVER add nodev (which breaks /dev/null with EACCES).
+	specDev := &specs.Spec{
+		Mounts: []specs.Mount{
+			{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"suid", "strictatime", "mode=755", "size=65536k"}},
+		},
+	}
+	if err := SanitizeOCISpec(specDev, pol, "ctr-dev", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(/dev tmpfs) error = %v", err)
+	}
+	devOpts := specDev.Mounts[0].Options
+	if !slices.Contains(devOpts, "nosuid") || slices.Contains(devOpts, "suid") || slices.Contains(devOpts, "nodev") {
+		t.Fatalf("/dev tmpfs options invalid (must have nosuid and must not have nodev): %v", devOpts)
 	}
 
 	// 2. Shared Pod NetNS strips ALL sysctls.

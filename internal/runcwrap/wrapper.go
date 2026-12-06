@@ -678,11 +678,58 @@ func sanitizeExecCLIArgs(args []string) []string {
 	return sanitizeExecCLIArgsWithAllowed(args, AllowedOCICapabilities)
 }
 
+func execFlagTakesValue(flag string) bool {
+	switch flag {
+	case "-c", "--cap", "--cwd", "-e", "--env", "-u", "--user",
+		"-g", "--additional-gids", "-p", "--process", "--pid-file",
+		"--console-socket", "--process-label", "--apparmor",
+		"--cgroup", "--preserve-fds", "--subcgroup", "--pidfd-socket":
+		return true
+	}
+	return false
+}
+
+func execBoolFlag(flag string) bool {
+	switch flag {
+	case "-d", "--detach", "-t", "--tty", "--no-new-privs",
+		"--ignore-paused", "--no-subreaper", "-h", "--help":
+		return true
+	}
+	return false
+}
+
 func sanitizeExecCLIArgsWithAllowed(args []string, allowedCaps []string) []string {
 	out := make([]string, 0, len(args)+1)
 	hasNNP := false
+	inExec := false
+	// If an unknown flag without "=" appears before <container-id>, we cannot tell
+	// whether it consumes the following argument. Stay fail-closed and keep
+	// filtering --cap/-c across remaining args until `--` instead of breaking early.
+	uncertainFlag := false
+	execIdx := -1
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if !inExec {
+			out = append(out, a)
+			if a == "exec" {
+				inExec = true
+				execIdx = len(out) - 1
+			}
+			continue
+		}
+		if a == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			if !uncertainFlag {
+				// Reached <container-id> and the container command; stop parsing runc exec flags.
+				out = append(out, args[i:]...)
+				break
+			}
+			out = append(out, a)
+			continue
+		}
 		if a == "--no-new-privs" {
 			hasNNP = true
 			out = append(out, a)
@@ -705,16 +752,23 @@ func sanitizeExecCLIArgsWithAllowed(args []string, allowedCaps []string) []strin
 			}
 			continue
 		}
-		out = append(out, a)
-	}
-	if !hasNNP {
-		// Insert --no-new-privs right after "exec".
-		for idx, tok := range out {
-			if tok == "exec" {
-				out = slices.Insert(out, idx+1, "--no-new-privs")
-				break
+		if after, ok := strings.CutPrefix(a, "-c="); ok {
+			capVal := normalizeCapName(after)
+			if slices.Contains(allowedCaps, capVal) {
+				out = append(out, "--cap="+capVal)
 			}
+			continue
 		}
+		out = append(out, a)
+		if execFlagTakesValue(a) && i+1 < len(args) {
+			i++
+			out = append(out, args[i])
+		} else if !execBoolFlag(a) && !strings.Contains(a, "=") {
+			uncertainFlag = true
+		}
+	}
+	if !hasNNP && execIdx >= 0 {
+		out = slices.Insert(out, execIdx+1, "--no-new-privs")
 	}
 	return out
 }
@@ -1271,7 +1325,14 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 					(pol.MountPath != "" && (dst == path.Clean(pol.MountPath) || strings.HasPrefix(dst, path.Clean(pol.MountPath)+"/"))) {
 					return fmt.Errorf("forbidden tmpfs mount destination %q", m.Destination)
 				}
-				m.Options = ensureNoSuidNodevOpts(m.Options)
+				if dst == "/dev" {
+					// /dev tmpfs holds container device nodes (/dev/null, /dev/zero, GPUs);
+					// mounting /dev with nodev causes EACCES on /dev/null during runc init.
+					// Enforce nosuid while relying on sanitizeDevices cgroup rules for device isolation.
+					m.Options = ensureNoSuidOpts(m.Options)
+				} else {
+					m.Options = ensureNoSuidNodevOpts(m.Options)
+				}
 				continue
 			case "sysfs", "cgroup", "cgroup2":
 				m.Options = ensureReadOnlyMountOpts(m.Options)
@@ -1328,6 +1389,24 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 func isAllowedContainerdSnapshotSource(cleanedSrc string) bool {
 	return strings.HasPrefix(cleanedSrc, "/var/lib/containerd/io.containerd.") ||
 		strings.HasPrefix(cleanedSrc, "/run/containerd/io.containerd.")
+}
+
+func ensureNoSuidOpts(opts []string) []string {
+	var out []string
+	hasNosuid := false
+	for _, o := range opts {
+		switch strings.ToLower(o) {
+		case "suid", "nodev":
+			continue
+		case "nosuid":
+			hasNosuid = true
+		}
+		out = append(out, o)
+	}
+	if !hasNosuid {
+		out = append(out, "nosuid")
+	}
+	return out
 }
 
 func ensureNoSuidNodevOpts(opts []string) []string {

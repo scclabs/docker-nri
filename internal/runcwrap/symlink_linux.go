@@ -43,11 +43,17 @@ func createMissingSymlinksInRootfs(rootfs, relDir string, links [][2]string) {
 	}
 	unix.CloseOnExec(curFD)
 
+	var built string
 	for seg := range strings.SplitSeq(relDir, "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
-		nextFD, stepErr := unix.Openat2(curFD, seg, how)
+		if built == "" {
+			built = seg
+		} else {
+			built += "/" + seg
+		}
+		nextFD, stepErr := unix.Openat2(rootFD, built, how)
 		if errors.Is(stepErr, unix.ENOENT) {
 			dirFD, openErr := unix.Open(fmt.Sprintf("/proc/self/fd/%d", curFD), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 			if openErr != nil {
@@ -56,7 +62,7 @@ func createMissingSymlinksInRootfs(rootfs, relDir string, links [][2]string) {
 			}
 			_ = unix.Mkdirat(dirFD, seg, 0o755)
 			_ = unix.Close(dirFD)
-			nextFD, stepErr = unix.Openat2(curFD, seg, how)
+			nextFD, stepErr = unix.Openat2(rootFD, built, how)
 		}
 		_ = unix.Close(curFD)
 		if stepErr != nil {
