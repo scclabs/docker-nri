@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
-#include <linux/capability.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -12,6 +12,19 @@
 #ifndef SYS_close_range
 #define SYS_close_range 436
 #endif
+
+#define LINUX_CAP_VERSION_3 0x20080522U
+
+struct cap_header {
+	uint32_t version;
+	int pid;
+};
+
+struct cap_data {
+	uint32_t effective;
+	uint32_t permitted;
+	uint32_t inheritable;
+};
 
 /* Must match enum sync_t SYNC_CHILD_FINISH in runc nsexec.c (4-byte int). */
 #define SYNC_CHILD_FINISH 0x45
@@ -35,11 +48,11 @@ static int parse_int(const char *s, int min_val, int max_val)
 
 static int jail_self(const char *empty_dir)
 {
-	struct __user_cap_header_struct hdr = {
-		.version = _LINUX_CAPABILITY_VERSION_3,
+	struct cap_header hdr = {
+		.version = LINUX_CAP_VERSION_3,
 		.pid = 0,
 	};
-	struct __user_cap_data_struct data[2] = { { 0 }, { 0 } };
+	struct cap_data data[2] = { { 0 }, { 0 } };
 
 	if (unshare(CLONE_NEWNS | CLONE_FS) < 0)
 		return -1;
