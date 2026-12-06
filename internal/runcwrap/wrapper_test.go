@@ -72,12 +72,12 @@ func TestSanitizeOCISpecLocksDownHostEscapes(t *testing.T) {
 	}
 
 	pol := nri.Policy{
-		PodKey:      "pod-1",
-		DevboxPID:   5678,
-		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
-		PrivateDir:  privateDir,
-		BindsDir:    filepath.Join(privateDir, "binds"),
-		DataDir:     dataDir,
+		PodKey:     "pod-1",
+		DevboxPID:  5678,
+		PodCgroup:  "/kubepods.slice/kubepods-pod1.slice",
+		PrivateDir: privateDir,
+		BindsDir:   filepath.Join(privateDir, "binds"),
+		DataDir:    dataDir,
 		GPUDevices: []nri.GPUDevice{
 			{HostPath: "/dev/nvidia2", Path: "/dev/nvidia0", Major: 195, Minor: 2, IsPrimaryCard: true},
 		},
@@ -570,5 +570,135 @@ func TestNestedPIDNSSelectionPidsCompensationAndEnvSanitization(t *testing.T) {
 	wantEmpty := envEmptyDir + "=" + filepath.Join(runRoot, "empty")
 	if !slices.Contains(injected, wantParent) || !slices.Contains(injected, wantReaper) || !slices.Contains(injected, wantEmpty) {
 		t.Fatalf("appendNestedPIDNSEnv() = %v, missing expected vars", injected)
+	}
+}
+
+func TestSecurityAdversarialOCIHardening(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	privateDir := filepath.Join(dir, "run", "pod-1", "private")
+	bindsDir := filepath.Join(privateDir, "binds")
+	dataDir := filepath.Join(dir, "data", "pod-1")
+	_ = os.MkdirAll(bindsDir, 0o700)
+	_ = os.MkdirAll(dataDir, 0o700)
+
+	pol := nri.Policy{
+		PodKey:     "pod-1",
+		DevboxPID:  5678,
+		PodCgroup:  "/kubepods.slice/kubepods-pod1.slice",
+		MountPath:  "/run/devbox-docker",
+		PrivateDir: privateDir,
+		BindsDir:   bindsDir,
+		DataDir:    dataDir,
+		GPUDevices: []nri.GPUDevice{
+			{HostPath: "/dev/nvidia0", Path: "/dev/nvidia0", Major: 195, Minor: 0, IsPrimaryCard: true},
+			{HostPath: "/dev/nvidia1", Path: "/dev/nvidia1", Major: 195, Minor: 1, IsPrimaryCard: true},
+		},
+	}
+
+	// 1. Sysctl stripping + empty allow-all Seccomp replacement + per-container GPU cgroup restriction + tmpfs hardening.
+	spec := &specs.Spec{
+		Mounts: []specs.Mount{
+			{Destination: "/tmp/work", Type: "tmpfs", Source: "tmpfs", Options: []string{"rw", "suid", "dev"}},
+		},
+		Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{
+				{Type: specs.NetworkNamespace, Path: ""},
+				{Type: specs.PIDNamespace, Path: ""},
+			},
+			Sysctl: map[string]string{
+				"kernel.core_pattern":  "|/tmp/pwn",
+				"vm.overcommit_memory": "1",
+				"net.ipv4.ip_forward":  "1",
+			},
+			Seccomp: &specs.LinuxSeccomp{
+				DefaultAction: specs.ActAllow,
+				Syscalls:      nil,
+			},
+			Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia0", Type: "c", Major: 195, Minor: 0},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(spec, pol, "ctr-adv", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec() error = %v", err)
+	}
+	if _, bad := spec.Linux.Sysctl["kernel.core_pattern"]; bad {
+		t.Fatalf("kernel.core_pattern sysctl leaked: %+v", spec.Linux.Sysctl)
+	}
+	if _, bad := spec.Linux.Sysctl["vm.overcommit_memory"]; bad {
+		t.Fatalf("vm.overcommit_memory sysctl leaked: %+v", spec.Linux.Sysctl)
+	}
+	if spec.Linux.Sysctl["net.ipv4.ip_forward"] != "1" || spec.Linux.Sysctl["net.ipv4.ping_group_range"] == "" {
+		t.Fatalf("expected net.ipv4 sysctls kept, got %+v", spec.Linux.Sysctl)
+	}
+	if len(spec.Linux.Seccomp.Syscalls) == 0 {
+		t.Fatal("empty allow-all Seccomp profile was not replaced with DefaultRuntimeSeccomp")
+	}
+	hasIoUringBlocked := false
+	for _, sc := range spec.Linux.Seccomp.Syscalls {
+		if slices.Contains(sc.Names, "io_uring_setup") && slices.Contains(sc.Names, "pidfd_getfd") {
+			hasIoUringBlocked = true
+			break
+		}
+	}
+	if !hasIoUringBlocked {
+		t.Fatal("DefaultRuntimeSeccomp missing io_uring_setup / pidfd_getfd blocks")
+	}
+	for _, rule := range spec.Linux.Resources.Devices {
+		if rule.Minor != nil && *rule.Minor == 1 && rule.Major != nil && *rule.Major == 195 && rule.Allow {
+			t.Fatalf("unrequested GPU minor=1 allowed in device cgroup rules: %+v", rule)
+		}
+	}
+	tmpfsOpts := spec.Mounts[0].Options
+	if slices.Contains(tmpfsOpts, "suid") || slices.Contains(tmpfsOpts, "dev") ||
+		!slices.Contains(tmpfsOpts, "nosuid") || !slices.Contains(tmpfsOpts, "nodev") {
+		t.Fatalf("tmpfs options not hardened: %v", tmpfsOpts)
+	}
+
+	// 2. Shared Pod NetNS strips ALL sysctls.
+	specSharedNet := &specs.Spec{
+		Linux: &specs.Linux{
+			Sysctl: map[string]string{"net.ipv4.ip_forward": "1"},
+		},
+	}
+	if err := SanitizeOCISpec(specSharedNet, pol, "ctr-net", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatal(err)
+	}
+	if len(specSharedNet.Linux.Sysctl) != 0 {
+		t.Fatalf("expected all sysctls stripped on shared Pod netns, got %+v", specSharedNet.Linux.Sysctl)
+	}
+
+	// 3. Forbidden bind/socket/internal-runtime/symlink-escape/tmpfs mounts must fail closed.
+	outsideFile := filepath.Join(dir, "host-secret.txt")
+	_ = os.WriteFile(outsideFile, []byte("secret"), 0o600)
+	escapedLink := filepath.Join(dataDir, "escape-link")
+	_ = os.Symlink(outsideFile, escapedLink)
+
+	forbiddenMounts := []specs.Mount{
+		{Destination: "/ctrd.sock", Type: "bind", Source: "/run/containerd/containerd.sock", Options: []string{"bind"}},
+		{Destination: "/k8s-runc", Type: "bind", Source: "/run/containerd/runc/k8s.io/pod1", Options: []string{"bind"}},
+		{Destination: "/daemon.sock", Type: "bind", Source: filepath.Join(privateDir, "daemon.sock"), Options: []string{"bind"}},
+		{Destination: "/policy.json", Type: "bind", Source: filepath.Join(privateDir, "policy.json"), Options: []string{"bind"}},
+		{Destination: "/statfs", Type: "bind", Source: filepath.Join(dataDir, ".statfs"), Options: []string{"bind"}},
+		{Destination: "/escape", Type: "bind", Source: escapedLink, Options: []string{"bind"}},
+		{Destination: "/proc/meminfo", Type: "tmpfs", Source: "tmpfs"},
+		{Destination: "/run/devbox-docker/bin", Type: "tmpfs", Source: "tmpfs"},
+	}
+	for _, fm := range forbiddenMounts {
+		badSpec := &specs.Spec{Mounts: []specs.Mount{fm}}
+		if err := SanitizeOCISpec(badSpec, pol, "ctr-bad", fakeProc, filepath.Join(dir, "cg")); err == nil {
+			t.Fatalf("expected forbidden mount %+v to fail closed", fm)
+		}
+	}
+
+	// 4. Spoofed DOCKER_NRI_POLICY_FILE outside runtimeRoot must be rejected.
+	if _, err := ResolvePolicyPath("/run/docker-nri", []string{"DOCKER_NRI_POLICY_FILE=/etc/passwd"}, ParsedInvocation{}); err == nil {
+		t.Fatal("expected spoofed DOCKER_NRI_POLICY_FILE=/etc/passwd to be rejected")
 	}
 }

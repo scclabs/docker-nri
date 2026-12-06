@@ -25,9 +25,11 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       hostPID: true
+      hostIPC: false
       hostNetwork: false
       automountServiceAccountToken: false
       enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -40,6 +42,11 @@ spec:
           image: {{ $image }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           workingDir: /
+          env:
+            - name: GOMEMLIMIT
+              value: "64MiB"
+            - name: GOGC
+              value: "50"
           args:
             - --socket-path={{ .Values.nriSocketPath }}
             - --containerd-sock={{ .Values.containerdSocketPath }}
@@ -110,7 +117,8 @@ spec:
             path: {{ .Values.dataRoot }}
             type: DirectoryOrCreate
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 16Mi
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

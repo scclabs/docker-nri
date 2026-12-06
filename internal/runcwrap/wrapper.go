@@ -18,6 +18,7 @@ package runcwrap
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,7 @@ var defaultMaskedPaths = []string{
 	"/proc/asound",
 	"/proc/kcore",
 	"/proc/keys",
+	"/proc/kmsg",
 	"/proc/latency_stats",
 	"/proc/timer_list",
 	"/proc/timer_stats",
@@ -77,6 +79,8 @@ var defaultMaskedPaths = []string{
 	"/proc/scsi",
 	"/sys/firmware",
 	"/sys/devices/virtual/powercap",
+	"/sys/kernel/debug",
+	"/sys/kernel/tracing",
 }
 
 var defaultReadonlyPaths = []string{
@@ -210,8 +214,14 @@ func ResolvePolicyPath(runtimeRoot string, env []string, inv ParsedInvocation) (
 			envMap[k] = v
 		}
 	}
+	if rr := strings.TrimSpace(envMap["DOCKER_NRI_RUNTIME_ROOT"]); rr != "" && filepath.IsAbs(rr) {
+		runtimeRoot = filepath.Clean(rr)
+	}
 	if pf := strings.TrimSpace(envMap["DOCKER_NRI_POLICY_FILE"]); pf != "" {
-		return pf, nil
+		cleanedPF := filepath.Clean(pf)
+		if filepath.IsAbs(cleanedPF) && strings.HasSuffix(cleanedPF, string(filepath.Separator)+"private"+string(filepath.Separator)+"policy.json") && hasPathPrefix(cleanedPF, filepath.Clean(runtimeRoot)) {
+			return cleanedPF, nil
+		}
 	}
 	if uid := strings.TrimSpace(envMap["DOCKER_NRI_POD_KEY"]); uid != "" {
 		if key, err := nri.SanitizePodKey(uid, ""); err == nil {
@@ -255,9 +265,18 @@ func Run(args []string) int {
 	inv := ParseRuncArgs(args)
 	env := stripNestedPIDNSEnv(os.Environ())
 
+	runtimeRoot := nri.DefaultRuntimeRoot
+	if rr := strings.TrimSpace(os.Getenv("DOCKER_NRI_RUNTIME_ROOT")); rr != "" && filepath.IsAbs(rr) {
+		runtimeRoot = filepath.Clean(rr)
+	}
+	optDir := nri.DefaultHostOptDir
+	if od := strings.TrimSpace(os.Getenv("DOCKER_NRI_OPT_DIR")); od != "" && filepath.IsAbs(od) {
+		optDir = filepath.Clean(od)
+	}
+
 	switch inv.Subcommand {
 	case "create", "run":
-		policyPath, err := ResolvePolicyPath(nri.DefaultRuntimeRoot, env, inv)
+		policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -278,13 +297,13 @@ func Run(args []string) int {
 			return 1
 		}
 		if useNestedPIDNS {
-			env = appendNestedPIDNSEnv(env, pol, nri.DefaultHostOptDir, nri.DefaultRuntimeRoot)
+			env = appendNestedPIDNSEnv(env, pol, optDir, runtimeRoot)
 		}
 	case "exec":
 		allowedCaps := AllowedOCICapabilities
 		minOom := 0
-		var outerRlimits map[string]uint64
-		if policyPath, err := ResolvePolicyPath(nri.DefaultRuntimeRoot, env, inv); err == nil {
+		outerRlimits := nri.ReadProcessRlimits("", 0)
+		if policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv); err == nil {
 			if rawPol, rErr := os.ReadFile(policyPath); rErr == nil {
 				var pol nri.Policy
 				if json.Unmarshal(rawPol, &pol) == nil {
@@ -302,7 +321,7 @@ func Run(args []string) int {
 			}
 		}
 	case "update":
-		policyPath, err := ResolvePolicyPath(nri.DefaultRuntimeRoot, env, inv)
+		policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -728,15 +747,10 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	// --uts=host) or non-Pod namespace paths to /proc/<devboxPid>/ns/*.
 	sanitizeNamespaces(spec.Linux, pol, procRoot, cgroupRoot)
 
-	// Enable unprivileged ping inside fresh network namespaces without CAP_NET_RAW.
-	if hasFreshNetworkNS(spec.Linux.Namespaces, pol) {
-		if spec.Linux.Sysctl == nil {
-			spec.Linux.Sysctl = map[string]string{}
-		}
-		if _, exists := spec.Linux.Sysctl["net.ipv4.ping_group_range"]; !exists {
-			spec.Linux.Sysctl["net.ipv4.ping_group_range"] = "0 2147483647"
-		}
-	}
+	// Enable unprivileged ping inside fresh network namespaces without CAP_NET_RAW,
+	// and strip any non-netns sysctls (e.g. kernel.*, fs.*, vm.*) that runc would
+	// otherwise apply as privileged host root.
+	sanitizeSpecSysctls(spec.Linux, pol)
 
 	// 2. Cgroup confinement: force into <podCgroup>/docker/<leaf> and clamp
 	// leaf Memory, CPU, and PIDs limits against the Pod's budget.
@@ -761,7 +775,7 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	}
 
 	// 5. Seccomp, MaskedPaths, and ReadonlyPaths.
-	if spec.Linux.Seccomp == nil {
+	if spec.Linux.Seccomp == nil || (spec.Linux.Seccomp.DefaultAction == specs.ActAllow && len(spec.Linux.Seccomp.Syscalls) == 0) {
 		spec.Linux.Seccomp = DefaultRuntimeSeccomp()
 	}
 	spec.Linux.MaskedPaths = mergeUniqueStrings(spec.Linux.MaskedPaths, defaultMaskedPaths)
@@ -1023,6 +1037,28 @@ func isAllowedNamespacePath(nsPath, procName string, pol nri.Policy, procRoot, c
 	return false
 }
 
+func sanitizeSpecSysctls(linuxSpec *specs.Linux, pol nri.Policy) {
+	freshNet := hasFreshNetworkNS(linuxSpec.Namespaces, pol)
+	if !freshNet {
+		linuxSpec.Sysctl = nil
+		return
+	}
+	if len(linuxSpec.Sysctl) > 0 {
+		for k := range linuxSpec.Sysctl {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if !strings.HasPrefix(lk, "net.ipv4.") && !strings.HasPrefix(lk, "net.ipv6.") {
+				delete(linuxSpec.Sysctl, k)
+			}
+		}
+	}
+	if linuxSpec.Sysctl == nil {
+		linuxSpec.Sysctl = map[string]string{}
+	}
+	if _, exists := linuxSpec.Sysctl["net.ipv4.ping_group_range"]; !exists {
+		linuxSpec.Sysctl["net.ipv4.ping_group_range"] = "0 2147483647"
+	}
+}
+
 func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol nri.Policy) bool {
 	execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
 	for _, ns := range namespaces {
@@ -1034,13 +1070,17 @@ func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol nri.Policy) bool {
 }
 
 func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
-	allowedGPU := map[[2]int64]nri.GPUDevice{}
-	for _, g := range gpuDevs {
-		allowedGPU[[2]int64{g.Major, g.Minor}] = g
+	var allowedGPU map[[2]int64]nri.GPUDevice
+	if len(gpuDevs) > 0 {
+		allowedGPU = make(map[[2]int64]nri.GPUDevice, len(gpuDevs))
+		for _, g := range gpuDevs {
+			allowedGPU[[2]int64{g.Major, g.Minor}] = g
+		}
 	}
 
 	hasGPU := false
-	var keptDevs []specs.LinuxDevice
+	var usedGPUs []nri.GPUDevice
+	keptDevs := make([]specs.LinuxDevice, 0, len(linuxSpec.Devices))
 	for _, d := range linuxSpec.Devices {
 		if d.Type != "c" {
 			continue
@@ -1053,6 +1093,7 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
 		if g, ok := allowedGPU[key]; ok {
 			d.Path = g.Path
 			keptDevs = append(keptDevs, d)
+			usedGPUs = append(usedGPUs, g)
 			hasGPU = true
 		}
 	}
@@ -1061,20 +1102,21 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
 	if linuxSpec.Resources == nil {
 		linuxSpec.Resources = &specs.LinuxResources{}
 	}
-	rules := []specs.LinuxDeviceCgroup{
-		{Allow: false, Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(3), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(5), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(7), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(8), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(9), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(0), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(1), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(2), Access: "rwm"},
-		{Allow: true, Type: "c", Major: int64Ptr(136), Access: "rwm"}, // /dev/pts/*
-	}
+	rules := make([]specs.LinuxDeviceCgroup, 0, 10+len(usedGPUs))
+	rules = append(rules,
+		specs.LinuxDeviceCgroup{Allow: false, Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(3), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(5), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(7), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(8), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(9), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(0), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(1), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(2), Access: "rwm"},
+		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(136), Access: "rwm"}, // /dev/pts/*
+	)
 	if hasGPU {
-		for _, g := range gpuDevs {
+		for _, g := range usedGPUs {
 			rules = append(rules, specs.LinuxDeviceCgroup{
 				Allow:  true,
 				Type:   "c",
@@ -1192,17 +1234,40 @@ func unallocatedNvidiaProcPaths(procRoot string, driverMounts []nri.DriverMount)
 }
 
 func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
-	allowedDrivers := map[string]struct{}{}
-	for _, dm := range pol.DriverMounts {
-		allowedDrivers[filepath.Clean(dm.HostPath)] = struct{}{}
+	var allowedDrivers map[string]struct{}
+	if len(pol.DriverMounts) > 0 {
+		allowedDrivers = make(map[string]struct{}, len(pol.DriverMounts))
+		for _, dm := range pol.DriverMounts {
+			allowedDrivers[filepath.Clean(dm.HostPath)] = struct{}{}
+		}
+	}
+
+	cleanPrivDir := filepath.Clean(pol.PrivateDir)
+	cleanBindsDir := filepath.Clean(pol.BindsDir)
+	if cleanBindsDir == "." && cleanPrivDir != "" && cleanPrivDir != "." {
+		cleanBindsDir = filepath.Join(cleanPrivDir, "binds")
+	}
+	cleanDataDir := filepath.Clean(pol.DataDir)
+	podShm := ""
+	if pol.PrivateDir != "" {
+		podShm = filepath.Join(cleanPrivDir, "shm")
 	}
 
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]
+		dst := path.Clean(m.Destination)
 		isBind := m.Type == "bind" || slices.Contains(m.Options, "bind") || slices.Contains(m.Options, "rbind")
 		if !isBind {
 			switch m.Type {
-			case "proc", "tmpfs", "devpts", "mqueue", "overlay":
+			case "proc", "devpts", "mqueue", "overlay":
+				continue
+			case "tmpfs":
+				if dst == "/proc" || strings.HasPrefix(dst, "/proc/") ||
+					dst == "/sys" || strings.HasPrefix(dst, "/sys/") ||
+					(pol.MountPath != "" && (dst == path.Clean(pol.MountPath) || strings.HasPrefix(dst, path.Clean(pol.MountPath)+"/"))) {
+					return fmt.Errorf("forbidden tmpfs mount destination %q", m.Destination)
+				}
+				m.Options = ensureNoSuidNodevOpts(m.Options)
 				continue
 			case "sysfs", "cgroup", "cgroup2":
 				m.Options = ensureReadOnlyMountOpts(m.Options)
@@ -1213,14 +1278,14 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 		}
 
 		src := filepath.Clean(m.Source)
-		if path.Clean(m.Destination) == "/dev/shm" && src == "/dev/shm" {
+		if dst == "/dev/shm" && src == "/dev/shm" {
 			// `--ipc=host` causes dockerd to emit a host /dev/shm bind mount; redirect
 			// to the Pod's staged /dev/shm (or an isolated tmpfs fallback) so host
 			// /dev/shm is never exposed while Pod-scoped POSIX/SysV IPC works seamlessly.
-			if pol.PrivateDir != "" {
-				podShm := filepath.Join(pol.PrivateDir, "shm")
+			if podShm != "" {
 				if fi, err := os.Stat(podShm); err == nil && fi.IsDir() {
 					m.Source = podShm
+					m.Options = ensureNoSuidNodevOpts(m.Options)
 					continue
 				}
 			}
@@ -1230,25 +1295,58 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 			continue
 		}
 		switch {
-		case pol.PrivateDir != "" && hasPathPrefix(src, filepath.Clean(pol.PrivateDir)):
+		case pol.PrivateDir != "" && hasPathPrefix(src, cleanPrivDir):
+			isAllowedStaged := (src != cleanBindsDir && hasPathPrefix(src, cleanBindsDir)) ||
+				(dst == "/dev/shm" && src == podShm)
+			if !isAllowedStaged {
+				return fmt.Errorf("forbidden private runtime mount source %q", m.Source)
+			}
 			if sameHostRootInode(src) {
 				return fmt.Errorf("forbidden host root inode at staged mount source %q", m.Source)
 			}
-		case pol.DataDir != "" && hasPathPrefix(src, filepath.Clean(pol.DataDir)):
-			if err := validateDataDirMountSource(src, filepath.Clean(pol.DataDir), pol.PersistentData, procRoot); err != nil {
+		case pol.DataDir != "" && hasPathPrefix(src, cleanDataDir):
+			if err := validateDataDirMountSource(src, cleanDataDir, pol.PersistentData, procRoot); err != nil {
 				return err
 			}
-		case hasPathPrefix(src, "/var/lib/containerd") || hasPathPrefix(src, "/run/containerd"):
+		case isAllowedContainerdSnapshotSource(src):
 			// containerd / BuildKit snapshot mounts.
 		case isAllowedDriverSource(src, allowedDrivers):
 			m.Options = ensureReadOnlyMountOpts(m.Options)
-		case isAllowedLXCFSMount(src, path.Clean(m.Destination), pol.LXCFSProcDir):
+		case isAllowedLXCFSMount(src, dst, pol.LXCFSProcDir):
 			m.Options = ensureReadOnlyMountOpts(m.Options)
 		default:
 			return fmt.Errorf("forbidden host bind mount source %q for destination %q", m.Source, m.Destination)
 		}
 	}
 	return nil
+}
+
+func isAllowedContainerdSnapshotSource(cleanedSrc string) bool {
+	return strings.HasPrefix(cleanedSrc, "/var/lib/containerd/io.containerd.") ||
+		strings.HasPrefix(cleanedSrc, "/run/containerd/io.containerd.")
+}
+
+func ensureNoSuidNodevOpts(opts []string) []string {
+	var out []string
+	hasNosuid, hasNodev := false, false
+	for _, o := range opts {
+		switch strings.ToLower(o) {
+		case "suid", "dev":
+			continue
+		case "nosuid":
+			hasNosuid = true
+		case "nodev":
+			hasNodev = true
+		}
+		out = append(out, o)
+	}
+	if !hasNosuid {
+		out = append(out, "nosuid")
+	}
+	if !hasNodev {
+		out = append(out, "nodev")
+	}
+	return out
 }
 
 func injectLXCFSMounts(spec *specs.Spec, lxcfsProcDir string) {
@@ -1288,6 +1386,18 @@ func isAllowedLXCFSMount(cleanedSrc, cleanedDst, lxcfsProcDir string) bool {
 func validateDataDirMountSource(src, cleanDataDir string, persistentData bool, procRoot string) error {
 	if sameHostRootInode(src) {
 		return fmt.Errorf("forbidden host root inode at data-root mount source %q", src)
+	}
+	if src == cleanDataDir ||
+		src == filepath.Join(cleanDataDir, ".statfs") ||
+		src == filepath.Join(cleanDataDir, nri.PersistedBindsFilename) {
+		return fmt.Errorf("forbidden internal data-root path %q", src)
+	}
+	if realDataDir, dErr := filepath.EvalSymlinks(cleanDataDir); dErr == nil {
+		if realSrc, sErr := filepath.EvalSymlinks(src); sErr == nil {
+			if !hasPathPrefix(realSrc, realDataDir) {
+				return fmt.Errorf("forbidden symlink escape %q -> %q outside data-root", src, realSrc)
+			}
+		}
 	}
 	if persistentData {
 		dataInfo, dErr := os.Stat(cleanDataDir)
@@ -1332,19 +1442,21 @@ func findMountPointUnderPrefix(mountInfoFile, prefix string) string {
 	defer func() { _ = f.Close() }()
 
 	cleanPrefix := filepath.Clean(prefix)
+	prefixBytes := []byte(cleanPrefix)
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for sc.Scan() {
-		before, _, ok := strings.Cut(sc.Text(), " - ")
+		lineBytes := sc.Bytes()
+		if !bytes.Contains(lineBytes, prefixBytes) {
+			continue
+		}
+		_, mp, _, _, ok := nri.ParseMountInfoLine(string(lineBytes))
 		if !ok {
 			continue
 		}
-		fields := strings.Fields(before)
-		if len(fields) < 5 {
-			continue
-		}
-		mp := filepath.Clean(strings.ReplaceAll(fields[4], `\040`, " "))
-		if hasPathPrefix(mp, cleanPrefix) {
-			return mp
+		cleanedMP := filepath.Clean(mp)
+		if hasPathPrefix(cleanedMP, cleanPrefix) {
+			return cleanedMP
 		}
 	}
 	return ""
@@ -1420,7 +1532,7 @@ func mergeUniqueStrings(existing, required []string) []string {
 	return out
 }
 
-func int64Ptr(v int64) *int64   { return &v }
+func int64Ptr(v int64) *int64    { return &v }
 func uint64Ptr(v uint64) *uint64 { return &v }
 
 // ensureDriverSonameSymlinks creates standard SONAME symlinks (e.g.

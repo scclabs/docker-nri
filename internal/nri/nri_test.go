@@ -323,7 +323,7 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 	}
 	binds, _ := gotHC["Binds"].([]any)
 	if len(binds) != 2 {
-		t.Fatalf("Binds = %v, want staged /workspace + named myvol (driver mounts injected by devbox-runc)", binds)
+		t.Fatalf("Binds = %v, want staged /workspace + named myvol (driver mounts injected by docker-nri-runc)", binds)
 	}
 	if !strings.HasSuffix(binds[0].(string), "/binds/workspace:/w:rw") {
 		t.Fatalf("staged bind[0] = %q, expected rshared stripped and staged path", binds[0])
@@ -1137,5 +1137,211 @@ func TestNRIPluginLXCFSInjectionAndEarlyCgroupMount(t *testing.T) {
 	}
 	if _, dup := gotDsts["/proc/uptime"]; dup {
 		t.Fatal("should not duplicate already-mounted /proc/uptime")
+	}
+}
+
+func TestSecurityAdversarialCaseBypassDuplicateKeysAndSysctls(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-adv-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	daemonSock := filepath.Join(shortDir, "daemon.sock")
+	guestSock := filepath.Join(shortDir, "guest.sock")
+
+	var mu sync.Mutex
+	var lastCreate map[string]any
+	ln, err := net.Listen("unix", daemonSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_ping" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		mu.Lock()
+		lastCreate = m
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"cid-adv"}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	pol := Policy{
+		PodKey:           "pod-adv",
+		DevboxPID:        999999,
+		MountPath:        "/run/devbox-docker",
+		DataMountPath:    "/mnt/.devbox-docker",
+		MemoryLimitBytes: 1 << 30,
+		PrivateDir:       filepath.Join(shortDir, "priv"),
+		BindsDir:         filepath.Join(shortDir, "priv", "binds"),
+	}
+	proxy := NewPodProxy(pol, guestSock, daemonSock)
+	proxy.StageBindFn = func(_ int, mountPath, bindsDir, rawSrc string) (string, string, bool, error) {
+		cleaned, vErr := ValidateBindSourcePath(mountPath, rawSrc)
+		if vErr != nil {
+			return "", "", false, vErr
+		}
+		key := CanonicalBindKey(cleaned)
+		return key, filepath.Join(bindsDir, key), true, nil
+	}
+	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.CloseListener)
+	proxy.WaitUntilDaemonReady()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", guestSock)
+			},
+		},
+	}
+
+	// 1. Case-variant HostConfig + binds bypass attempt (/proc:/leak) -> MUST 400!
+	casesMust400 := []struct {
+		name string
+		body string
+	}{
+		{"lowercase hostconfig binds", `{"Image":"alpine","hostconfig":{"binds":["/proc:/leak"],"privileged":true}}`},
+		{"duplicate HostConfig keys", `{"Image":"alpine","HostConfig":{},"hostconfig":{"Privileged":true}}`},
+		{"duplicate Binds keys", `{"Image":"alpine","HostConfig":{"Binds":[],"binds":["/proc:/leak"]}}`},
+		{"kernel sysctl injection", `{"Image":"alpine","HostConfig":{"Sysctls":{"kernel.core_pattern":"|/evil"}}}`},
+		{"sysctl on host networkMode", `{"Image":"alpine","HostConfig":{"NetworkMode":"host","Sysctls":{"net.ipv4.ip_forward":"1"}}}`},
+		{"tmpfs over /proc/meminfo", `{"Image":"alpine","HostConfig":{"Tmpfs":{"/proc/meminfo":"rw"}}}`},
+		{"tmpfs over MountPath", `{"Image":"alpine","HostConfig":{"Mounts":[{"Type":"tmpfs","Target":"/run/devbox-docker/bin"}]}}`},
+		{"secret blocked endpoint", `{"Name":"s"}`},
+	}
+	for _, tc := range casesMust400[:len(casesMust400)-1] {
+		resp, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("%s error = %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+
+	// 2. /secrets and /configs endpoints blocked with 403.
+	for _, ep := range []string{"/v1.47/secrets", "/v1.47/configs/create"} {
+		resp, err := client.Post("http://docker"+ep, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want 403", ep, resp.StatusCode)
+		}
+	}
+
+	// 3. Lowercase hostconfig with benign net.ipv4 sysctl + tmpfs suid/dev/oversize + MaskedPaths -> sanitized & 201.
+	okBody := `{"Image":"alpine","hostconfig":{"privileged":true,"maskedpaths":[],"readonlypaths":[],"cgroup":"container:other","tmpfs":{"/scratch":"rw,suid,dev,size=10Gi"},"sysctls":{"net.ipv4.ip_unprivileged_port_start":"0"}}}`
+	resp, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(okBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("benign lowercase create status = %d, want 201", resp.StatusCode)
+	}
+	mu.Lock()
+	hc, _ := lastCreate["HostConfig"].(map[string]any)
+	mu.Unlock()
+	if hc["Privileged"] != false {
+		t.Fatalf("Privileged = %v, want false", hc["Privileged"])
+	}
+	for _, forbidden := range []string{"MaskedPaths", "ReadonlyPaths", "Cgroup", "hostconfig", "privileged"} {
+		if _, exists := hc[forbidden]; exists {
+			t.Fatalf("forbidden/unnormalized key %q remained in HostConfig: %+v", forbidden, hc)
+		}
+		if _, exists := lastCreate[forbidden]; exists {
+			t.Fatalf("forbidden/unnormalized key %q remained at top-level: %+v", forbidden, lastCreate)
+		}
+	}
+	tmpfsMap, _ := hc["Tmpfs"].(map[string]any)
+	optsStr, _ := tmpfsMap["/scratch"].(string)
+	if strings.Contains(optsStr, ",suid") || strings.HasPrefix(optsStr, "suid") ||
+		strings.Contains(optsStr, ",dev") || !strings.Contains(optsStr, "nosuid") ||
+		!strings.Contains(optsStr, "nodev") || !strings.Contains(optsStr, "size=1073741824") {
+		t.Fatalf("sanitized Tmpfs opts = %q, want nosuid,nodev and clamped size=1073741824", optsStr)
+	}
+}
+
+func TestSecurityAdversarialAnnotationPathsAndCrossSandboxIsolation(t *testing.T) {
+	t.Parallel()
+
+	for _, badMount := range []string{
+		"/proc/self",
+		"/sys/fs/cgroup",
+		"/dev/shm",
+		"/run/docker-nri/p1",
+		"/var/lib/docker-nri/p1",
+		"/opt/docker-nri/bin",
+		"/run/devbox:evil",
+		"/run/devbox,ro",
+		"/run/devbox\nDOCKER_HOST=evil",
+	} {
+		if _, err := ParseContainerConfig(map[string]string{
+			AnnotationMountPrefix + "devbox": badMount,
+		}, "devbox"); err == nil {
+			t.Fatalf("expected annotation mount %q to be rejected", badMount)
+		}
+	}
+
+	if _, err := SelectGPUDevices([]GPUDevice{{HostPath: "/dev/nvidia0", Path: "/dev/nvidia0", Major: 195, Minor: 0, IsPrimaryCard: true}}, -5, nil); err == nil {
+		t.Fatal("expected SelectGPUDevices(count=-5) to fail")
+	}
+
+	// Cross-sandbox keyBySandbox isolation on persistent deterministic podKey.
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-xsbx-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	pvcSrc := filepath.Join(shortDir, "pvc")
+	_ = os.MkdirAll(pvcSrc, 0o755)
+	p := &Plugin{
+		HostOptDir:     filepath.Join(shortDir, "opt"),
+		RuntimeRoot:    filepath.Join(shortDir, "run"),
+		DataRoot:       filepath.Join(shortDir, "data"),
+		LXCFSRoot:      "-",
+		PrepareGuestFn: func(_, _ string) error { return nil },
+		BindDataDiskFn: func(_, dst string) error { return os.MkdirAll(dst, 0o700) },
+	}
+	t.Cleanup(p.CloseListenersGracefully)
+
+	anns := map[string]string{
+		AnnotationMountPrefix + "devbox":     "/run/devbox-docker",
+		AnnotationDataMountPrefix + "devbox": "/mnt/.devbox-docker",
+	}
+	podOld := &api.PodSandbox{Id: "sbx-old", Uid: "u1", Namespace: "ns1", Name: "p1", Annotations: anns}
+	ctr := &api.Container{Id: "c1", Name: "devbox", Mounts: []*api.Mount{{Destination: "/mnt/.devbox-docker", Source: pvcSrc}}}
+	if _, _, err := p.CreateContainer(context.Background(), podOld, ctr); err != nil {
+		t.Fatal(err)
+	}
+	podNew := &api.PodSandbox{Id: "sbx-new", Uid: "u2", Namespace: "ns1", Name: "p1", Annotations: anns}
+	if _, _, err := p.CreateContainer(context.Background(), podNew, ctr); err != nil {
+		t.Fatal(err)
+	}
+	// Late RemovePodSandbox for sbx-old MUST NOT tear down sbx-new!
+	if err := p.RemovePodSandbox(context.Background(), podOld); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	_, newStillAlive := p.keyBySandbox["sbx-new"]
+	_, oldStillPresent := p.keyBySandbox["sbx-old"]
+	p.mu.Unlock()
+	if !newStillAlive || oldStillPresent {
+		t.Fatalf("cross-sandbox isolation failed: newStillAlive=%t oldStillPresent=%t", newStillAlive, oldStillPresent)
 	}
 }

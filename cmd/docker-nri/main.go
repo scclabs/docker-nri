@@ -39,6 +39,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -149,6 +150,12 @@ func runHealthCheck(socketPath, readyFile string) int {
 
 func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, runtimeRoot, dataRoot, containerdSock, lxcfsRoot string) int {
 	log.SetFlags(log.LstdFlags | log.LUTC)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(64 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 
 	if err := installHostBundle(bundleSrc, optDir); err != nil {
 		log.Printf("Failed to install host bundle into %s: %v", optDir, err)
