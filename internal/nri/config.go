@@ -40,9 +40,11 @@ const (
 	// the specified container path as dockerd's overlay2 data-root and strips
 	// the raw mount from the user container.
 	AnnotationDataMountPrefix = "docker.nri.scclabs.dev/data-mount."
-	// AnnotationPIDModePrefix controls default inner-container PID namespace sharing
-	// ("pod" [default] shares the workload container PIDNS; "isolated" gives each
-	// inner container a separate PID 1 namespace unless --pid=host is passed).
+	// AnnotationPIDModePrefix controls default inner-container PID namespace topology:
+	// "nested" (default, alias "pod") creates each inner container in a child PIDNS
+	// beneath the workload container's PIDNS (one-way visibility: DevBox sees inner
+	// processes in ps/nvidia-smi while inner containers run as isolated PID 1);
+	// "isolated" creates sibling PID namespaces invisible even from the workload container.
 	AnnotationPIDModePrefix = "docker.nri.scclabs.dev/pid-mode."
 
 	// DefaultMountPath is the standard container mount path for docker-nri.
@@ -160,12 +162,12 @@ func ParseContainerConfig(annotations map[string]string, containerName string) (
 	isolatePID := false
 	if rawPIDMode, hasPIDMode := annotations[AnnotationPIDModePrefix+containerName]; hasPIDMode {
 		switch strings.ToLower(strings.TrimSpace(rawPIDMode)) {
-		case "", "pod", "shared":
+		case "", "nested", "pod", "shared":
 			isolatePID = false
 		case "isolated", "private":
 			isolatePID = true
 		default:
-			return nil, fmt.Errorf("docker-nri: invalid pid-mode %q (expected \"pod\" or \"isolated\")", rawPIDMode)
+			return nil, fmt.Errorf("docker-nri: invalid pid-mode %q (expected \"nested\" or \"isolated\")", rawPIDMode)
 		}
 	}
 

@@ -952,34 +952,28 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 	return payload, stagedKeys, http.StatusOK, nil
 }
 
-func rewritePIDMode(pol Policy, payload, hc map[string]any) error {
+func rewritePIDMode(_ Policy, payload, hc map[string]any) error {
 	rawMode, _ := hc["PidMode"].(string)
 	mode := strings.TrimSpace(rawMode)
 	if labels, ok := payload["Labels"].(map[string]any); ok && mode == "" {
 		if lVal, ok := labels["docker.nri.scclabs.dev/pid-mode"].(string); ok {
 			switch strings.ToLower(strings.TrimSpace(lVal)) {
-			case "isolated", "private":
-				mode = "private"
-			case "pod", "shared":
+			case "isolated", "private", "nested":
+				mode = ""
+			case "pod", "shared", "host":
 				mode = "host"
 			}
 		}
 	}
 	switch {
-	case strings.EqualFold(mode, "private") || strings.EqualFold(mode, "isolated"):
-		// Explicit escape hatch (`docker run --pid=private` or label) for workloads
-		// requiring an isolated PID 1 namespace.
+	case mode == "" || strings.EqualFold(mode, "private") || strings.EqualFold(mode, "isolated") || strings.EqualFold(mode, "nested"):
+		// Default mode leaves PidMode empty so dockerd requests a fresh CLONE_NEWPID
+		// namespace; docker-nri-runc nests it beneath devbox_pid_ns (unless Pod
+		// annotation pid-mode=isolated is set) for one-way visibility with native PID 1.
 		delete(hc, "PidMode")
 		return nil
-	case mode == "":
-		if pol.IsolatePID {
-			delete(hc, "PidMode")
-			return nil
-		}
-		hc["PidMode"] = "host"
-		injectDefaultEnvIfUnset(payload, "TINI_SUBREAPER", "true")
-		return nil
 	case strings.EqualFold(mode, "host"):
+		// Explicit --pid=host joins the Pod's workload PIDNS (never the node root PIDNS).
 		hc["PidMode"] = "host"
 		injectDefaultEnvIfUnset(payload, "TINI_SUBREAPER", "true")
 		return nil

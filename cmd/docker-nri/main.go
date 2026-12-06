@@ -158,6 +158,12 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 		log.Printf("Failed to prepare shared runtime root %s: %v", runtimeRoot, err)
 		return 1
 	}
+	emptyDir := filepath.Join(runtimeRoot, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		log.Printf("Failed to prepare empty reaper jail dir %s: %v", emptyDir, err)
+		return 1
+	}
+	_ = os.Chmod(emptyDir, 0o555)
 	if err := nri.EnsureSharedRuntimeRoot(dataRoot); err != nil {
 		log.Printf("Failed to prepare shared data root %s: %v", dataRoot, err)
 		return 1

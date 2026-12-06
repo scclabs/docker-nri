@@ -298,20 +298,16 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 	if gotHC["Runtime"] != "docker-nri-runc" {
 		t.Fatalf("Runtime = %v, want docker-nri-runc", gotHC["Runtime"])
 	}
-	if gotHC["PidMode"] != "host" {
-		t.Fatalf("default PidMode = %v, want host (Pod-scoped shared PIDNS)", gotHC["PidMode"])
+	if pm, has := gotHC["PidMode"]; has && pm != "" {
+		t.Fatalf("default PidMode = %v, want omitted (nested child PIDNS handled by docker-nri-runc)", pm)
 	}
 	mu.Lock()
 	gotEnv, _ := lastCreateBody["Env"].([]any)
 	mu.Unlock()
-	hasTiniSubreaper := false
 	for _, e := range gotEnv {
 		if s, _ := e.(string); s == "TINI_SUBREAPER=true" {
-			hasTiniSubreaper = true
+			t.Fatalf("unexpected TINI_SUBREAPER=true in default nested PIDNS mode Env: %v", gotEnv)
 		}
-	}
-	if !hasTiniSubreaper {
-		t.Fatalf("expected TINI_SUBREAPER=true in Env, got %v", gotEnv)
 	}
 	caps, _ := gotHC["CapAdd"].([]any)
 	if len(caps) != 1 || caps[0] != "CHOWN" {
@@ -921,6 +917,36 @@ func TestPodProxyPIDPrivateEscapeAndSystemInfoQuota(t *testing.T) {
 	mu.Unlock()
 	if pm, exists := privHC["PidMode"]; exists && pm != "" {
 		t.Fatalf("expected PidMode removed for --pid=private, got %v", pm)
+	}
+
+	// Explicit --pid=host passes through and injects TINI_SUBREAPER=true for Pod-level debugging.
+	hostResp, err := client.Post(
+		"http://docker/v1.47/containers/create",
+		"application/json",
+		strings.NewReader(`{"Image":"alpine","HostConfig":{"PidMode":"host"}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = hostResp.Body.Close()
+	if hostResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /containers/create (--pid=host) = %d, want 201", hostResp.StatusCode)
+	}
+	mu.Lock()
+	hostHC, _ := lastCreateBody["HostConfig"].(map[string]any)
+	hostEnv, _ := lastCreateBody["Env"].([]any)
+	mu.Unlock()
+	if hostHC["PidMode"] != "host" {
+		t.Fatalf("expected PidMode=host preserved, got %v", hostHC["PidMode"])
+	}
+	hasTini := false
+	for _, e := range hostEnv {
+		if s, _ := e.(string); s == "TINI_SUBREAPER=true" {
+			hasTini = true
+		}
+	}
+	if !hasTini {
+		t.Fatalf("expected TINI_SUBREAPER=true for explicit --pid=host, got %v", hostEnv)
 	}
 
 	infoResp, err := client.Get("http://docker/v1.47/info")
