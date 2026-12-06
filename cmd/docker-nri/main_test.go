@@ -24,19 +24,19 @@ import (
 )
 
 func TestHealthCheckAndBundleInstall(t *testing.T) {
-	shortDir, err := os.MkdirTemp("/tmp", "dbk-main-*")
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-main-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
 
-	if code := run("docker-broker", []string{"--version"}); code != 0 {
+	if code := run("docker-nri", []string{"--version"}); code != 0 {
 		t.Fatalf("run(--version) = %d, want 0", code)
 	}
 
 	sockPath := filepath.Join(shortDir, "nri.sock")
 	readyFile := filepath.Join(shortDir, "ready")
-	if code := run("docker-broker", []string{"--health-check", "--socket-path=" + sockPath, "--ready-file=" + readyFile}); code != 1 {
+	if code := run("docker-nri", []string{"--health-check", "--socket-path=" + sockPath, "--ready-file=" + readyFile}); code != 1 {
 		t.Fatalf("health-check before ready = %d, want 1", code)
 	}
 
@@ -48,7 +48,7 @@ func TestHealthCheckAndBundleInstall(t *testing.T) {
 	if err := os.WriteFile(readyFile, []byte("ok\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if code := run("docker-broker", []string{"--health-check", "--socket-path=" + sockPath, "--ready-file=" + readyFile}); code != 0 {
+	if code := run("docker-nri", []string{"--health-check", "--socket-path=" + sockPath, "--ready-file=" + readyFile}); code != 0 {
 		t.Fatalf("health-check when ready = %d, want 0", code)
 	}
 
@@ -64,8 +64,8 @@ func TestHealthCheckAndBundleInstall(t *testing.T) {
 		t.Fatalf("installHostBundle() error = %v", err)
 	}
 	for _, rel := range []string{
-		"bin/docker-broker",
-		"bin/devbox-runc",
+		"bin/docker-nri",
+		"bin/docker-nri-runc",
 		"shim-bin/runc",
 		"shim-bin/buildkit-runc",
 		"client/bin/docker",

@@ -16,7 +16,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package broker
+package nri
 
 import (
 	"bytes"
@@ -167,6 +167,7 @@ type dockerDaemonConfig struct {
 	PIDFile                    string                   `json:"pidfile"`
 	DataRoot                   string                   `json:"data-root"`
 	ExecRoot                   string                   `json:"exec-root"`
+	StorageDriver              string                   `json:"storage-driver,omitempty"`
 	Containerd                 string                   `json:"containerd"`
 	ContainerdNamespace        string                   `json:"containerd-namespace"`
 	ContainerdPluginsNamespace string                   `json:"containerd-plugins-namespace"`
@@ -289,9 +290,26 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	// (<runtimeRoot>/<pod>/private/exec/netns/<id>) propagate to host runc.
 	hostRuntimeRoot := filepath.Dir(filepath.Dir(policy.PrivateDir))
 	hostDataRoot := filepath.Dir(policy.DataDir)
-	for _, sharedDir := range []string{hostRuntimeRoot, hostDataRoot} {
+	sharedDirs := []string{hostRuntimeRoot, hostDataRoot}
+	if policy.PersistentData {
+		sharedDirs = append(sharedDirs, policy.DataDir)
+	}
+	for _, sharedDir := range sharedDirs {
 		if err := ensureHostDirShared(sharedDir); err != nil {
 			return err
+		}
+	}
+	if policy.PersistentData {
+		var stfs unix.Statfs_t
+		if err := unix.Statfs(policy.DataDir, &stfs); err != nil {
+			return fmt.Errorf("statfs persistent dataDir %s: %w", policy.DataDir, err)
+		}
+		const (
+			overlayfsMagic = 0x794c7630
+			nfsSuperMagic  = 0x6969
+		)
+		if stfs.Type == overlayfsMagic || stfs.Type == nfsSuperMagic {
+			return fmt.Errorf("persistent data-mount %s uses unsupported filesystem magic 0x%x (requires ext4/xfs block volume)", policy.DataDir, stfs.Type)
 		}
 	}
 	if err := unix.Unshare(unix.CLONE_NEWNS); err != nil {
@@ -318,25 +336,30 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	_ = os.Remove(filepath.Join(policy.PrivateDir, "dockerd.pid"))
 
 	resolvedMirrors, insecureRegs := resolveReachableMirrors(mirrors)
+	runcWrapperPath := filepath.Join(hostOptDir, "bin", "docker-nri-runc")
+	features := map[string]bool{"containerd-snapshotter": true}
+	storageDriver := ""
+	if policy.PersistentData {
+		storageDriver = "overlay2"
+		features = map[string]bool{"containerd-snapshotter": false}
+	}
 	cfg := dockerDaemonConfig{
 		Hosts:                      []string{"unix://" + daemonSock},
 		PIDFile:                    filepath.Join(policy.PrivateDir, "dockerd.pid"),
 		DataRoot:                   policy.DataDir,
 		ExecRoot:                   execRoot,
+		StorageDriver:              storageDriver,
 		Containerd:                 containerdSock,
 		ContainerdNamespace:        ContainerdNamespace(policy.PodKey),
 		ContainerdPluginsNamespace: ContainerdNamespace(policy.PodKey) + "-p",
-		Features: map[string]bool{
-			"containerd-snapshotter": true,
-		},
-		ExecOpts:            []string{"native.cgroupdriver=cgroupfs"},
-		CgroupParent:        path.Join(policy.PodCgroup, "docker"),
-		DefaultCgroupnsMode: "private",
-		DefaultRuntime:      "devbox-runc",
+		Features:                   features,
+		ExecOpts:                   []string{"native.cgroupdriver=cgroupfs"},
+		CgroupParent:               path.Join(policy.PodCgroup, "docker"),
+		DefaultCgroupnsMode:        "private",
+		DefaultRuntime:             "docker-nri-runc",
 		Runtimes: map[string]daemonRuntime{
-			"devbox-runc": {
-				Path: filepath.Join(hostOptDir, "bin", "devbox-runc"),
-			},
+			"docker-nri-runc": {Path: runcWrapperPath},
+			"devbox-runc":     {Path: runcWrapperPath},
 		},
 		InitPath:          filepath.Join(hostOptDir, "bin", "docker-init"),
 		UserlandProxyPath: filepath.Join(hostOptDir, "bin", "docker-proxy"),
@@ -353,7 +376,7 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 			"max-file": "3",
 		},
 		LiveRestore:     false,
-		ShutdownTimeout: 10,
+		ShutdownTimeout: 5,
 	}
 	cfgBytes, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -370,6 +393,8 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	env := []string{
 		"PATH=" + shimBinDir + ":" + binDir + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=/root",
+		"DOCKER_NRI_POD_KEY=" + policy.PodKey,
+		"DOCKER_NRI_POLICY_FILE=" + policyFile,
 		"DEVBOX_POD_UID=" + policy.PodKey,
 		"DEVBOX_POLICY_FILE=" + policyFile,
 	}
@@ -594,7 +619,7 @@ func SweepOrphanContainerdNamespaces(hostOptDir, containerdSock string, liveKeys
 	}
 	for ns := range strings.SplitSeq(string(out), "\n") {
 		ns = strings.TrimSpace(ns)
-		if !strings.HasPrefix(ns, "devbox-") {
+		if !strings.HasPrefix(ns, "docker-nri-") && !strings.HasPrefix(ns, "devbox-") {
 			continue
 		}
 		isLive := false

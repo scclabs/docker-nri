@@ -1,4 +1,4 @@
-IMG ?= ghcr.io/scclabs/docker-broker:latest
+IMG ?= ghcr.io/scclabs/docker-nri:latest
 GOARCH ?= amd64
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
@@ -13,7 +13,7 @@ vet:
 
 build:
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) \
-		go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/docker-broker ./cmd/docker-broker
+		go build -trimpath -ldflags="-s -w -X main.version=$(VERSION)" -o bin/docker-nri ./cmd/docker-nri
 
 docker-build:
 	docker build --platform linux/$(GOARCH) --build-arg TARGETARCH=$(GOARCH) --build-arg VERSION=$(VERSION) -t $(IMG) .
@@ -22,5 +22,5 @@ docker-push:
 	docker push $(IMG)
 
 helm-lint:
-	helm lint charts/docker-broker
-	helm template docker-broker charts/docker-broker >/dev/null
+	helm lint charts/docker-nri
+	helm template docker-nri charts/docker-nri >/dev/null

@@ -16,7 +16,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package broker
+package nri
 
 import (
 	"errors"
@@ -25,9 +25,13 @@ import (
 	"strings"
 )
 
-var errLinuxOnly = errors.New("docker-broker mount staging requires linux")
+var errLinuxOnly = errors.New("docker-nri mount staging requires linux")
 
 func EnsureSharedRuntimeRoot(string) error { return errLinuxOnly }
+
+func BindMountDataDisk(string, string) error { return errLinuxOnly }
+
+func CleanupLegacyHostDirs() {}
 
 func PrepareGuestClientMounts(string, string) error { return errLinuxOnly }
 
@@ -43,7 +47,9 @@ func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
 		"/run/devbox",
 		"/run/devbox-ssh",
 		"/run/devbox-docker",
+		"/run/docker-nri",
 		"/mnt/.devbox-rootdisk",
+		"/mnt/.devbox-docker",
 	}
 	if containerMountPath != "" {
 		blockedPrefixes = append(blockedPrefixes, path.Clean(containerMountPath))

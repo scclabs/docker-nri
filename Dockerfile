@@ -1,7 +1,7 @@
 ARG GO_IMAGE=golang:1.26
 ARG DOCKER_VERSION=27.5.1
 
-# Stage 1: Build static docker CLI with /run/devbox-docker/cli-plugins as primary plugin path.
+# Stage 1: Build static docker CLI with /run/devbox-docker/cli-plugins and /run/docker-nri/cli-plugins in default search dirs.
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS cli-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
@@ -10,7 +10,7 @@ ARG DOCKER_VERSION
 WORKDIR /go/src/github.com/docker/cli
 RUN curl -fsSL "https://github.com/docker/cli/archive/refs/tags/v${DOCKER_VERSION}.tar.gz" \
 	| tar -xz --strip-components=1 \
-	&& sed -i 's|"/usr/local/lib/docker/cli-plugins",|"/run/devbox-docker/cli-plugins", "/usr/local/lib/docker/cli-plugins",|' \
+	&& sed -i 's|"/usr/local/lib/docker/cli-plugins",|"/run/devbox-docker/cli-plugins", "/run/docker-nri/cli-plugins", "/usr/local/lib/docker/cli-plugins",|' \
 		cli-plugins/manager/manager_unix.go \
 	&& GO111MODULE=off CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} VERSION=${DOCKER_VERSION} \
 		./scripts/build/binary \
@@ -25,7 +25,7 @@ RUN mkdir -p /out/bundle/bin /out/bundle/client/bin /out/bundle/client/cli-plugi
 	&& cp /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-compose /out/bundle/client/cli-plugins/ \
 	&& chmod 0755 /out/bundle/bin/* /out/bundle/client/bin/* /out/bundle/client/cli-plugins/*
 
-# Stage 3: Build static docker-broker multicall binary (daemon + devbox-runc + --spawn-daemon).
+# Stage 3: Build static docker-nri multicall binary (daemon + docker-nri-runc + --spawn-daemon).
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
@@ -37,13 +37,13 @@ RUN go mod download
 
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-	go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/docker-broker ./cmd/docker-broker \
-	&& chmod 0755 /out/docker-broker
+	go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/docker-nri ./cmd/docker-nri \
+	&& chmod 0755 /out/docker-nri
 
 # Stage 4: Minimal static distroless runtime image.
 FROM gcr.io/distroless/static:nonroot
-LABEL org.opencontainers.image.source="https://github.com/scclabs/docker-broker"
+LABEL org.opencontainers.image.source="https://github.com/scclabs/docker-nri"
 USER 0:0
 COPY --from=engine-bins /out/bundle /bundle
-COPY --from=builder /out/docker-broker /docker-broker
-ENTRYPOINT ["/docker-broker"]
+COPY --from=builder /out/docker-nri /docker-nri
+ENTRYPOINT ["/docker-nri"]

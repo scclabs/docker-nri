@@ -1,4 +1,4 @@
-module github.com/scclabs/docker-broker
+module github.com/scclabs/docker-nri
 
 go 1.26.0
 

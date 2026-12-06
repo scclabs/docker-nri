@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/scclabs/docker-broker
+  repository: ghcr.io/scclabs/docker-nri
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -11,18 +11,18 @@ nriSocketPath: /var/run/nri/nri.sock
 # Host path where containerd serves its gRPC socket.
 containerdSocketPath: /run/containerd/containerd.sock
 
-# Host directory where dockerd, devbox-runc, and static clients are installed.
-optDir: /opt/docker-broker
+# Host directory where dockerd, docker-nri-runc, and static clients are installed.
+optDir: /opt/docker-nri
 
 # Host tmpfs directory for per-Pod sockets, policies, and openat2 staged binds.
-runtimeRoot: /run/devbox-docker
+runtimeRoot: /run/docker-nri
 
-# Host directory for per-Pod dockerd data-root.
-dataRoot: /var/lib/devbox-docker
+# Host directory for per-Pod dockerd data-root (and persistent PVC mountpoints).
+dataRoot: /var/lib/docker-nri
 
-pluginName: docker-broker
-# Runs after 10-overlay-nri so the injected /run/devbox-docker mount is cleanly
-# migrated into the container's merged OverlayFS root.
+pluginName: docker-nri
+# Runs after 10-overlay-nri so injected guest mounts and stripped data mounts
+# compose cleanly with persistent container rootfs OverlayFS.
 pluginIdx: "20"
 
 priorityClassName: system-node-critical

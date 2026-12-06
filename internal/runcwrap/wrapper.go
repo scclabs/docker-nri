@@ -32,7 +32,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
-	"github.com/scclabs/docker-broker/internal/broker"
+	"github.com/scclabs/docker-nri/internal/nri"
 )
 
 // AllowedOCICapabilities lists the exact Linux capabilities permitted for inner
@@ -179,12 +179,12 @@ func cutFlagValue(args []string, idx *int, names ...string) (string, bool) {
 	return "", false
 }
 
-// ResolvePolicyPath locates /run/devbox-docker/<podKey>/private/policy.json from
-// environment variables (DEVBOX_POLICY_FILE, DEVBOX_POD_UID, CONTAINERD_NAMESPACE)
+// ResolvePolicyPath locates /run/docker-nri/<podKey>/private/policy.json from
+// environment variables (DOCKER_NRI_POLICY_FILE, DOCKER_NRI_POD_KEY, CONTAINERD_NAMESPACE)
 // or the --root CLI flag.
 func ResolvePolicyPath(runtimeRoot string, env []string, inv ParsedInvocation) (string, error) {
 	if runtimeRoot == "" {
-		runtimeRoot = broker.DefaultRuntimeRoot
+		runtimeRoot = nri.DefaultRuntimeRoot
 	}
 	envMap := map[string]string{}
 	for _, kv := range env {
@@ -192,64 +192,77 @@ func ResolvePolicyPath(runtimeRoot string, env []string, inv ParsedInvocation) (
 			envMap[k] = v
 		}
 	}
-	if pf := strings.TrimSpace(envMap["DEVBOX_POLICY_FILE"]); pf != "" {
-		return pf, nil
-	}
-	if uid := strings.TrimSpace(envMap["DEVBOX_POD_UID"]); uid != "" {
-		if key, err := broker.SanitizePodKey(uid, ""); err == nil {
-			return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
+	for _, k := range []string{"DOCKER_NRI_POLICY_FILE", "DEVBOX_POLICY_FILE"} {
+		if pf := strings.TrimSpace(envMap[k]); pf != "" {
+			return pf, nil
 		}
 	}
-	if ns := strings.TrimSpace(envMap["CONTAINERD_NAMESPACE"]); strings.HasPrefix(ns, "devbox-") {
-		rawKey := strings.TrimSuffix(strings.TrimPrefix(ns, "devbox-"), "-p")
-		if key, err := broker.SanitizePodKey(rawKey, ""); err == nil {
-			return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
-		}
-	}
-	// Fallback: inspect --root (e.g. /run/containerd/runc/devbox-<podKey>).
-	if inv.RootDir != "" {
-		base := filepath.Base(filepath.Clean(inv.RootDir))
-		if strings.HasPrefix(base, "devbox-") {
-			rawKey := strings.TrimSuffix(strings.TrimPrefix(base, "devbox-"), "-p")
-			if key, err := broker.SanitizePodKey(rawKey, ""); err == nil {
+	for _, k := range []string{"DOCKER_NRI_POD_KEY", "DEVBOX_POD_UID"} {
+		if uid := strings.TrimSpace(envMap[k]); uid != "" {
+			if key, err := nri.SanitizePodKey(uid, ""); err == nil {
 				return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
 			}
 		}
 	}
-	return "", errors.New("devbox-runc: unable to determine Pod policy (missing DEVBOX_POLICY_FILE / CONTAINERD_NAMESPACE)")
+	if ns := strings.TrimSpace(envMap["CONTAINERD_NAMESPACE"]); ns != "" {
+		if rawKey, ok := extractPodKeyFromNamespace(ns); ok {
+			if key, err := nri.SanitizePodKey(rawKey, ""); err == nil {
+				return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
+			}
+		}
+	}
+	// Fallback: inspect --root (e.g. /run/containerd/runc/docker-nri-<podKey>).
+	if inv.RootDir != "" {
+		base := filepath.Base(filepath.Clean(inv.RootDir))
+		if rawKey, ok := extractPodKeyFromNamespace(base); ok {
+			if key, err := nri.SanitizePodKey(rawKey, ""); err == nil {
+				return filepath.Join(runtimeRoot, key, "private", "policy.json"), nil
+			}
+		}
+	}
+	return "", errors.New("docker-nri-runc: unable to determine Pod policy (missing DOCKER_NRI_POLICY_FILE / CONTAINERD_NAMESPACE)")
 }
 
-// Run executes the devbox-runc wrapper and execs the real host runc binary.
+func extractPodKeyFromNamespace(ns string) (string, bool) {
+	for _, pfx := range []string{"docker-nri-", "devbox-"} {
+		if after, ok := strings.CutPrefix(ns, pfx); ok {
+			return strings.TrimSuffix(after, "-p"), true
+		}
+	}
+	return "", false
+}
+
+// Run executes the docker-nri-runc wrapper and execs the real host runc binary.
 func Run(args []string) int {
 	inv := ParseRuncArgs(args)
 	env := os.Environ()
 
 	switch inv.Subcommand {
 	case "create", "run":
-		policyPath, err := ResolvePolicyPath(broker.DefaultRuntimeRoot, env, inv)
+		policyPath, err := ResolvePolicyPath(nri.DefaultRuntimeRoot, env, inv)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 		rawPol, err := os.ReadFile(policyPath)
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: read policy %s: %v\n", policyPath, err)
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: read policy %s: %v\n", policyPath, err)
 			return 1
 		}
-		var pol broker.Policy
+		var pol nri.Policy
 		if err := json.Unmarshal(rawPol, &pol); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: parse policy %s: %v\n", policyPath, err)
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: parse policy %s: %v\n", policyPath, err)
 			return 1
 		}
 		if err := SanitizeBundle(inv.BundleDir, pol, inv.ContainerID); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: %v\n", err)
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
 			return 1
 		}
 	case "exec":
 		args = sanitizeExecCLIArgs(args)
 		if inv.ProcessFile != "" {
 			if err := SanitizeProcessFile(inv.ProcessFile); err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: %v\n", err)
+				_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
 				return 1
 			}
 		}
@@ -257,12 +270,12 @@ func Run(args []string) int {
 
 	realRunc, err := locateHostRunc()
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
 		return 1
 	}
 	execArgs := append([]string{realRunc}, args...)
 	if err := syscall.Exec(realRunc, execArgs, env); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "devbox-runc: exec %s: %v\n", realRunc, err)
+		_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: exec %s: %v\n", realRunc, err)
 		return 1
 	}
 	return 0
@@ -304,7 +317,7 @@ func locateHostRunc() (string, error) {
 // SanitizeBundle reads <bundleDir>/config.json, enforces all namespace,
 // capability, seccomp, cgroup, device, and mount invariants, creates missing
 // GPU SONAME symlinks inside rootfs, and atomically writes config.json back.
-func SanitizeBundle(bundleDir string, pol broker.Policy, containerID string) error {
+func SanitizeBundle(bundleDir string, pol nri.Policy, containerID string) error {
 	cfgPath := filepath.Join(bundleDir, "config.json")
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -396,7 +409,7 @@ func sanitizeExecCLIArgs(args []string) []string {
 }
 
 // SanitizeOCISpec enforces the Pod sandbox TCB invariants on an OCI runtime spec.
-func SanitizeOCISpec(spec *specs.Spec, pol broker.Policy, containerID, procRoot, cgroupRoot string) error {
+func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cgroupRoot string) error {
 	if pol.DevboxPID <= 1 {
 		return fmt.Errorf("invalid DevboxPID %d in policy", pol.DevboxPID)
 	}
@@ -508,7 +521,7 @@ func normalizeCapName(c string) string {
 	return c
 }
 
-func sanitizeNamespaces(linuxSpec *specs.Linux, pol broker.Policy, procRoot, cgroupRoot string) {
+func sanitizeNamespaces(linuxSpec *specs.Linux, pol nri.Policy, procRoot, cgroupRoot string) {
 	byType := map[specs.LinuxNamespaceType]specs.LinuxNamespace{}
 	var order []specs.LinuxNamespaceType
 	for _, ns := range linuxSpec.Namespaces {
@@ -566,7 +579,7 @@ func sanitizeNamespaces(linuxSpec *specs.Linux, pol broker.Policy, procRoot, cgr
 	linuxSpec.Namespaces = rebuilt
 }
 
-func isAllowedNamespacePath(nsPath, procName string, pol broker.Policy, procRoot, cgroupRoot string) bool {
+func isAllowedNamespacePath(nsPath, procName string, pol nri.Policy, procRoot, cgroupRoot string) bool {
 	cleaned := filepath.Clean(nsPath)
 	execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
 	if procName == "net" && hasPathPrefix(cleaned, execNetnsPrefix) {
@@ -583,7 +596,7 @@ func isAllowedNamespacePath(nsPath, procName string, pol broker.Policy, procRoot
 		parts := strings.Split(rel, "/")
 		if len(parts) == 3 && parts[1] == "ns" && parts[2] == procName {
 			if pid, err := strconv.Atoi(parts[0]); err == nil && pid > 1 {
-				if pidCg, _, cgErr := broker.ResolvePodCgroups(pid, cgroupRoot); cgErr == nil {
+				if pidCg, _, cgErr := nri.ResolvePodCgroups(pid, cgroupRoot); cgErr == nil {
 					if hasPathPrefix(pidCg, pol.PodCgroup) {
 						return true
 					}
@@ -594,7 +607,7 @@ func isAllowedNamespacePath(nsPath, procName string, pol broker.Policy, procRoot
 	return false
 }
 
-func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol broker.Policy) bool {
+func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol nri.Policy) bool {
 	execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
 	for _, ns := range namespaces {
 		if ns.Type == specs.NetworkNamespace {
@@ -604,8 +617,8 @@ func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol broker.Policy) boo
 	return false
 }
 
-func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []broker.GPUDevice) bool {
-	allowedGPU := map[[2]int64]broker.GPUDevice{}
+func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
+	allowedGPU := map[[2]int64]nri.GPUDevice{}
 	for _, g := range gpuDevs {
 		allowedGPU[[2]int64{g.Major, g.Minor}] = g
 	}
@@ -659,7 +672,7 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []broker.GPUDevice) bool {
 	return hasGPU
 }
 
-func injectDriverMounts(spec *specs.Spec, driverMounts []broker.DriverMount) {
+func injectDriverMounts(spec *specs.Spec, driverMounts []nri.DriverMount) {
 	if len(driverMounts) == 0 {
 		return
 	}
@@ -689,7 +702,7 @@ func injectDriverMounts(spec *specs.Spec, driverMounts []broker.DriverMount) {
 	}
 }
 
-func unallocatedNvidiaProcPaths(procRoot string, driverMounts []broker.DriverMount) []string {
+func unallocatedNvidiaProcPaths(procRoot string, driverMounts []nri.DriverMount) []string {
 	allowedBDF := map[string]bool{}
 	for _, dm := range driverMounts {
 		dst := path.Clean(dm.ContainerPath)
@@ -714,7 +727,7 @@ func unallocatedNvidiaProcPaths(procRoot string, driverMounts []broker.DriverMou
 	return masked
 }
 
-func sanitizeMounts(spec *specs.Spec, pol broker.Policy) error {
+func sanitizeMounts(spec *specs.Spec, pol nri.Policy) error {
 	allowedDrivers := map[string]struct{}{}
 	for _, dm := range pol.DriverMounts {
 		allowedDrivers[filepath.Clean(dm.HostPath)] = struct{}{}

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package broker
+package nri
 
 import (
 	"bytes"
@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -87,9 +88,10 @@ type PodProxy struct {
 	usageBytes    int64
 
 	// Staged bind reference tracking.
-	stagedPaths    map[string]string   // bindKey -> stagedHostPath
-	pendingCounts  map[string]int      // bindKey -> in-flight create requests
-	containerBinds map[string][]string // containerID -> []bindKey
+	stagedPaths      map[string]string   // bindKey -> stagedHostPath
+	pendingCounts    map[string]int      // bindKey -> in-flight create requests
+	containerBinds   map[string][]string // containerID -> []bindKey
+	persistedSources map[string]string   // bindKey -> normalized container path (persistent mode)
 }
 
 // NewPodProxy initializes a per-Pod ReverseProxy targeting daemonSock.
@@ -117,12 +119,13 @@ func NewPodProxy(policy Policy, guestSock, daemonSock string) *PodProxy {
 		readyTimeout:   35 * time.Second,
 		StageBindFn:    StageContainerBind,
 		UnmountBindFn:  UnmountStagedBind,
-		stagedPaths:    map[string]string{},
-		pendingCounts:  map[string]int{},
-		containerBinds: map[string][]string{},
+		stagedPaths:      map[string]string{},
+		pendingCounts:    map[string]int{},
+		containerBinds:   map[string][]string{},
+		persistedSources: map[string]string{},
 	}
 	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-broker upstream error: %v", err))
+		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri upstream error: %v", err))
 	}
 	return p
 }
@@ -241,20 +244,20 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if isBlockedEndpoint(normPath) {
 		writeDockerError(w, http.StatusForbidden,
-			fmt.Sprintf("docker-broker: endpoint %q is disabled in Pod sandbox mode", normPath))
+			fmt.Sprintf("docker-nri: endpoint %q is disabled in Pod sandbox mode", normPath))
 		return
 	}
 
 	if !p.waitReady(r.Context()) {
 		writeDockerError(w, http.StatusServiceUnavailable,
-			"docker-broker: per-Pod dockerd is still starting or unavailable")
+			"docker-nri: per-Pod dockerd is still starting or unavailable")
 		return
 	}
 
 	if isStorageWriteEndpoint(r.Method, normPath) {
 		if exceeded, used, limit := p.checkQuotaExceeded(); exceeded {
 			writeDockerError(w, http.StatusInsufficientStorage, fmt.Sprintf(
-				"docker-broker: Docker storage quota exceeded (%d MiB / %d MiB); run 'docker system prune -af' to reclaim space",
+				"docker-nri: Docker storage quota exceeded (%d MiB / %d MiB); run 'docker system prune -af' to reclaim space",
 				used/(1<<20), limit/(1<<20)))
 			return
 		}
@@ -420,7 +423,7 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 	}
 	payload["HostConfig"] = hc
 
-	// 1. Strip privileged / host-escape knobs at the API boundary (devbox-runc
+	// 1. Strip privileged / host-escape knobs at the API boundary (docker-nri-runc
 	// enforces the identical invariants again on OCI config.json).
 	hc["Privileged"] = false
 	delete(hc, "SecurityOpt")
@@ -428,7 +431,7 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 	delete(hc, "UsernsMode")
 	delete(hc, "Devices")
 	hc["CgroupnsMode"] = "private"
-	hc["Runtime"] = "devbox-runc"
+	hc["Runtime"] = "docker-nri-runc"
 	sanitizeCapAdd(hc)
 
 	var stagedKeys []string
@@ -450,7 +453,7 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 		for _, item := range rawBinds {
 			specStr, ok := item.(string)
 			if !ok {
-				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-broker: HostConfig.Binds entry must be string")
+				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: HostConfig.Binds entry must be string")
 			}
 			newSpec, dst, bErr := rewriteBindSpec(specStr, stageOne)
 			if bErr != nil {
@@ -468,7 +471,7 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 		for _, item := range rawMounts {
 			m, ok := item.(map[string]any)
 			if !ok {
-				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-broker: HostConfig.Mounts entry must be object")
+				return nil, stagedKeys, http.StatusBadRequest, errors.New("docker-nri: HostConfig.Mounts entry must be object")
 			}
 			mType, _ := m["Type"].(string)
 			mType = strings.ToLower(strings.TrimSpace(mType))
@@ -490,7 +493,7 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 			case "bind":
 				if !strings.HasPrefix(src, "/") {
 					return nil, stagedKeys, http.StatusBadRequest,
-						fmt.Errorf("docker-broker: bind mount source %q must be an absolute path", src)
+						fmt.Errorf("docker-nri: bind mount source %q must be an absolute path", src)
 				}
 				stagedPath, sErr := stageOne(src)
 				if sErr != nil {
@@ -502,7 +505,7 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 				}
 			default:
 				return nil, stagedKeys, http.StatusBadRequest,
-					fmt.Errorf("docker-broker: unsupported mount type %q", mType)
+					fmt.Errorf("docker-nri: unsupported mount type %q", mType)
 			}
 		}
 	}
@@ -572,7 +575,7 @@ func rewriteBindSpec(specStr string, stageOne func(string) (string, error)) (str
 	}
 	dst, opts, hasOpts := strings.Cut(rest, ":")
 	if !strings.HasPrefix(dst, "/") {
-		return "", "", fmt.Errorf("docker-broker: bind destination %q must be an absolute path", dst)
+		return "", "", fmt.Errorf("docker-nri: bind destination %q must be an absolute path", dst)
 	}
 	if !strings.HasPrefix(src, "/") {
 		if err := validateVolumeName(src); err != nil {
@@ -600,7 +603,7 @@ func validateVolumeName(name string) error {
 		return nil
 	}
 	if name == "." || name == ".." || strings.Contains(name, "/") || strings.Contains(name, `\`) {
-		return fmt.Errorf("docker-broker: invalid volume name %q", name)
+		return fmt.Errorf("docker-nri: invalid volume name %q", name)
 	}
 	return nil
 }
@@ -647,9 +650,9 @@ func resolveDeviceRequests(podGPUs []GPUDevice, rawReqs []any) ([]GPUDevice, boo
 		selected, err := SelectGPUDevices(podGPUs, count, devIDs)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return nil, false, errors.New("docker-broker: no NVIDIA GPUs are allocated to this Pod")
+				return nil, false, errors.New("docker-nri: no NVIDIA GPUs are allocated to this Pod")
 			}
-			return nil, false, fmt.Errorf("docker-broker: requested GPU count/device exceeds Pod allocation (%d primary GPUs available)", countPrimaryGPUs(podGPUs))
+			return nil, false, fmt.Errorf("docker-nri: requested GPU count/device exceeds Pod allocation (%d primary GPUs available)", countPrimaryGPUs(podGPUs))
 		}
 		for _, d := range selected {
 			if _, dup := seenPaths[d.Path]; !dup {
@@ -718,11 +721,65 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 
 	key, stagePath, _, err := p.StageBindFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, rawSrc)
 	if err != nil {
-		return "", "", fmt.Errorf("docker-broker: %w", err)
+		return "", "", fmt.Errorf("docker-nri: %w", err)
 	}
 	p.stagedPaths[key] = stagePath
 	p.pendingCounts[key]++
+	if pol.PersistentData && pol.DataDir != "" {
+		p.persistedSources[key] = path.Clean(rawSrc)
+		p.savePersistedBindsLocked(pol.DataDir)
+	}
 	return key, stagePath, nil
+}
+
+// RestagePersistedBinds reads <DataDir>/.docker-nri-binds.json and re-stages
+// every recorded container bind path against the new Pod's DevboxPID before
+// dockerd starts so stopped or restart=unless-stopped containers resume cleanly.
+func (p *PodProxy) RestagePersistedBinds(pol Policy) {
+	if !pol.PersistentData || pol.DataDir == "" || pol.DevboxPID <= 1 {
+		return
+	}
+	manifestPath := filepath.Join(pol.DataDir, PersistedBindsFilename)
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return
+	}
+	var saved map[string]string
+	if json.Unmarshal(raw, &saved) != nil || len(saved) == 0 {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, ctrPath := range saved {
+		ctrPath = strings.TrimSpace(ctrPath)
+		if ctrPath == "" {
+			continue
+		}
+		key, stagePath, _, sErr := p.StageBindFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, ctrPath)
+		if sErr != nil {
+			p.logf("Warning: could not restage persistent bind %q for pod=%s: %v", ctrPath, pol.PodKey, sErr)
+			continue
+		}
+		p.stagedPaths[key] = stagePath
+		p.persistedSources[key] = path.Clean(ctrPath)
+	}
+}
+
+func (p *PodProxy) savePersistedBindsLocked(dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	dst := filepath.Join(dataDir, PersistedBindsFilename)
+	if len(p.persistedSources) == 0 {
+		_ = os.Remove(dst)
+		return
+	}
+	raw, err := json.MarshalIndent(p.persistedSources, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = writeFileAtomic(dst, raw, 0o600)
 }
 
 func (p *PodProxy) releasePendingBinds(keys []string, createdContainerID string) {
@@ -780,14 +837,23 @@ func (p *PodProxy) reconcileStagedBinds() {
 		return
 	}
 	var list []struct {
-		ID string `json:"Id"`
+		ID     string `json:"Id"`
+		Mounts []struct {
+			Source string `json:"Source"`
+		} `json:"Mounts"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&list) != nil {
 		return
 	}
 	alive := make(map[string]struct{}, len(list))
+	mountedSources := make(map[string]struct{})
 	for _, item := range list {
 		alive[item.ID] = struct{}{}
+		for _, m := range item.Mounts {
+			if m.Source != "" {
+				mountedSources[filepath.Clean(m.Source)] = struct{}{}
+			}
+		}
 	}
 
 	var toUnmount []string
@@ -797,11 +863,20 @@ func (p *PodProxy) reconcileStagedBinds() {
 			delete(p.containerBinds, cid)
 		}
 	}
+	dirtyPersisted := false
 	for key, stagePath := range p.stagedPaths {
-		if !p.isBindReferencedLocked(key) {
+		_, usedInDaemon := mountedSources[filepath.Clean(stagePath)]
+		if !p.isBindReferencedLocked(key) && !usedInDaemon {
 			toUnmount = append(toUnmount, stagePath)
 			delete(p.stagedPaths, key)
+			if _, had := p.persistedSources[key]; had {
+				delete(p.persistedSources, key)
+				dirtyPersisted = true
+			}
 		}
+	}
+	if dirtyPersisted && p.policy.PersistentData && p.policy.DataDir != "" {
+		p.savePersistedBindsLocked(p.policy.DataDir)
 	}
 	unmountFn := p.UnmountBindFn
 	p.mu.Unlock()

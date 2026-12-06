@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package broker
+package nri
 
 import (
 	"context"
@@ -53,13 +53,15 @@ type Plugin struct {
 	Logf           func(format string, args ...any)
 
 	// Optional test hooks.
-	PrepareGuestFn func(hostOptDir, guestDir string) error
-	SpawnDaemonFn  func(selfBin, hostOptDir, containerdSock, policyFile, daemonSock string) (int, error)
+	PrepareGuestFn  func(hostOptDir, guestDir string) error
+	BindDataDiskFn  func(kubeletHostSource, dataDir string) error
+	SpawnDaemonFn   func(selfBin, hostOptDir, containerdSock, policyFile, daemonSock string) (int, error)
+	TeardownWaitMax time.Duration
 
-	mu            sync.Mutex
-	podsByKey     map[string]*podEntry
-	keyBySandbox  map[string]string
-	tearingDown   map[string]struct{}
+	mu           sync.Mutex
+	podsByKey    map[string]*podEntry
+	keyBySandbox map[string]string
+	tearingDown  map[string]chan struct{}
 }
 
 func (p *Plugin) initMapsLocked() {
@@ -70,7 +72,7 @@ func (p *Plugin) initMapsLocked() {
 		p.keyBySandbox = map[string]string{}
 	}
 	if p.tearingDown == nil {
-		p.tearingDown = map[string]struct{}{}
+		p.tearingDown = map[string]chan struct{}{}
 	}
 }
 
@@ -113,7 +115,14 @@ func (p *Plugin) selfBin() string {
 	if p.SelfBin != "" {
 		return p.SelfBin
 	}
-	return filepath.Join(p.hostOptDir(), "bin", "docker-broker")
+	return filepath.Join(p.hostOptDir(), "bin", "docker-nri")
+}
+
+func (p *Plugin) teardownWaitMax() time.Duration {
+	if p.TeardownWaitMax > 0 {
+		return p.TeardownWaitMax
+	}
+	return 1500 * time.Millisecond
 }
 
 func (p *Plugin) logf(format string, args ...any) {
@@ -122,31 +131,40 @@ func (p *Plugin) logf(format string, args ...any) {
 	}
 }
 
-// Configure subscribes to container creation/start and pod stop/remove events.
+func resolvePodKey(pod *api.PodSandbox, cfg *ContainerConfig) (string, error) {
+	if cfg != nil && cfg.DataMountPath != "" {
+		return DeterministicPodKey(pod.GetNamespace(), pod.GetName())
+	}
+	return SanitizePodKey(pod.GetUid(), pod.GetId())
+}
+
+// Configure subscribes to container creation/start/stop and pod stop/remove events.
 func (p *Plugin) Configure(_ context.Context, _, runtimeName, runtimeVersion string) (api.EventMask, error) {
-	p.logf("Configured docker-broker NRI plugin runtime=%s version=%s", runtimeName, runtimeVersion)
-	return api.ParseEventMask("CreateContainer,PostCreateContainer,StartContainer,PostStartContainer,StopPodSandbox,RemovePodSandbox")
+	p.logf("Configured docker-nri plugin runtime=%s version=%s", runtimeName, runtimeVersion)
+	return api.ParseEventMask("CreateContainer,PostCreateContainer,StartContainer,PostStartContainer,StopContainer,StopPodSandbox,RemovePodSandbox")
 }
 
 // Synchronize reconciles live Pods reported by containerd on NRI connection or
-// DaemonSet restart, re-attaching proxies for running DevBoxes and garbage-collecting
-// any orphaned state whose Pod disappeared while docker-broker was offline.
+// DaemonSet restart, re-attaching proxies for running Pods and garbage-collecting
+// any orphaned state whose Pod disappeared while docker-nri was offline.
 func (p *Plugin) Synchronize(_ context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	podByID := make(map[string]*api.PodSandbox, len(pods))
-	liveKeys := make(map[string]struct{}, len(pods))
+	liveKeys := make(map[string]struct{}, len(pods)*2)
 	for _, pod := range pods {
 		podByID[pod.GetId()] = pod
 		if key, err := SanitizePodKey(pod.GetUid(), pod.GetId()); err == nil {
 			liveKeys[key] = struct{}{}
 		}
+		if dKey, err := DeterministicPodKey(pod.GetNamespace(), pod.GetName()); err == nil {
+			liveKeys[dKey] = struct{}{}
+		}
 	}
 
-	// Recover persisted pod states from /run/devbox-docker/*/private/state.json
-	// and sweep any orphaned devbox-* containerd namespaces (including _history).
+	// Recover persisted pod states from /run/docker-nri/*/private/state.json
+	// and sweep any orphaned docker-nri-* / devbox-* containerd namespaces.
 	p.recoverFromDisk(liveKeys)
 	SweepOrphanContainerdNamespaces(p.hostOptDir(), p.containerdSock(), liveKeys)
 
-	// Ensure any opted-in running container reported by NRI is started.
 	for _, ctr := range containers {
 		pod := podByID[ctr.GetPodSandboxId()]
 		if pod == nil {
@@ -219,10 +237,13 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 		if entry.started {
 			if st.Policy.DevboxPID > 1 && ProcessAlive(st.Policy.DevboxPID) {
 				_ = StagePodShm(st.Policy.DevboxPID, st.Policy.PrivateDir)
+				if st.Policy.PersistentData {
+					proxy.RestagePersistedBinds(st.Policy)
+				}
 			}
 			go proxy.WaitUntilDaemonReady()
-			p.logf("Recovered live Pod Docker proxy pod=%s/%s key=%s dockerdPid=%d",
-				st.Policy.PodNamespace, st.Policy.PodName, st.Policy.PodKey, st.DockerdPID)
+			p.logf("Recovered live Pod Docker proxy pod=%s/%s key=%s dockerdPid=%d persistent=%t",
+				st.Policy.PodNamespace, st.Policy.PodName, st.Policy.PodKey, st.DockerdPID, st.Policy.PersistentData)
 		} else if st.Policy.DevboxPID > 1 && ProcessAlive(st.Policy.DevboxPID) {
 			go p.spawnForEntry(entry)
 		}
@@ -230,7 +251,8 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 }
 
 // CreateContainer prepares the per-Pod guest directory and listening docker.sock,
-// mounts /run/devbox-docker into the container, and injects PATH + DOCKER_HOST.
+// optionally adopts and strips a persistent data-mount PVC, mounts the guest dir
+// into the container, and injects PATH + DOCKER_HOST.
 func (p *Plugin) CreateContainer(
 	_ context.Context, pod *api.PodSandbox, ctr *api.Container,
 ) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
@@ -244,9 +266,21 @@ func (p *Plugin) CreateContainer(
 	if cfg == nil {
 		return nil, nil, nil
 	}
-	podKey, err := SanitizePodKey(pod.GetUid(), pod.GetId())
+	podKey, err := resolvePodKey(pod, cfg)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Wait if an earlier teardown for the same deterministic podKey is finishing.
+	p.mu.Lock()
+	p.initMapsLocked()
+	prevWait := p.tearingDown[podKey]
+	p.mu.Unlock()
+	if prevWait != nil {
+		select {
+		case <-prevWait:
+		case <-time.After(p.teardownWaitMax()):
+		}
 	}
 
 	podDir := filepath.Join(p.runtimeRoot(), podKey)
@@ -261,8 +295,30 @@ func (p *Plugin) CreateContainer(
 			mode = 0o755
 		}
 		if mkErr := os.MkdirAll(dir, mode); mkErr != nil {
-			return nil, nil, fmt.Errorf("docker-broker: mkdir %s: %w", dir, mkErr)
+			return nil, nil, fmt.Errorf("docker-nri: mkdir %s: %w", dir, mkErr)
 		}
+	}
+
+	persistentData := false
+	if cfg.DataMountPath != "" {
+		var kubeletSrc string
+		for _, m := range ctr.GetMounts() {
+			if path.Clean(m.GetDestination()) == cfg.DataMountPath {
+				kubeletSrc = strings.TrimSpace(m.GetSource())
+				break
+			}
+		}
+		if kubeletSrc == "" {
+			return nil, nil, fmt.Errorf("docker-nri: container %s specifies data-mount %q, but no volume is mounted there", ctr.GetName(), cfg.DataMountPath)
+		}
+		bindDisk := p.BindDataDiskFn
+		if bindDisk == nil {
+			bindDisk = BindMountDataDisk
+		}
+		if err := bindDisk(kubeletSrc, dataDir); err != nil {
+			return nil, nil, fmt.Errorf("docker-nri: adopt persistent data-mount %s: %w", cfg.DataMountPath, err)
+		}
+		persistentData = true
 	}
 
 	prepGuest := p.PrepareGuestFn
@@ -270,7 +326,7 @@ func (p *Plugin) CreateContainer(
 		prepGuest = PrepareGuestClientMounts
 	}
 	if err := prepGuest(p.hostOptDir(), guestDir); err != nil {
-		return nil, nil, fmt.Errorf("docker-broker: prepare guest client mounts: %w", err)
+		return nil, nil, fmt.Errorf("docker-nri: prepare guest client mounts: %w", err)
 	}
 
 	guestSock := filepath.Join(guestDir, "docker.sock")
@@ -284,6 +340,8 @@ func (p *Plugin) CreateContainer(
 		ContainerID:       ctr.GetId(),
 		ContainerName:     ctr.GetName(),
 		MountPath:         cfg.MountPath,
+		DataMountPath:     cfg.DataMountPath,
+		PersistentData:    persistentData,
 		StorageLimitBytes: cfg.StorageLimitBytes,
 		PrivateDir:        privateDir,
 		BindsDir:          bindsDir,
@@ -300,7 +358,7 @@ func (p *Plugin) CreateContainer(
 
 	proxy := p.newConfiguredProxy(pol, guestSock, daemonSock)
 	if err := proxy.ListenAndServeGuestSocket(); err != nil {
-		return nil, nil, fmt.Errorf("docker-broker: listen guest socket: %w", err)
+		return nil, nil, fmt.Errorf("docker-nri: listen guest socket: %w", err)
 	}
 
 	st := PodState{
@@ -310,7 +368,7 @@ func (p *Plugin) CreateContainer(
 	}
 	if err := writeStateFiles(privateDir, st); err != nil {
 		proxy.CloseListener()
-		return nil, nil, fmt.Errorf("docker-broker: persist state: %w", err)
+		return nil, nil, fmt.Errorf("docker-nri: persist state: %w", err)
 	}
 
 	entry := &podEntry{state: st, proxy: proxy}
@@ -322,6 +380,9 @@ func (p *Plugin) CreateContainer(
 	p.mu.Unlock()
 
 	adjust := &api.ContainerAdjustment{}
+	if persistentData {
+		adjust.RemoveMount(cfg.DataMountPath)
+	}
 	adjust.AddMount(&api.Mount{
 		Destination: cfg.MountPath,
 		Type:        "bind",
@@ -338,13 +399,13 @@ func (p *Plugin) CreateContainer(
 	adjust.RemoveEnv("DOCKER_HOST")
 	adjust.AddEnv("DOCKER_HOST", "unix://"+sockInsideCtr)
 
-	p.logf("Prepared Docker guest mount pod=%s/%s container=%s key=%s mount=%s limitBytes=%d",
-		pod.GetNamespace(), pod.GetName(), ctr.GetName(), podKey, cfg.MountPath, cfg.StorageLimitBytes)
+	p.logf("Prepared Docker guest mount pod=%s/%s container=%s key=%s mount=%s persistent=%t limitBytes=%d",
+		pod.GetNamespace(), pod.GetName(), ctr.GetName(), podKey, cfg.MountPath, persistentData, cfg.StorageLimitBytes)
 	return adjust, nil, nil
 }
 
 // PostCreateContainer triggers asynchronous daemon startup as soon as runc create
-// assigns the container init PID (before devbox-init even begins executing).
+// assigns the container init PID.
 func (p *Plugin) PostCreateContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) error {
 	return p.maybeStartForContainer(pod, ctr)
 }
@@ -360,6 +421,21 @@ func (p *Plugin) PostStartContainer(_ context.Context, pod *api.PodSandbox, ctr 
 	return p.maybeStartForContainer(pod, ctr)
 }
 
+// StopContainer begins graceful dockerd shutdown and PVC unmount as soon as the
+// workload container exits (inside terminationGracePeriodSeconds, well before
+// kubelet invokes CSI NodeUnpublishVolume), waiting up to 1.5s synchronously.
+func (p *Plugin) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.Container) ([]*api.ContainerUpdate, error) {
+	if pod == nil || ctr == nil {
+		return nil, nil
+	}
+	cfg, err := ParseContainerConfig(pod.GetAnnotations(), ctr.GetName())
+	if err != nil || cfg == nil {
+		return nil, nil
+	}
+	p.teardownPodBounded(pod, cfg)
+	return nil, nil
+}
+
 func (p *Plugin) maybeStartForContainer(pod *api.PodSandbox, ctr *api.Container) error {
 	if pod == nil || ctr == nil {
 		return nil
@@ -372,7 +448,7 @@ func (p *Plugin) maybeStartForContainer(pod *api.PodSandbox, ctr *api.Container)
 }
 
 func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cfg *ContainerConfig) error {
-	podKey, err := SanitizePodKey(pod.GetUid(), pod.GetId())
+	podKey, err := resolvePodKey(pod, cfg)
 	if err != nil {
 		return nil
 	}
@@ -385,7 +461,6 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 	p.initMapsLocked()
 	entry := p.podsByKey[podKey]
 	if entry == nil {
-		// Reconstruct if CreateContainer occurred before a broker restart.
 		podDir := filepath.Join(p.runtimeRoot(), podKey)
 		guestDir := filepath.Join(podDir, "guest")
 		privateDir := filepath.Join(podDir, "private")
@@ -404,6 +479,8 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 			ContainerID:       ctr.GetId(),
 			ContainerName:     ctr.GetName(),
 			MountPath:         cfg.MountPath,
+			DataMountPath:     cfg.DataMountPath,
+			PersistentData:    cfg.DataMountPath != "",
 			StorageLimitBytes: cfg.StorageLimitBytes,
 			PrivateDir:        privateDir,
 			BindsDir:          bindsDir,
@@ -436,7 +513,6 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 	entry.spawning = true
 	entry.mu.Unlock()
 
-	// Spawn asynchronously so NRI callbacks always return well within <50ms.
 	go p.spawnForEntry(entry)
 	return nil
 }
@@ -472,6 +548,9 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 
 	if proxy != nil {
 		proxy.UpdatePolicy(pol)
+		if pol.PersistentData {
+			proxy.RestagePersistedBinds(pol)
+		}
 	}
 
 	entry.mu.Lock()
@@ -504,23 +583,23 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 	_ = writeStateFiles(pol.PrivateDir, entry.state)
 	entry.mu.Unlock()
 
-	p.logf("Spawned per-Pod dockerd pod=%s/%s key=%s devboxPid=%d dockerdPid=%d podCgroup=%s gpus=%d",
-		pol.PodNamespace, pol.PodName, pol.PodKey, pol.DevboxPID, dockerdPID, pol.PodCgroup, countPrimaryGPUs(gpus))
+	p.logf("Spawned per-Pod dockerd pod=%s/%s key=%s devboxPid=%d dockerdPid=%d podCgroup=%s gpus=%d persistent=%t",
+		pol.PodNamespace, pol.PodName, pol.PodKey, pol.DevboxPID, dockerdPID, pol.PodCgroup, countPrimaryGPUs(gpus), pol.PersistentData)
 
 	if proxy != nil {
 		proxy.WaitUntilDaemonReady()
 	}
 }
 
-// StopPodSandbox stops per-Pod dockerd and cleans up all resources when a Pod stops.
+// StopPodSandbox stops per-Pod dockerd and cleans up resources when a Pod stops.
 func (p *Plugin) StopPodSandbox(_ context.Context, pod *api.PodSandbox) error {
-	p.teardownPodAsync(pod)
+	p.teardownPodBounded(pod, nil)
 	return nil
 }
 
-// RemovePodSandbox ensures any remaining Pod Docker state is cleaned up.
+// RemovePodSandbox ensures any remaining Pod Docker state is cleaned up before CSI unmount.
 func (p *Plugin) RemovePodSandbox(_ context.Context, pod *api.PodSandbox) error {
-	p.teardownPodAsync(pod)
+	p.teardownPodBounded(pod, nil)
 	return nil
 }
 
@@ -540,7 +619,7 @@ func (p *Plugin) CloseListenersGracefully() {
 	}
 }
 
-func (p *Plugin) teardownPodAsync(pod *api.PodSandbox) {
+func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
 	if pod == nil {
 		return
 	}
@@ -552,22 +631,40 @@ func (p *Plugin) teardownPodAsync(pod *api.PodSandbox) {
 		delete(p.keyBySandbox, pod.GetId())
 	}
 	if podKey == "" {
-		if k, err := SanitizePodKey(pod.GetUid(), pod.GetId()); err == nil {
-			podKey = k
+		if cfg != nil && cfg.DataMountPath != "" {
+			podKey, _ = DeterministicPodKey(pod.GetNamespace(), pod.GetName())
+		} else {
+			// Check whether deterministic key or UID key exists in memory/disk.
+			if dKey, err := DeterministicPodKey(pod.GetNamespace(), pod.GetName()); err == nil {
+				if _, ok := p.podsByKey[dKey]; ok {
+					podKey = dKey
+				} else if _, ok := p.tearingDown[dKey]; ok {
+					podKey = dKey
+				} else if _, sErr := os.Stat(filepath.Join(p.runtimeRoot(), dKey, "private", "state.json")); sErr == nil {
+					podKey = dKey
+				}
+			}
+			if podKey == "" {
+				podKey, _ = SanitizePodKey(pod.GetUid(), pod.GetId())
+			}
 		}
 	}
 	if podKey == "" {
 		p.mu.Unlock()
 		return
 	}
-	if _, busy := p.tearingDown[podKey]; busy {
+	if waitCh, busy := p.tearingDown[podKey]; busy {
 		p.mu.Unlock()
+		select {
+		case <-waitCh:
+		case <-time.After(p.teardownWaitMax()):
+		}
 		return
 	}
+
 	entry := p.podsByKey[podKey]
 	delete(p.podsByKey, podKey)
 	if entry == nil {
-		// Check disk in case Pod was created before restart.
 		stateFile := filepath.Join(p.runtimeRoot(), podKey, "private", "state.json")
 		raw, err := os.ReadFile(stateFile)
 		if err != nil {
@@ -581,26 +678,31 @@ func (p *Plugin) teardownPodAsync(pod *api.PodSandbox) {
 		}
 		entry = &podEntry{state: st}
 	}
-	p.tearingDown[podKey] = struct{}{}
+	doneCh := make(chan struct{})
+	p.tearingDown[podKey] = doneCh
 	p.mu.Unlock()
 
 	if entry.proxy != nil {
 		entry.proxy.CloseListener()
 	}
 
-	// Run full teardown asynchronously so NRI StopPodSandbox/RemovePodSandbox
-	// never exceeds containerd's 2s plugin_request_timeout while dockerd drains.
 	go func() {
 		defer func() {
 			p.mu.Lock()
 			delete(p.tearingDown, podKey)
 			p.mu.Unlock()
+			close(doneCh)
 		}()
 		entry.mu.Lock()
 		st := entry.state
 		entry.mu.Unlock()
 		p.teardownByState(st)
 	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(p.teardownWaitMax()):
+	}
 }
 
 func (p *Plugin) teardownByState(st PodState) {
@@ -614,7 +716,7 @@ func (p *Plugin) teardownByState(st PodState) {
 			dockerdPID = parsed
 		}
 	}
-	TerminateProcess(dockerdPID, 12*time.Second)
+	TerminateProcess(dockerdPID, 8*time.Second)
 	CleanupPodCgroups(p.cgroupRoot(), st.Policy.PodCgroup)
 	PurgeContainerdNamespace(p.hostOptDir(), p.containerdSock(), ContainerdNamespace(podKey))
 
@@ -623,9 +725,16 @@ func (p *Plugin) teardownByState(st PodState) {
 	_ = os.RemoveAll(podRuntimeDir)
 	if st.Policy.DataDir != "" {
 		UnmountSubtree(st.Policy.DataDir)
-		_ = os.RemoveAll(st.Policy.DataDir)
+		if st.Policy.PersistentData {
+			// NEVER os.RemoveAll a persistent PVC mountpoint — rmdir only removes
+			// the empty host mountpoint directory after UnmountSubtree detaches it.
+			_ = os.Remove(st.Policy.DataDir)
+		} else {
+			_ = os.RemoveAll(st.Policy.DataDir)
+		}
 	}
-	p.logf("Cleaned up Pod Docker sandbox pod=%s/%s key=%s", st.Policy.PodNamespace, st.Policy.PodName, podKey)
+	p.logf("Cleaned up Pod Docker sandbox pod=%s/%s key=%s persistent=%t",
+		st.Policy.PodNamespace, st.Policy.PodName, podKey, st.Policy.PersistentData)
 }
 
 func (p *Plugin) newConfiguredProxy(pol Policy, guestSock, daemonSock string) *PodProxy {
@@ -645,7 +754,6 @@ func (p *Plugin) resolveContainerPID(ctr *api.Container) int {
 	if cid == "" {
 		return 0
 	}
-	// Search /sys/fs/cgroup for *<cid>*/cgroup.procs.
 	var found int
 	_ = filepath.WalkDir(p.cgroupRoot(), func(pathStr string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {

@@ -14,9 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package broker
+package nri
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
@@ -30,24 +32,32 @@ const (
 	// socket + static client bundle into container <c> at the specified path.
 	AnnotationMountPrefix = "docker.nri.scclabs.dev/mount."
 	// AnnotationStorageLimitPrefix sets the writable Docker storage limit for
-	// container <c> (e.g. "50Gi", "512Mi").
+	// container <c> in ephemeral mode (e.g. "50Gi", "512Mi").
 	AnnotationStorageLimitPrefix = "docker.nri.scclabs.dev/storage-limit."
+	// AnnotationDataMountPrefix adopts a persistent RWO ext4/xfs PVC mounted at
+	// the specified container path as dockerd's overlay2 data-root and strips
+	// the raw mount from the user container.
+	AnnotationDataMountPrefix = "docker.nri.scclabs.dev/data-mount."
 
-	// DefaultMountPath is the standard container mount path for docker-broker.
+	// DefaultMountPath is the standard container mount path for docker-nri.
 	DefaultMountPath = "/run/devbox-docker"
 	// DefaultStorageLimitBytes is 50 GiB.
 	DefaultStorageLimitBytes int64 = 50 * 1024 * 1024 * 1024
 
-	// DefaultHostOptDir is where the DaemonSet installs dockerd, devbox-runc,
+	// DefaultHostOptDir is where the DaemonSet installs dockerd, docker-nri-runc,
 	// ctr, and static Docker CLI + plugins on the host.
-	DefaultHostOptDir = "/opt/docker-broker"
+	DefaultHostOptDir = "/opt/docker-nri"
 	// DefaultRuntimeRoot is the host tmpfs directory holding per-Pod sockets,
 	// policies, and openat2-staged bind mounts.
-	DefaultRuntimeRoot = "/run/devbox-docker"
+	DefaultRuntimeRoot = "/run/docker-nri"
 	// DefaultDataRoot is the host directory holding per-Pod dockerd data-root.
-	DefaultDataRoot = "/var/lib/devbox-docker"
+	DefaultDataRoot = "/var/lib/docker-nri"
 	// DefaultContainerdSock is the host containerd gRPC socket.
 	DefaultContainerdSock = "/run/containerd/containerd.sock"
+
+	// PersistedBindsFilename stores active bindKey -> canonicalContainerPath
+	// inside DataDir so persistent containers recover -v mounts across Pod restarts.
+	PersistedBindsFilename = ".docker-nri-binds.json"
 )
 
 var validPodKeyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
@@ -55,6 +65,7 @@ var validPodKeyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
 // ContainerConfig holds parsed docker.nri.scclabs.dev/* annotations for one container.
 type ContainerConfig struct {
 	MountPath         string
+	DataMountPath     string
 	StorageLimitBytes int64
 }
 
@@ -84,30 +95,55 @@ func ParseContainerConfig(annotations map[string]string, containerName string) (
 	if !ok || strings.TrimSpace(rawMount) == "" {
 		return nil, nil
 	}
-	mountPath := strings.TrimSpace(rawMount)
-	if !strings.HasPrefix(mountPath, "/") {
-		return nil, fmt.Errorf("docker-broker: mount path %q must be absolute", rawMount)
+	cleanedMount, err := validateAnnotationMountPath(rawMount, "mount")
+	if err != nil {
+		return nil, err
 	}
-	cleaned := path.Clean(mountPath)
-	if cleaned != mountPath {
-		return nil, fmt.Errorf("docker-broker: mount path %q must be normalized", rawMount)
-	}
-	if _, bad := forbiddenContainerMounts[cleaned]; bad {
-		return nil, fmt.Errorf("docker-broker: mount path %q cannot shadow system directory", cleaned)
+
+	var cleanedDataMount string
+	if rawData, hasData := annotations[AnnotationDataMountPrefix+containerName]; hasData && strings.TrimSpace(rawData) != "" {
+		cleanedDataMount, err = validateAnnotationMountPath(rawData, "data-mount")
+		if err != nil {
+			return nil, err
+		}
+		if cleanedDataMount == cleanedMount ||
+			strings.HasPrefix(cleanedDataMount, cleanedMount+"/") ||
+			strings.HasPrefix(cleanedMount, cleanedDataMount+"/") {
+			return nil, fmt.Errorf("docker-nri: data-mount %q cannot overlap mount %q", cleanedDataMount, cleanedMount)
+		}
 	}
 
 	limitBytes := DefaultStorageLimitBytes
-	if rawLimit := strings.TrimSpace(annotations[AnnotationStorageLimitPrefix+containerName]); rawLimit != "" {
-		parsed, err := ParseByteQuantity(rawLimit)
-		if err != nil {
-			return nil, fmt.Errorf("docker-broker: invalid storage-limit %q: %w", rawLimit, err)
+	if cleanedDataMount != "" {
+		// Persistent block volume enforces a kernel-level filesystem quota directly.
+		limitBytes = 0
+	} else if rawLimit := strings.TrimSpace(annotations[AnnotationStorageLimitPrefix+containerName]); rawLimit != "" {
+		parsed, pErr := ParseByteQuantity(rawLimit)
+		if pErr != nil {
+			return nil, fmt.Errorf("docker-nri: invalid storage-limit %q: %w", rawLimit, pErr)
 		}
 		limitBytes = parsed
 	}
 	return &ContainerConfig{
-		MountPath:         cleaned,
+		MountPath:         cleanedMount,
+		DataMountPath:     cleanedDataMount,
 		StorageLimitBytes: limitBytes,
 	}, nil
+}
+
+func validateAnnotationMountPath(rawVal, field string) (string, error) {
+	trimmed := strings.TrimSpace(rawVal)
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("docker-nri: %s path %q must be absolute", field, rawVal)
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned != trimmed {
+		return "", fmt.Errorf("docker-nri: %s path %q must be normalized", field, rawVal)
+	}
+	if _, bad := forbiddenContainerMounts[cleaned]; bad {
+		return "", fmt.Errorf("docker-nri: %s path %q cannot shadow system directory", field, cleaned)
+	}
+	return cleaned, nil
 }
 
 // SanitizePodKey validates and normalizes a Pod UID (or sandbox ID fallback)
@@ -126,9 +162,29 @@ func SanitizePodKey(uid, sandboxID string) (string, error) {
 	return candidate, nil
 }
 
+// DeterministicPodKey computes a stable PodKey ("p-<16-hex>") from Pod
+// namespace and name so host staging paths remain invariant across Pod restarts
+// and cross-node migrations when persistent data-mount mode is enabled.
+func DeterministicPodKey(namespace, podName string) (string, error) {
+	ns := strings.TrimSpace(namespace)
+	name := strings.TrimSpace(podName)
+	if ns == "" || name == "" {
+		return "", fmt.Errorf("docker-nri: persistent data-mount requires non-empty pod namespace/name (%q/%q)", ns, name)
+	}
+	sum := sha256.Sum256([]byte(ns + "/" + name))
+	return "p-" + hex.EncodeToString(sum[:8]), nil
+}
+
+// CanonicalBindKey returns the deterministic 12-hex bind staging key for a
+// normalized container-relative path.
+func CanonicalBindKey(cleanedContainerPath string) string {
+	sum := sha256.Sum256([]byte(path.Clean(cleanedContainerPath)))
+	return hex.EncodeToString(sum[:12])
+}
+
 // ContainerdNamespace returns the isolated containerd namespace for podKey.
 func ContainerdNamespace(podKey string) string {
-	return "devbox-" + podKey
+	return "docker-nri-" + podKey
 }
 
 // ParseByteQuantity parses Kubernetes-style binary/decimal byte quantities
@@ -186,14 +242,14 @@ type GPUDevice struct {
 }
 
 // DriverMount describes a read-only host NVIDIA driver file/directory mounted
-// into the DevBox container by nvidia-container-runtime.
+// into the target container by nvidia-container-runtime.
 type DriverMount struct {
 	HostPath      string `json:"hostPath"`
 	ContainerPath string `json:"containerPath"`
 }
 
-// Policy is persisted at /run/devbox-docker/<podKey>/private/policy.json and
-// read by both the HTTP ReverseProxy and devbox-runc.
+// Policy is persisted at /run/docker-nri/<podKey>/private/policy.json and
+// read by both the HTTP ReverseProxy and docker-nri-runc.
 type Policy struct {
 	PodKey            string        `json:"podKey"`
 	PodNamespace      string        `json:"podNamespace"`
@@ -205,6 +261,8 @@ type Policy struct {
 	PodCgroup         string        `json:"podCgroup"`
 	ContainerCgroup   string        `json:"containerCgroup"`
 	MountPath         string        `json:"mountPath"`
+	DataMountPath     string        `json:"dataMountPath,omitempty"`
+	PersistentData    bool          `json:"persistentData,omitempty"`
 	StorageLimitBytes int64         `json:"storageLimitBytes"`
 	PrivateDir        string        `json:"privateDir"`
 	BindsDir          string        `json:"bindsDir"`
@@ -213,8 +271,8 @@ type Policy struct {
 	DriverMounts      []DriverMount `json:"driverMounts,omitempty"`
 }
 
-// PodState is persisted at /run/devbox-docker/<podKey>/private/state.json so
-// docker-broker can seamlessly recover active Pod proxies across DaemonSet restarts.
+// PodState is persisted at /run/docker-nri/<podKey>/private/state.json so
+// docker-nri can seamlessly recover active Pod proxies across DaemonSet restarts.
 type PodState struct {
 	Policy     Policy `json:"policy"`
 	DockerdPID int    `json:"dockerdPid"`

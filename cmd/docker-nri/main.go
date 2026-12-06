@@ -14,13 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command docker-broker provides Pod-scoped sandboxed Docker Engine instances
+// Command docker-nri provides Pod-scoped sandboxed Docker Engine instances
 // via containerd NRI without privileged containers or Kubernetes UserNS.
 //
 // The same static binary serves four modes:
-//   - default daemon: installs the host bundle into /opt/docker-broker and serves
-//     containerd NRI events (20-docker-broker) + per-Pod HTTP ReverseProxies.
-//   - devbox-runc / runc / buildkit-runc (by argv[0] or --runc-wrapper):
+//   - default daemon: installs the host bundle into /opt/docker-nri and serves
+//     containerd NRI events (20-docker-nri) + per-Pod HTTP ReverseProxies.
+//   - docker-nri-runc / devbox-runc / runc / buildkit-runc (by argv[0] or --runc-wrapper):
 //     sanitizes OCI config.json / process specs before exec'ing host runc.
 //   - --spawn-daemon: joins the Pod's NetNS, cgroup, and private MountNS before
 //     exec'ing per-Pod dockerd.
@@ -44,16 +44,16 @@ import (
 
 	"github.com/containerd/nri/pkg/stub"
 
-	"github.com/scclabs/docker-broker/internal/broker"
-	"github.com/scclabs/docker-broker/internal/runcwrap"
+	"github.com/scclabs/docker-nri/internal/nri"
+	"github.com/scclabs/docker-nri/internal/runcwrap"
 )
 
 var version = "dev"
 
 const (
 	defaultSocketPath = "/var/run/nri/nri.sock"
-	defaultReadyFile  = "/tmp/docker-broker.ready"
-	defaultPluginName = "docker-broker"
+	defaultReadyFile  = "/tmp/docker-nri.ready"
+	defaultPluginName = "docker-nri"
 	defaultPluginIdx  = "20"
 	defaultBundleSrc  = "/bundle"
 )
@@ -64,14 +64,14 @@ func main() {
 
 func run(argv0 string, args []string) int {
 	switch filepath.Base(argv0) {
-	case "devbox-runc", "runc", "buildkit-runc":
+	case "docker-nri-runc", "devbox-runc", "runc", "buildkit-runc":
 		return runcwrap.Run(args)
 	}
 	if len(args) > 0 && args[0] == "--runc-wrapper" {
 		return runcwrap.Run(args[1:])
 	}
 
-	fsFlags := flag.NewFlagSet("docker-broker", flag.ContinueOnError)
+	fsFlags := flag.NewFlagSet("docker-nri", flag.ContinueOnError)
 	var (
 		spawnDaemon    bool
 		healthCheck    bool
@@ -95,11 +95,11 @@ func run(argv0 string, args []string) int {
 	fsFlags.StringVar(&readyFile, "ready-file", defaultReadyFile, "Local readiness file written while connected to NRI.")
 	fsFlags.StringVar(&pluginName, "plugin-name", defaultPluginName, "NRI plugin name.")
 	fsFlags.StringVar(&pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits, after 10-overlay-nri).")
-	fsFlags.StringVar(&optDir, "opt-dir", broker.DefaultHostOptDir, "Host directory where dockerd, devbox-runc, and static clients are installed.")
+	fsFlags.StringVar(&optDir, "opt-dir", nri.DefaultHostOptDir, "Host directory where dockerd, docker-nri-runc, and static clients are installed.")
 	fsFlags.StringVar(&bundleSrc, "bundle-src", defaultBundleSrc, "In-image bundle directory copied into --opt-dir at startup.")
-	fsFlags.StringVar(&runtimeRoot, "runtime-root", broker.DefaultRuntimeRoot, "Host runtime directory for per-Pod sockets and staged mounts.")
-	fsFlags.StringVar(&dataRoot, "data-root", broker.DefaultDataRoot, "Host directory for per-Pod dockerd data-root.")
-	fsFlags.StringVar(&containerdSock, "containerd-sock", broker.DefaultContainerdSock, "Host containerd gRPC socket.")
+	fsFlags.StringVar(&runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for per-Pod sockets and staged mounts.")
+	fsFlags.StringVar(&dataRoot, "data-root", nri.DefaultDataRoot, "Host directory for per-Pod dockerd data-root.")
+	fsFlags.StringVar(&containerdSock, "containerd-sock", nri.DefaultContainerdSock, "Host containerd gRPC socket.")
 	fsFlags.StringVar(&policyFile, "policy-file", "", "Path to policy.json (--spawn-daemon mode).")
 	fsFlags.StringVar(&daemonSock, "daemon-sock", "", "Path to daemon.sock (--spawn-daemon mode).")
 
@@ -114,8 +114,8 @@ func run(argv0 string, args []string) int {
 		return runHealthCheck(socketPath, readyFile)
 	}
 	if spawnDaemon {
-		if err := broker.RunSpawnDaemon(optDir, containerdSock, policyFile, daemonSock); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "docker-broker --spawn-daemon: %v\n", err)
+		if err := nri.RunSpawnDaemon(optDir, containerdSock, policyFile, daemonSock); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri --spawn-daemon: %v\n", err)
 			return 1
 		}
 		return 0
@@ -125,16 +125,16 @@ func run(argv0 string, args []string) int {
 
 func runHealthCheck(socketPath, readyFile string) int {
 	if _, err := os.Stat(readyFile); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "docker-broker not ready: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "docker-nri not ready: %v\n", err)
 		return 1
 	}
 	fi, err := os.Stat(socketPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "docker-broker NRI socket missing: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "docker-nri NRI socket missing: %v\n", err)
 		return 1
 	}
 	if fi.Mode()&os.ModeSocket == 0 {
-		_, _ = fmt.Fprintf(os.Stderr, "docker-broker path is not a unix socket: %s\n", socketPath)
+		_, _ = fmt.Fprintf(os.Stderr, "docker-nri path is not a unix socket: %s\n", socketPath)
 		return 1
 	}
 	return 0
@@ -147,26 +147,27 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 		log.Printf("Failed to install host bundle into %s: %v", optDir, err)
 		return 1
 	}
-	if err := broker.EnsureSharedRuntimeRoot(runtimeRoot); err != nil {
+	if err := nri.EnsureSharedRuntimeRoot(runtimeRoot); err != nil {
 		log.Printf("Failed to prepare shared runtime root %s: %v", runtimeRoot, err)
 		return 1
 	}
-	if err := broker.EnsureSharedRuntimeRoot(dataRoot); err != nil {
+	if err := nri.EnsureSharedRuntimeRoot(dataRoot); err != nil {
 		log.Printf("Failed to prepare shared data root %s: %v", dataRoot, err)
 		return 1
 	}
-	log.Printf("Installed docker-broker bundle optDir=%s runtimeRoot=%s version=%s", optDir, runtimeRoot, version)
+	nri.CleanupLegacyHostDirs()
+	log.Printf("Installed docker-nri bundle optDir=%s runtimeRoot=%s version=%s", optDir, runtimeRoot, version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	defer func() { _ = os.Remove(readyFile) }()
 
-	p := &broker.Plugin{
+	p := &nri.Plugin{
 		HostOptDir:     optDir,
 		RuntimeRoot:    runtimeRoot,
 		DataRoot:       dataRoot,
 		ContainerdSock: containerdSock,
-		SelfBin:        filepath.Join(optDir, "bin", "docker-broker"),
+		SelfBin:        filepath.Join(optDir, "bin", "docker-nri"),
 		Logf:           log.Printf,
 	}
 
@@ -212,7 +213,7 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 			s.Stop()
 			s.Wait()
 			p.CloseListenersGracefully()
-			log.Printf("Shut down docker-broker cleanly (live Pod daemons preserved)")
+			log.Printf("Shut down docker-nri cleanly (live Pod daemons preserved)")
 			return 0
 		case <-closed:
 			_ = os.Remove(readyFile)
@@ -254,25 +255,24 @@ func installHostBundle(bundleSrc, optDir string) error {
 		}
 	}
 
-	// Install self as both docker-broker and devbox-runc.
-	brokerDst := filepath.Join(binDir, "docker-broker")
-	runcWrapperDst := filepath.Join(binDir, "devbox-runc")
-	if err := copyBinaryAtomic(selfPath, brokerDst); err != nil {
+	// Install self as both docker-nri and docker-nri-runc.
+	daemonDst := filepath.Join(binDir, "docker-nri")
+	runcWrapperDst := filepath.Join(binDir, "docker-nri-runc")
+	if err := copyBinaryAtomic(selfPath, daemonDst); err != nil {
 		return err
 	}
 	if err := copyBinaryAtomic(selfPath, runcWrapperDst); err != nil {
 		return err
 	}
 
-	// Install shim-bin/{runc,buildkit-runc} -> /opt/docker-broker/bin/devbox-runc
-	// so BuildKit embedded in dockerd is also routed through devbox-runc.
+	// Install shim-bin/{runc,buildkit-runc} -> /opt/docker-nri/bin/docker-nri-runc
+	// so BuildKit embedded in dockerd is also routed through docker-nri-runc.
 	for _, shimName := range []string{"runc", "buildkit-runc"} {
 		if err := symlinkAtomic(runcWrapperDst, filepath.Join(shimDir, shimName)); err != nil {
 			return err
 		}
 	}
 
-	// Copy static engine + client binaries from bundleSrc when present.
 	if bundleSrc != "" {
 		if _, err := os.Stat(bundleSrc); err == nil {
 			if err := copyTreeBinaries(bundleSrc, optDir); err != nil {

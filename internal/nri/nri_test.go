@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package broker
+package nri
 
 import (
 	"bytes"
@@ -279,8 +279,8 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 	if _, has := gotHC["DeviceRequests"]; has {
 		t.Fatalf("DeviceRequests should be consumed and removed: %v", gotHC["DeviceRequests"])
 	}
-	if gotHC["Runtime"] != "devbox-runc" {
-		t.Fatalf("Runtime = %v, want devbox-runc", gotHC["Runtime"])
+	if gotHC["Runtime"] != "docker-nri-runc" {
+		t.Fatalf("Runtime = %v, want docker-nri-runc", gotHC["Runtime"])
 	}
 	caps, _ := gotHC["CapAdd"].([]any)
 	if len(caps) != 1 || caps[0] != "CHOWN" {
@@ -403,5 +403,117 @@ func TestNRIPluginCreateContainerInjectsMountAndEnv(t *testing.T) {
 	sockStat, err := os.Stat(filepath.Join(adj.Mounts[0].Source, "docker.sock"))
 	if err != nil || sockStat.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("guest docker.sock was not pre-bound before container creation: (%v, %v)", sockStat, err)
+	}
+}
+
+func TestPersistentDataMountStripsVolumeAndPreservesDataAcrossStop(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-pvc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	var boundSrc, boundDst string
+	p := &Plugin{
+		HostOptDir:     filepath.Join(shortDir, "opt"),
+		RuntimeRoot:    filepath.Join(shortDir, "run"),
+		DataRoot:       filepath.Join(shortDir, "data"),
+		PrepareGuestFn: func(_, _ string) error { return nil },
+		BindDataDiskFn: func(src, dst string) error {
+			boundSrc, boundDst = src, dst
+			return os.MkdirAll(dst, 0o700)
+		},
+	}
+	t.Cleanup(p.CloseListenersGracefully)
+
+	pod1 := &api.PodSandbox{
+		Id:        "sbx-1",
+		Uid:       "aaaa1111-2222-3333-4444-555555555555",
+		Namespace: "modelbest",
+		Name:      "persist-box",
+		Annotations: map[string]string{
+			"docker.nri.scclabs.dev/mount.devbox":      "/run/devbox-docker",
+			"docker.nri.scclabs.dev/data-mount.devbox": "/mnt/.devbox-docker",
+		},
+	}
+	kubeletPVCMount := filepath.Join(shortDir, "kubelet-pvc")
+	if err := os.MkdirAll(kubeletPVCMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctr1 := &api.Container{
+		Id:   "ctr-p1",
+		Name: "devbox",
+		Mounts: []*api.Mount{
+			{Destination: "/mnt/.devbox-docker", Source: kubeletPVCMount, Type: "bind"},
+		},
+	}
+
+	adj, _, err := p.CreateContainer(context.Background(), pod1, ctr1)
+	if err != nil {
+		t.Fatalf("CreateContainer(persistent) error = %v", err)
+	}
+	wantKey, err := DeterministicPodKey("modelbest", "persist-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boundSrc != kubeletPVCMount || boundDst != filepath.Join(shortDir, "data", wantKey) {
+		t.Fatalf("BindDataDisk = (%q -> %q), want (%q -> %q)", boundSrc, boundDst, kubeletPVCMount, filepath.Join(shortDir, "data", wantKey))
+	}
+	// Verify /mnt/.devbox-docker was stripped from container mount table!
+	removedDataMount := false
+	for _, m := range adj.Mounts {
+		if dst, marked := m.IsMarkedForRemoval(); marked && dst == "/mnt/.devbox-docker" {
+			removedDataMount = true
+			continue
+		}
+		if m.Destination == "/mnt/.devbox-docker" {
+			t.Fatalf("raw /mnt/.devbox-docker must not be added: %+v", m)
+		}
+	}
+	if !removedDataMount {
+		t.Fatalf("expected /mnt/.devbox-docker marked for removal in %+v", adj.Mounts)
+	}
+
+	// Simulate an image layer file stored inside DataDir on the persistent PVC,
+	// plus a persisted bind manifest entry.
+	markerFile := filepath.Join(boundDst, "overlay2-keep.txt")
+	if err := os.WriteFile(markerFile, []byte("keep-across-stop"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := map[string]string{CanonicalBindKey("/workspace/html"): "/workspace/html"}
+	mBytes, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(boundDst, PersistedBindsFilename), mBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stop the Pod and verify DataDir contents are NOT deleted!
+	if _, err := p.StopContainer(context.Background(), pod1, ctr1); err != nil {
+		t.Fatalf("StopContainer() error = %v", err)
+	}
+	if err := p.StopPodSandbox(context.Background(), pod1); err != nil {
+		t.Fatalf("StopPodSandbox() error = %v", err)
+	}
+	if got, err := os.ReadFile(markerFile); err != nil || string(got) != "keep-across-stop" {
+		t.Fatalf("persistent DataDir file lost on StopPodSandbox: (%q, %v)", string(got), err)
+	}
+
+	// Verify RestagePersistedBinds restores /workspace/html on a new Pod UID with identical deterministic key!
+	var restaged []string
+	proxy2 := NewPodProxy(Policy{
+		PodKey:         wantKey,
+		DevboxPID:      9999,
+		MountPath:      "/run/devbox-docker",
+		PersistentData: true,
+		BindsDir:       filepath.Join(shortDir, "run", wantKey, "private", "binds"),
+		DataDir:        boundDst,
+	}, filepath.Join(shortDir, "g2.sock"), filepath.Join(shortDir, "d2.sock"))
+	proxy2.StageBindFn = func(_ int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+		restaged = append(restaged, rawSrc)
+		k := CanonicalBindKey(rawSrc)
+		return k, filepath.Join(bindsDir, k), true, nil
+	}
+	proxy2.RestagePersistedBinds(proxy2.PolicySnapshot())
+	if len(restaged) != 1 || restaged[0] != "/workspace/html" {
+		t.Fatalf("RestagePersistedBinds() = %v, want [/workspace/html]", restaged)
 	}
 }

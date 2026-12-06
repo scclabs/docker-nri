@@ -25,14 +25,14 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
-	"github.com/scclabs/docker-broker/internal/broker"
+	"github.com/scclabs/docker-nri/internal/nri"
 )
 
 func TestParseRuncArgsAndResolvePolicyPath(t *testing.T) {
 	t.Parallel()
 
 	inv := ParseRuncArgs([]string{
-		"--root", "/run/containerd/runc/devbox-pod-123",
+		"--root", "/run/containerd/runc/docker-nri-pod-123",
 		"--log", "/tmp/runc.log",
 		"--log-format", "json",
 		"create",
@@ -44,13 +44,13 @@ func TestParseRuncArgsAndResolvePolicyPath(t *testing.T) {
 		t.Fatalf("unexpected ParsedInvocation: %+v", inv)
 	}
 
-	p1, err := ResolvePolicyPath("/run/devbox-docker", []string{"CONTAINERD_NAMESPACE=devbox-pod-123"}, inv)
-	if err != nil || p1 != "/run/devbox-docker/pod-123/private/policy.json" {
+	p1, err := ResolvePolicyPath("/run/docker-nri", []string{"CONTAINERD_NAMESPACE=docker-nri-pod-123"}, inv)
+	if err != nil || p1 != "/run/docker-nri/pod-123/private/policy.json" {
 		t.Fatalf("ResolvePolicyPath(env) = (%q, %v)", p1, err)
 	}
 
-	p2, err := ResolvePolicyPath("/run/devbox-docker", nil, inv)
-	if err != nil || p2 != "/run/devbox-docker/pod-123/private/policy.json" {
+	p2, err := ResolvePolicyPath("/run/docker-nri", nil, inv)
+	if err != nil || p2 != "/run/docker-nri/pod-123/private/policy.json" {
 		t.Fatalf("ResolvePolicyPath(--root fallback) = (%q, %v)", p2, err)
 	}
 }
@@ -70,17 +70,17 @@ func TestSanitizeOCISpecLocksDownHostEscapes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pol := broker.Policy{
+	pol := nri.Policy{
 		PodKey:      "pod-1",
 		DevboxPID:   5678,
 		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
 		PrivateDir:  privateDir,
 		BindsDir:    filepath.Join(privateDir, "binds"),
 		DataDir:     dataDir,
-		GPUDevices: []broker.GPUDevice{
+		GPUDevices: []nri.GPUDevice{
 			{HostPath: "/dev/nvidia2", Path: "/dev/nvidia0", Major: 195, Minor: 2, IsPrimaryCard: true},
 		},
-		DriverMounts: []broker.DriverMount{
+		DriverMounts: []nri.DriverMount{
 			{
 				HostPath:      "/usr/lib/x86_64-linux-gnu/libcuda.so.550.90.07",
 				ContainerPath: "/usr/lib/x86_64-linux-gnu/libcuda.so.550.90.07",
@@ -244,7 +244,7 @@ func TestSanitizeMountsRedirectsHostShmToPodShm(t *testing.T) {
 		t.Fatal(err)
 	}
 	privateDir := filepath.Join(dir, "run", "pod-1", "private")
-	pol := broker.Policy{
+	pol := nri.Policy{
 		PodKey:     "pod-1",
 		DevboxPID:  5678,
 		PodCgroup:  "/kubepods.slice/kubepods-pod1.slice",

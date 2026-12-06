@@ -7,21 +7,21 @@ metadata:
   name: {{ .Release.Name }}
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: docker-broker
+    app.kubernetes.io/name: docker-nri
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: docker-broker
+      app.kubernetes.io/name: docker-nri
       app.kubernetes.io/instance: {{ .Release.Name }}
   updateStrategy:
     type: RollingUpdate
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: docker-broker
+        app.kubernetes.io/name: docker-nri
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       hostPID: true
@@ -36,7 +36,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
-        - name: docker-broker
+        - name: docker-nri
           image: {{ $image }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
@@ -53,13 +53,13 @@ spec:
             readOnlyRootFilesystem: true
           livenessProbe:
             exec:
-              command: ["/docker-broker", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+              command: ["/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
             initialDelaySeconds: 5
             periodSeconds: 15
             failureThreshold: 3
           readinessProbe:
             exec:
-              command: ["/docker-broker", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+              command: ["/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
             initialDelaySeconds: 2
             periodSeconds: 10
             failureThreshold: 3

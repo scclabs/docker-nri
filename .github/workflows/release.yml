@@ -39,7 +39,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/scclabs/docker-broker
+          images: ${{ env.REGISTRY }}/scclabs/docker-nri
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -56,8 +56,8 @@ jobs:
             VERSION=${{ github.ref_name }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=docker-broker
-          cache-to: type=gha,mode=max,scope=docker-broker
+          cache-from: type=gha,scope=docker-nri
+          cache-to: type=gha,mode=max,scope=docker-nri
 
   chart:
     needs: image
@@ -76,5 +76,5 @@ jobs:
         run: |
           echo "$GHCR_TOKEN" | helm registry login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
           VERSION="${GITHUB_REF_NAME#v}"
-          helm package charts/docker-broker --version "${VERSION}" --app-version "${VERSION}"
-          helm push docker-broker-*.tgz "${CHART_REPOSITORY}"
+          helm package charts/docker-nri --version "${VERSION}" --app-version "${VERSION}"
+          helm push docker-nri-*.tgz "${CHART_REPOSITORY}"

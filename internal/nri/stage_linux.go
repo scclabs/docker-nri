@@ -16,12 +16,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package broker
+package nri
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -88,9 +86,90 @@ func checkMountPointShared(mountInfoFile, target string) (isMountPoint, isShared
 	return isMountPoint, isShared
 }
 
+// BindMountDataDisk bind-mounts a kubelet-prepared RWO block volume path
+// (resolved inside host /proc/1/ns/mnt) onto dataDir under /var/lib/docker-nri.
+func BindMountDataDisk(kubeletHostSource, dataDir string) error {
+	src := filepath.Clean(kubeletHostSource)
+	dst := filepath.Clean(dataDir)
+	if src == "" || src == "/" || dst == "" || dst == "/" {
+		return fmt.Errorf("invalid data disk mount %q -> %q", kubeletHostSource, dataDir)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		errCh <- bindMountDataDiskOnLockedThread(src, dst)
+	}()
+	return <-errCh
+}
+
+func bindMountDataDiskOnLockedThread(hostSrc, hostDst string) error {
+	if err := unix.Unshare(unix.CLONE_FS); err != nil {
+		return fmt.Errorf("unshare CLONE_FS: %w", err)
+	}
+	if err := setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS); err != nil {
+		return fmt.Errorf("join host mntns: %w", err)
+	}
+	if err := ensureHostDirShared(filepath.Dir(hostDst)); err != nil {
+		return err
+	}
+	if _, err := os.Stat(hostSrc); err != nil {
+		return fmt.Errorf("stat kubelet data mount %s: %w", hostSrc, err)
+	}
+	if err := os.MkdirAll(hostDst, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", hostDst, err)
+	}
+	if isMP, isShared := checkMountPointShared("/proc/1/mountinfo", hostDst); isMP {
+		if !isShared {
+			_ = unix.Mount("", hostDst, "", unix.MS_SHARED, "")
+		}
+		return nil
+	}
+	if err := unix.Mount(hostSrc, hostDst, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind-mount data disk %s -> %s: %w", hostSrc, hostDst, err)
+	}
+	if err := unix.Mount("", hostDst, "", unix.MS_SHARED, ""); err != nil {
+		return fmt.Errorf("make-shared data disk %s: %w", hostDst, err)
+	}
+	return nil
+}
+
+// CleanupLegacyHostDirs removes unused legacy /opt/docker-broker host artifacts
+// left behind by the pre-rename DaemonSet once no process references them.
+func CleanupLegacyHostDirs() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		if unix.Unshare(unix.CLONE_FS) != nil {
+			return
+		}
+		if setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS) != nil {
+			return
+		}
+		// Skip if any live process still runs from /opt/docker-broker.
+		if procs, err := os.ReadDir("/proc"); err == nil {
+			for _, e := range procs {
+				if !e.IsDir() {
+					continue
+				}
+				exe, lErr := os.Readlink(filepath.Join("/proc", e.Name(), "exe"))
+				if lErr == nil && strings.HasPrefix(exe, "/opt/docker-broker/") {
+					return
+				}
+			}
+		}
+		_ = os.RemoveAll("/opt/docker-broker")
+		unmountSubtreeFromMountInfo("/proc/1/mountinfo", "/run/devbox-docker")
+		_ = os.RemoveAll("/run/devbox-docker")
+		unmountSubtreeFromMountInfo("/proc/1/mountinfo", "/var/lib/devbox-docker")
+		_ = os.RemoveAll("/var/lib/devbox-docker")
+	}()
+	<-done
+}
+
 // PrepareGuestClientMounts bind-mounts the host static Docker CLI and CLI
 // plugins read-only into guestDir/{bin,cli-plugins} so even UID 0 with
-// CAP_DAC_OVERRIDE inside a DevBox cannot tamper with shared binaries.
+// CAP_DAC_OVERRIDE inside a workload container cannot tamper with shared binaries.
 func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 	if err := os.MkdirAll(guestDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir guest dir %s: %w", guestDir, err)
@@ -121,7 +200,7 @@ func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 	return nil
 }
 
-// ValidateBindSourcePath rejects pseudo-filesystems and broker/init runtime
+// ValidateBindSourcePath rejects pseudo-filesystems and NRI/init runtime
 // directories from being bind-mounted into inner containers.
 func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
 	if !strings.HasPrefix(rawSrc, "/") {
@@ -135,7 +214,9 @@ func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
 		"/run/devbox",
 		"/run/devbox-ssh",
 		"/run/devbox-docker",
+		"/run/docker-nri",
 		"/mnt/.devbox-rootdisk",
+		"/mnt/.devbox-docker",
 	}
 	if containerMountPath != "" {
 		blockedPrefixes = append(blockedPrefixes, path.Clean(containerMountPath))
@@ -151,7 +232,7 @@ func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
 // StageContainerBind resolves rawSrc strictly inside /proc/<devboxPID>/root via
 // openat2(RESOLVE_IN_ROOT) (creating missing leaf directories inside the
 // container root when needed) and clones the mount across mount namespaces onto
-// a content-addressed entry in bindsDir using setns + open_tree + move_mount.
+// a deterministic entry in bindsDir using setns + open_tree + move_mount.
 func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc string) (string, string, bool, error) {
 	cleaned, err := ValidateBindSourcePath(containerMountPath, rawSrc)
 	if err != nil {
@@ -178,9 +259,8 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 	return res.bindKey, res.stagePath, res.mounted, res.err
 }
 
-// StagePodShm clones the DevBox container's /dev/shm mount onto <privateDir>/shm
-// so `docker run --ipc=host` shares the Pod's /dev/shm (e.g. 4Gi Memory emptyDir
-// for PyTorch DataLoader / NCCL) without ever exposing host /dev/shm.
+// StagePodShm clones the workload container's /dev/shm mount onto <privateDir>/shm
+// so `docker run --ipc=host` shares the Pod's /dev/shm without exposing host /dev/shm.
 func StagePodShm(devboxPID int, privateDir string) error {
 	if devboxPID <= 1 || privateDir == "" {
 		return nil
@@ -203,7 +283,7 @@ func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
 	}
 	origMntFD, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("open broker mntns: %w", err)
+		return fmt.Errorf("open daemon mntns: %w", err)
 	}
 	defer func() { _ = unix.Close(origMntFD) }()
 
@@ -239,7 +319,7 @@ func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
 	}
 	defer func() { _ = unix.Close(treeFD) }()
 	if restoreErr != nil {
-		return fmt.Errorf("restore broker mntns: %w", restoreErr)
+		return fmt.Errorf("restore daemon mntns: %w", restoreErr)
 	}
 
 	if err := os.MkdirAll(shmStage, 0o755); err != nil {
@@ -258,7 +338,7 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 	}
 	origMntFD, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return "", "", false, fmt.Errorf("open broker mntns: %w", err)
+		return "", "", false, fmt.Errorf("open daemon mntns: %w", err)
 	}
 	defer func() { _ = unix.Close(origMntFD) }()
 
@@ -280,7 +360,7 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 	defer func() { _ = unix.Close(rootFD) }()
 
 	// Enter <devboxPID>'s MountNS so check_mnt() in fs/namespace.c permits
-	// open_tree(OPEN_TREE_CLONE) on any mount inside the DevBox container.
+	// open_tree(OPEN_TREE_CLONE) on any mount inside the target container.
 	if err := unix.Setns(ctrMntFD, unix.CLONE_NEWNS); err != nil {
 		return "", "", false, fmt.Errorf("enter container mntns: %w", err)
 	}
@@ -310,37 +390,37 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 		openTreeFlags |= uint(unix.AT_RECURSIVE)
 	}
 	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
-	// Always restore broker MountNS immediately after open_tree so host /proc is active.
+	// Always restore daemon MountNS immediately after open_tree so host /proc is active.
 	restoreErr := unix.Setns(origMntFD, unix.CLONE_NEWNS)
 	if err != nil {
 		return "", "", false, fmt.Errorf("open_tree %q: %w", rawSrc, err)
 	}
 	defer func() { _ = unix.Close(treeFD) }()
 	if restoreErr != nil {
-		return "", "", false, fmt.Errorf("restore broker mntns: %w", restoreErr)
+		return "", "", false, fmt.Errorf("restore daemon mntns: %w", restoreErr)
 	}
 
 	fdProcPath := fmt.Sprintf("/proc/self/fd/%d", targetFD)
-	resolvedLink, err := os.Readlink(fdProcPath)
-	if err != nil {
-		resolvedLink = fmt.Sprintf("dev:%d:ino:%d:%s", st.Dev, st.Ino, cleaned)
-	} else if rootLinkErr == nil && ctrRootReal != "/" {
-		if rel, ok := strings.CutPrefix(resolvedLink, ctrRootReal); ok {
-			if rel == "" {
-				rel = "/"
+	if resolvedLink, lErr := os.Readlink(fdProcPath); lErr == nil && rootLinkErr == nil {
+		if ctrRootReal != "/" {
+			if rel, ok := strings.CutPrefix(resolvedLink, ctrRootReal); ok {
+				if rel == "" {
+					rel = "/"
+				}
+				if _, vErr := ValidateBindSourcePath(containerMountPath, rel); vErr != nil {
+					return "", "", false, vErr
+				}
 			}
-			if _, vErr := ValidateBindSourcePath(containerMountPath, rel); vErr != nil {
+		} else {
+			if _, vErr := ValidateBindSourcePath(containerMountPath, resolvedLink); vErr != nil {
 				return "", "", false, vErr
 			}
 		}
-	} else if rootLinkErr == nil && ctrRootReal == "/" {
-		if _, vErr := ValidateBindSourcePath(containerMountPath, resolvedLink); vErr != nil {
-			return "", "", false, vErr
-		}
 	}
 
-	sum := sha256.Sum256([]byte(resolvedLink))
-	bindKey := hex.EncodeToString(sum[:12])
+	// Key by the normalized container path so bindKey stays invariant across
+	// Pod restarts and cross-node block device migrations.
+	bindKey := CanonicalBindKey(cleaned)
 	stagePath := filepath.Join(bindsDir, bindKey)
 
 	if isMP, _ := checkMountPointShared("/proc/self/mountinfo", stagePath); isMP {
@@ -386,9 +466,6 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 		return -1, fmt.Errorf("resolve %q in container root: %w", cleanedAbsPath, err)
 	}
 
-	// Standard Docker -v auto-creates missing host directories. Walk each
-	// component under RESOLVE_IN_ROOT so symlinks at any level remain confined
-	// to rootFD.
 	parts := strings.Split(rel, "/")
 	curFD, dupErr := unix.Dup(rootFD)
 	if dupErr != nil {
@@ -438,13 +515,32 @@ func UnmountStagedBind(stagePath string) error {
 	return os.RemoveAll(stagePath)
 }
 
-// UnmountSubtree detaches every mount point at or beneath prefix (deepest first).
+// UnmountSubtree detaches every mount point at or beneath prefix (deepest first)
+// in both the daemon mount namespace and host /proc/1/ns/mnt so kubelet CSI
+// NodeUnpublishVolume never hits EBUSY.
 func UnmountSubtree(prefix string) {
 	cleaned := filepath.Clean(prefix)
-	if cleaned == "/" || cleaned == "" {
+	if cleaned == "/" || cleaned == "" || cleaned == "." {
 		return
 	}
-	f, err := os.Open("/proc/self/mountinfo")
+	unmountSubtreeFromMountInfo("/proc/self/mountinfo", cleaned)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		if unix.Unshare(unix.CLONE_FS) != nil {
+			return
+		}
+		if setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS) != nil {
+			return
+		}
+		unmountSubtreeFromMountInfo("/proc/1/mountinfo", cleaned)
+	}()
+	<-done
+}
+
+func unmountSubtreeFromMountInfo(mountInfoPath, cleanedPrefix string) {
+	f, err := os.Open(mountInfoPath)
 	if err != nil {
 		return
 	}
@@ -455,7 +551,7 @@ func UnmountSubtree(prefix string) {
 		if !ok {
 			continue
 		}
-		if mp == cleaned || strings.HasPrefix(mp, cleaned+"/") {
+		if mp == cleanedPrefix || strings.HasPrefix(mp, cleanedPrefix+"/") {
 			mounts = append(mounts, mp)
 		}
 	}
