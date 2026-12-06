@@ -642,3 +642,151 @@ func TestReadEffectivePodLimitsAndCapBnd(t *testing.T) {
 		t.Fatalf("ReadProcessCapBnd() = (%#x, %v), want (0x404fb, true)", mask, ok)
 	}
 }
+
+func TestSecurityRound2ProxyHardening(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-r2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	daemonSock := filepath.Join(shortDir, "daemon.sock")
+	guestSock := filepath.Join(shortDir, "guest.sock")
+
+	var mu sync.Mutex
+	var lastUpdate map[string]any
+	var lastCreate map[string]any
+
+	ln, err := net.Listen("unix", daemonSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/_ping":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+		case strings.HasSuffix(r.URL.Path, "/info"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Name":"gn-host","NCPU":128,"MemTotal":1081818771456,"DockerRootDir":"/var/lib/docker-nri/p-abc","Warnings":["cgroup /kubepods warning"]}`))
+		case strings.HasSuffix(r.URL.Path, "/update"):
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			_ = json.Unmarshal(raw, &lastUpdate)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Warnings":null}`))
+		case strings.HasSuffix(r.URL.Path, "/containers/create"):
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			_ = json.Unmarshal(raw, &lastCreate)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"cid-1"}`))
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	pol := Policy{
+		PodKey:           "p-r2",
+		PodName:          "docker-dev",
+		DevboxPID:        999999,
+		MemoryLimitBytes: 32 << 30, // 32 GiB
+		CPUQuota:         800000,   // 8 cores
+		CPUPeriod:        100000,
+		PidsLimit:        629145,
+	}
+	proxy := NewPodProxy(pol, guestSock, daemonSock)
+	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.CloseListener)
+	proxy.WaitUntilDaemonReady()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", guestSock)
+			},
+		},
+	}
+
+	// N-5: GET /info virtualizes NCPU, MemTotal, Name, DockerRootDir, and strips host warnings.
+	infoResp, err := client.Get("http://docker/v1.47/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoBytes, _ := io.ReadAll(infoResp.Body)
+	_ = infoResp.Body.Close()
+	var infoObj map[string]any
+	_ = json.Unmarshal(infoBytes, &infoObj)
+	if int(infoObj["NCPU"].(float64)) != 8 || int64(infoObj["MemTotal"].(float64)) != (32<<30) || infoObj["DockerRootDir"] != "/var/lib/docker" || infoObj["Name"] != "docker-dev" {
+		t.Fatalf("virtualized /info = %+v", infoObj)
+	}
+
+	// N-1: POST /containers/{id}/update clamps Memory, CpuQuota, and PidsLimit to 32Gi / 8 cores / 8192!
+	updResp, err := client.Post("http://docker/v1.47/containers/abc123/update", "application/json",
+		strings.NewReader(`{"Memory":68719476736,"MemorySwap":68719476736,"CpuQuota":10000000,"PidsLimit":500000}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = updResp.Body.Close()
+	if updResp.StatusCode != http.StatusOK {
+		t.Fatalf("update status = %d, want 200", updResp.StatusCode)
+	}
+	mu.Lock()
+	gotMem := int64(lastUpdate["Memory"].(float64))
+	gotQuota := int64(lastUpdate["CpuQuota"].(float64))
+	gotPids := int64(lastUpdate["PidsLimit"].(float64))
+	mu.Unlock()
+	if gotMem != (32<<30) || gotQuota != 800000 || gotPids != 8192 {
+		t.Fatalf("clamped update = (mem=%d, quota=%d, pids=%d), want (32Gi, 800000, 8192)", gotMem, gotQuota, gotPids)
+	}
+
+	// N-2: syslog log-driver dialing host unix socket -> MUST 400!
+	logResp, err := client.Post("http://docker/v1.47/containers/create", "application/json",
+		strings.NewReader(`{"Image":"ubuntu","HostConfig":{"LogConfig":{"Type":"syslog","Config":{"syslog-address":"unix:///var/run/nri/nri.sock"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = logResp.Body.Close()
+	if logResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("syslog unix socket create status = %d, want 400", logResp.StatusCode)
+	}
+
+	// N-4a: DeviceCgroupRules -> MUST 400!
+	dcrResp, err := client.Post("http://docker/v1.47/containers/create", "application/json",
+		strings.NewReader(`{"Image":"ubuntu","HostConfig":{"DeviceCgroupRules":["c 195:* rwm"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = dcrResp.Body.Close()
+	if dcrResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("DeviceCgroupRules create status = %d, want 400", dcrResp.StatusCode)
+	}
+
+	// N-3 + N-4b + N-4c: OomScoreAdj=-1000 -> clamped to 0; ShmSize=64g -> clamped to 32Gi; Ulimits nofile=1048576 -> clamped to 65535!
+	okResp, err := client.Post("http://docker/v1.47/containers/create", "application/json",
+		strings.NewReader(`{"Image":"ubuntu","HostConfig":{"OomScoreAdj":-1000,"ShmSize":68719476736,"Ulimits":[{"Name":"nofile","Soft":1048576,"Hard":1048576}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201", okResp.StatusCode)
+	}
+	mu.Lock()
+	hc := lastCreate["HostConfig"].(map[string]any)
+	gotOom := int(hc["OomScoreAdj"].(float64))
+	gotShm := int64(hc["ShmSize"].(float64))
+	ul := hc["Ulimits"].([]any)[0].(map[string]any)
+	gotHard := int64(ul["Hard"].(float64))
+	mu.Unlock()
+	if gotOom != 0 || gotShm != (32<<30) || gotHard != 65535 {
+		t.Fatalf("clamped create knobs = (oom=%d, shm=%d, nofile=%d), want (0, 32Gi, 65535)", gotOom, gotShm, gotHard)
+	}
+}

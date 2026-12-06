@@ -64,6 +64,13 @@ const (
 	// DefaultInnerPidsLimit bounds per-container tasks when --pids-limit is unset,
 	// preventing inner fork bombs from starving the Pod or node PID space.
 	DefaultInnerPidsLimit int64 = 8192
+
+	// DefaultMaxNofile bounds per-process open file descriptors inside inner
+	// containers so --ulimit nofile cannot exceed standard containerd defaults.
+	DefaultMaxNofile uint64 = 65535
+
+	// RlimitUnlimited represents RLIM_INFINITY in parsed /proc/<pid>/limits maps.
+	RlimitUnlimited uint64 = ^uint64(0)
 )
 
 var validPodKeyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
@@ -381,4 +388,96 @@ func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// MinInnerOomScoreAdj returns the minimum allowed oom_score_adj for inner
+// containers: max(0, outerDevBoxOomScoreAdj). Guaranteed Pods (-997) get floor 0
+// so inner containers never outrank the DevBox sshd/init or other Guaranteed Pods;
+// Burstable/BestEffort Pods (+N) keep floor +N.
+func MinInnerOomScoreAdj(procRoot string, pid int) int {
+	if pid <= 0 {
+		return 0
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "oom_score_adj"))
+	if err != nil {
+		return 0
+	}
+	val, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || val < 0 {
+		return 0
+	}
+	if val > 1000 {
+		return 1000
+	}
+	return val
+}
+
+var procLimitsToOCI = map[string]string{
+	"max cpu time":          "RLIMIT_CPU",
+	"max file size":         "RLIMIT_FSIZE",
+	"max data size":         "RLIMIT_DATA",
+	"max stack size":        "RLIMIT_STACK",
+	"max core file size":    "RLIMIT_CORE",
+	"max resident set":      "RLIMIT_RSS",
+	"max processes":         "RLIMIT_NPROC",
+	"max open files":        "RLIMIT_NOFILE",
+	"max locked memory":     "RLIMIT_MEMLOCK",
+	"max address space":     "RLIMIT_AS",
+	"max file locks":        "RLIMIT_LOCKS",
+	"max pending signals":   "RLIMIT_SIGPENDING",
+	"max msgqueue size":     "RLIMIT_MSGQUEUE",
+	"max nice priority":     "RLIMIT_NICE",
+	"max realtime priority": "RLIMIT_RTPRIO",
+	"max realtime timeout":  "RLIMIT_RTTIME",
+}
+
+// ReadProcessRlimits parses hard limits from <procRoot>/<pid>/limits keyed by
+// OCI RLIMIT_* names, enforcing DefaultMaxNofile as an upper ceiling on NOFILE.
+func ReadProcessRlimits(procRoot string, pid int) map[string]uint64 {
+	out := map[string]uint64{
+		"RLIMIT_NOFILE": DefaultMaxNofile,
+		"RLIMIT_NICE":   0,
+		"RLIMIT_RTPRIO": 0,
+	}
+	if pid <= 0 {
+		return out
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "limits"))
+	if err != nil {
+		return out
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		for label, ociName := range procLimitsToOCI {
+			if !strings.HasPrefix(lower, label) {
+				continue
+			}
+			rest := strings.Fields(strings.TrimSpace(lower[len(label):]))
+			if len(rest) < 2 {
+				continue
+			}
+			hardTok := rest[1]
+			var hard uint64
+			if hardTok == "unlimited" {
+				hard = RlimitUnlimited
+			} else {
+				parsed, pErr := strconv.ParseUint(hardTok, 10, 64)
+				if pErr != nil {
+					continue
+				}
+				hard = parsed
+			}
+			if ociName == "RLIMIT_NOFILE" && hard > DefaultMaxNofile {
+				hard = DefaultMaxNofile
+			}
+			out[ociName] = hard
+		}
+	}
+	return out
 }

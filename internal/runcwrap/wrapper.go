@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -33,6 +34,7 @@ import (
 	"syscall"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 
 	"github.com/scclabs/docker-nri/internal/nri"
 )
@@ -100,11 +102,12 @@ var versionedSoRe = regexp.MustCompile(`^(lib[a-zA-Z0-9_-]+\.so)\.([0-9]+)(\.[0-
 
 // ParsedInvocation holds parsed global + subcommand flags for a runc call.
 type ParsedInvocation struct {
-	RootDir     string
-	Subcommand  string
-	BundleDir   string
-	ProcessFile string
-	ContainerID string
+	RootDir       string
+	Subcommand    string
+	BundleDir     string
+	ProcessFile   string
+	ResourcesFile string
+	ContainerID   string
 }
 
 // ParseRuncArgs extracts the subcommand, --root, --bundle, --process, and
@@ -149,6 +152,10 @@ func ParseRuncArgs(args []string) ParsedInvocation {
 		}
 		if val, ok := cutFlagValue(args, &i, "--process", "-p"); ok {
 			inv.ProcessFile = val
+			continue
+		}
+		if val, ok := cutFlagValue(args, &i, "--resources", "-r"); ok {
+			inv.ResourcesFile = val
 			continue
 		}
 		for _, sf := range []string{"--pid-file", "--console-socket", "--preserve-fds", "--user", "-u", "--cwd", "--env", "-e", "--cap", "-c", "--apparmor", "--process-label"} {
@@ -271,20 +278,45 @@ func Run(args []string) int {
 		}
 	case "exec":
 		allowedCaps := AllowedOCICapabilities
+		minOom := 0
+		var outerRlimits map[string]uint64
 		if policyPath, err := ResolvePolicyPath(nri.DefaultRuntimeRoot, env, inv); err == nil {
 			if rawPol, rErr := os.ReadFile(policyPath); rErr == nil {
 				var pol nri.Policy
 				if json.Unmarshal(rawPol, &pol) == nil {
 					allowedCaps = effectiveAllowedCapabilities("/proc", pol.DevboxPID)
+					minOom = nri.MinInnerOomScoreAdj("/proc", pol.DevboxPID)
+					outerRlimits = nri.ReadProcessRlimits("/proc", pol.DevboxPID)
 				}
 			}
 		}
 		args = sanitizeExecCLIArgsWithAllowed(args, allowedCaps)
 		if inv.ProcessFile != "" {
-			if err := SanitizeProcessFileWithAllowed(inv.ProcessFile, allowedCaps); err != nil {
+			if err := sanitizeProcessFileFull(inv.ProcessFile, allowedCaps, minOom, outerRlimits); err != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
 				return 1
 			}
+		}
+	case "update":
+		policyPath, err := ResolvePolicyPath(nri.DefaultRuntimeRoot, env, inv)
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		rawPol, err := os.ReadFile(policyPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: read policy %s: %v\n", policyPath, err)
+			return 1
+		}
+		var pol nri.Policy
+		if err := json.Unmarshal(rawPol, &pol); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: parse policy %s: %v\n", policyPath, err)
+			return 1
+		}
+		args, err = sanitizeUpdateInvocation(args, inv, pol)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
+			return 1
 		}
 	}
 
@@ -377,6 +409,10 @@ func SanitizeProcessFile(processPath string) error {
 
 // SanitizeProcessFileWithAllowed clamps capabilities against allowedCaps and sets NoNewPrivileges.
 func SanitizeProcessFileWithAllowed(processPath string, allowedCaps []string) error {
+	return sanitizeProcessFileFull(processPath, allowedCaps, 0, nil)
+}
+
+func sanitizeProcessFileFull(processPath string, allowedCaps []string, minOom int, outerRlimits map[string]uint64) error {
 	raw, err := os.ReadFile(processPath)
 	if err != nil {
 		return fmt.Errorf("read process spec %s: %w", processPath, err)
@@ -385,12 +421,174 @@ func SanitizeProcessFileWithAllowed(processPath string, allowedCaps []string) er
 	if err := json.Unmarshal(raw, &proc); err != nil {
 		return fmt.Errorf("parse process spec %s: %w", processPath, err)
 	}
-	sanitizeProcess(&proc, allowedCaps)
+	sanitizeProcess(&proc, allowedCaps, minOom, outerRlimits)
 	out, err := json.Marshal(&proc)
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(processPath, out, 0o600)
+}
+
+var forbiddenUpdateCLIFlags = []string{
+	"--blkio-weight",
+	"--cpu-period",
+	"--cpu-quota",
+	"--cpu-rt-period",
+	"--cpu-rt-runtime",
+	"--cpu-share",
+	"--cpus",
+	"--cpuset-cpus",
+	"--cpuset-mems",
+	"--kernel-memory",
+	"--kernel-memory-tcp",
+	"--l3-cache-schema",
+	"--mem-bw-schema",
+	"--memory",
+	"--memory-reservation",
+	"--memory-swap",
+	"--pids-limit",
+}
+
+func sanitizeUpdateInvocation(args []string, inv ParsedInvocation, pol nri.Policy) ([]string, error) {
+	cleanedArgs := stripUpdateCLIFlags(args)
+	switch inv.ResourcesFile {
+	case "":
+		return cleanedArgs, nil
+	case "-":
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		if err != nil {
+			return nil, fmt.Errorf("read update resources from stdin: %w", err)
+		}
+		var res specs.LinuxResources
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &res); err != nil {
+				return nil, fmt.Errorf("parse update resources stdin JSON: %w", err)
+			}
+		}
+		SanitizeUpdateResources(&res, pol)
+		sanitizedBytes, err := json.Marshal(&res)
+		if err != nil {
+			return nil, err
+		}
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			return nil, fmt.Errorf("pipe for sanitized update stdin: %w", err)
+		}
+		if _, err := wPipe.Write(sanitizedBytes); err != nil {
+			_ = rPipe.Close()
+			_ = wPipe.Close()
+			return nil, err
+		}
+		_ = wPipe.Close()
+		if err := unix.Dup2(int(rPipe.Fd()), int(os.Stdin.Fd())); err != nil {
+			_ = rPipe.Close()
+			return nil, fmt.Errorf("dup2 sanitized update stdin: %w", err)
+		}
+		_ = rPipe.Close()
+		return cleanedArgs, nil
+	default:
+		raw, err := os.ReadFile(inv.ResourcesFile)
+		if err != nil {
+			return nil, fmt.Errorf("read update resources %s: %w", inv.ResourcesFile, err)
+		}
+		var res specs.LinuxResources
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return nil, fmt.Errorf("parse update resources %s: %w", inv.ResourcesFile, err)
+		}
+		SanitizeUpdateResources(&res, pol)
+		sanitizedBytes, err := json.Marshal(&res)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(inv.ResourcesFile, sanitizedBytes, 0o600); err != nil {
+			return nil, fmt.Errorf("write sanitized update resources %s: %w", inv.ResourcesFile, err)
+		}
+		return cleanedArgs, nil
+	}
+}
+
+func stripUpdateCLIFlags(args []string) []string {
+	var out []string
+	i := 0
+	seenUpdate := false
+	for i < len(args) {
+		a := args[i]
+		if !seenUpdate {
+			out = append(out, a)
+			if a == "update" {
+				seenUpdate = true
+			}
+			i++
+			continue
+		}
+		if a == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if _, stripped := cutFlagValue(args, &i, forbiddenUpdateCLIFlags...); stripped {
+			continue
+		}
+		out = append(out, a)
+		i++
+	}
+	return out
+}
+
+// SanitizeUpdateResources clamps a runc update LinuxResources payload so
+// `docker update` (or direct shim calls) cannot raise Memory, CPU, or PidsLimit
+// beyond the Pod's cgroup budget or modify device cgroup rules.
+func SanitizeUpdateResources(res *specs.LinuxResources, pol nri.Policy) {
+	if res == nil {
+		return
+	}
+	res.Devices = nil
+	res.BlockIO = nil
+	res.Rdma = nil
+	res.HugepageLimits = nil
+
+	if res.Memory != nil {
+		res.Memory.DisableOOMKiller = nil
+		res.Memory.Kernel = nil
+		res.Memory.KernelTCP = nil
+		if pol.MemoryLimitBytes > 0 {
+			if res.Memory.Limit != nil && (*res.Memory.Limit <= 0 || *res.Memory.Limit > pol.MemoryLimitBytes) {
+				res.Memory.Limit = int64Ptr(pol.MemoryLimitBytes)
+			}
+			if res.Memory.Swap != nil && (*res.Memory.Swap <= 0 || *res.Memory.Swap > pol.MemoryLimitBytes) {
+				res.Memory.Swap = int64Ptr(pol.MemoryLimitBytes)
+			}
+			if res.Memory.Reservation != nil && *res.Memory.Reservation > pol.MemoryLimitBytes {
+				res.Memory.Reservation = int64Ptr(pol.MemoryLimitBytes)
+			}
+		}
+	}
+
+	if res.CPU != nil {
+		res.CPU.Cpus = ""
+		res.CPU.Mems = ""
+		res.CPU.RealtimeRuntime = nil
+		res.CPU.RealtimePeriod = nil
+		if pol.CPUQuota > 0 && pol.CPUPeriod > 0 && res.CPU.Quota != nil {
+			userPer := uint64(100000)
+			if res.CPU.Period != nil && *res.CPU.Period > 0 {
+				userPer = *res.CPU.Period
+			}
+			if *res.CPU.Quota <= 0 || float64(*res.CPU.Quota)/float64(userPer) > float64(pol.CPUQuota)/float64(pol.CPUPeriod) {
+				res.CPU.Quota = int64Ptr(pol.CPUQuota)
+				res.CPU.Period = uint64Ptr(pol.CPUPeriod)
+			}
+		}
+	}
+
+	maxPids := nri.DefaultInnerPidsLimit
+	if pol.PidsLimit > 0 && pol.PidsLimit < maxPids {
+		maxPids = pol.PidsLimit
+	}
+	if res.Pids != nil && res.Pids.Limit != nil {
+		if *res.Pids.Limit <= 0 || *res.Pids.Limit > maxPids {
+			res.Pids.Limit = int64Ptr(maxPids)
+		}
+	}
 }
 
 func sanitizeExecCLIArgs(args []string) []string {
@@ -455,10 +653,12 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	}
 
 	allowedCaps := effectiveAllowedCapabilities(procRoot, pol.DevboxPID)
+	minOom := nri.MinInnerOomScoreAdj(procRoot, pol.DevboxPID)
+	outerRlimits := nri.ReadProcessRlimits(procRoot, pol.DevboxPID)
 	if spec.Process == nil {
 		spec.Process = &specs.Process{}
 	}
-	sanitizeProcess(spec.Process, allowedCaps)
+	sanitizeProcess(spec.Process, allowedCaps, minOom, outerRlimits)
 
 	if spec.Linux == nil {
 		spec.Linux = &specs.Linux{}
@@ -530,6 +730,11 @@ func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
 		linuxSpec.Resources = &specs.LinuxResources{}
 	}
 	res := linuxSpec.Resources
+	if res.Memory != nil {
+		res.Memory.DisableOOMKiller = nil
+		res.Memory.Kernel = nil
+		res.Memory.KernelTCP = nil
+	}
 
 	if pol.MemoryLimitBytes > 0 {
 		if res.Memory == nil {
@@ -573,10 +778,20 @@ func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
 	}
 }
 
-func sanitizeProcess(proc *specs.Process, allowedCaps []string) {
+func sanitizeProcess(proc *specs.Process, allowedCaps []string, minOom int, outerRlimits map[string]uint64) {
 	proc.NoNewPrivileges = true
 	if strings.EqualFold(proc.ApparmorProfile, "unconfined") {
 		proc.ApparmorProfile = ""
+	}
+	if proc.OOMScoreAdj == nil || *proc.OOMScoreAdj < minOom {
+		v := minOom
+		proc.OOMScoreAdj = &v
+	} else if *proc.OOMScoreAdj > 1000 {
+		v := 1000
+		proc.OOMScoreAdj = &v
+	}
+	if len(proc.Rlimits) > 0 && len(outerRlimits) > 0 {
+		proc.Rlimits = sanitizeOCIRlimits(proc.Rlimits, outerRlimits)
 	}
 	if proc.Capabilities == nil {
 		base := slices.Clone(allowedCaps)
@@ -592,6 +807,28 @@ func sanitizeProcess(proc *specs.Process, allowedCaps []string) {
 	proc.Capabilities.Permitted = filterAllowedCaps(proc.Capabilities.Permitted, allowedCaps)
 	proc.Capabilities.Inheritable = filterAllowedCaps(proc.Capabilities.Inheritable, allowedCaps)
 	proc.Capabilities.Ambient = filterAllowedCaps(proc.Capabilities.Ambient, allowedCaps)
+}
+
+func sanitizeOCIRlimits(in []specs.POSIXRlimit, outer map[string]uint64) []specs.POSIXRlimit {
+	out := make([]specs.POSIXRlimit, 0, len(in))
+	for _, rl := range in {
+		t := strings.ToUpper(strings.TrimSpace(rl.Type))
+		ceil, hasCeil := outer[t]
+		if t == "RLIMIT_NPROC" && (!hasCeil || ceil > uint64(nri.DefaultInnerPidsLimit)) {
+			ceil = uint64(nri.DefaultInnerPidsLimit)
+			hasCeil = true
+		}
+		if hasCeil && ceil != nri.RlimitUnlimited {
+			if rl.Hard > ceil {
+				rl.Hard = ceil
+			}
+			if rl.Soft > rl.Hard {
+				rl.Soft = rl.Hard
+			}
+		}
+		out = append(out, rl)
+	}
+	return out
 }
 
 func filterAllowedCaps(in, allowedCaps []string) []string {

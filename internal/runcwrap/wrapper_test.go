@@ -367,3 +367,62 @@ func TestSecurityRuncWrapClampsLimitsCapsAndBlocksVolumeSubmounts(t *testing.T) 
 		t.Fatalf("expected submount inside volumes/ to be rejected, got %v", err)
 	}
 }
+
+func TestSecurityRound2RuncUpdateOomAndRlimits(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	pidDir := filepath.Join(fakeProc, "5678")
+	if err := os.MkdirAll(filepath.Join(pidDir, "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Guaranteed Pod (-997) -> minOom must be 0; Max open files = 65535.
+	_ = os.WriteFile(filepath.Join(pidDir, "oom_score_adj"), []byte("-997\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(pidDir, "limits"), []byte("Max open files            65535                65535                files\nMax realtime priority     0                    0\n"), 0o644)
+
+	pol := nri.Policy{
+		PodKey:           "p-r2",
+		DevboxPID:        5678,
+		PodCgroup:        "/kubepods.slice/pod1.slice",
+		MemoryLimitBytes: 32 << 30,
+		CPUQuota:         800000,
+		CPUPeriod:        100000,
+		PidsLimit:        629145,
+	}
+
+	neg1000 := -1000
+	spec := &specs.Spec{
+		Process: &specs.Process{
+			OOMScoreAdj: &neg1000,
+			Rlimits: []specs.POSIXRlimit{
+				{Type: "RLIMIT_NOFILE", Soft: 1048576, Hard: 1048576},
+				{Type: "RLIMIT_RTPRIO", Soft: 99, Hard: 99},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(spec, pol, "ctr-r2", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec() error = %v", err)
+	}
+	if spec.Process.OOMScoreAdj == nil || *spec.Process.OOMScoreAdj != 0 {
+		t.Fatalf("OOMScoreAdj = %v, want 0", spec.Process.OOMScoreAdj)
+	}
+	if spec.Process.Rlimits[0].Hard != 65535 || spec.Process.Rlimits[1].Hard != 0 {
+		t.Fatalf("Rlimits = %+v, want NOFILE=65535 and RTPRIO=0", spec.Process.Rlimits)
+	}
+
+	// SanitizeUpdateResources clamps 64Gi / 100 cores / 500k pids and strips Devices!
+	mem64G := int64(64 << 30)
+	quota100 := int64(10000000)
+	pids500k := int64(500000)
+	upd := &specs.LinuxResources{
+		Memory:  &specs.LinuxMemory{Limit: &mem64G, Swap: &mem64G},
+		CPU:     &specs.LinuxCPU{Quota: &quota100},
+		Pids:    &specs.LinuxPids{Limit: &pids500k},
+		Devices: []specs.LinuxDeviceCgroup{{Allow: true, Access: "rwm"}},
+	}
+	SanitizeUpdateResources(upd, pol)
+	if *upd.Memory.Limit != (32<<30) || *upd.CPU.Quota != 800000 || *upd.Pids.Limit != 8192 || upd.Devices != nil {
+		t.Fatalf("SanitizeUpdateResources() = %+v", upd)
+	}
+}

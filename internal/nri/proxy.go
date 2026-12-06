@@ -262,6 +262,11 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer p.invalidateUsageCache()
 	}
 
+	if r.Method == http.MethodGet && normPath == "/info" {
+		p.handleSystemInfo(w, r)
+		return
+	}
+
 	if r.Method == http.MethodPost && normPath == "/volumes/create" {
 		p.handleVolumeCreate(w, r)
 		return
@@ -269,6 +274,11 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodPost && normPath == "/containers/create" {
 		p.handleContainerCreate(w, r)
+		return
+	}
+
+	if isContainerUpdateEndpoint(r.Method, normPath) {
+		p.handleContainerUpdate(w, r)
 		return
 	}
 
@@ -340,6 +350,181 @@ func isContainerRemovalEndpoint(method, normPath string) bool {
 		return true
 	}
 	return false
+}
+
+func isContainerUpdateEndpoint(method, normPath string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	if !strings.HasPrefix(normPath, "/containers/") || !strings.HasSuffix(normPath, "/update") {
+		return false
+	}
+	mid := strings.TrimSuffix(strings.TrimPrefix(normPath, "/containers/"), "/update")
+	return mid != "" && !strings.Contains(mid, "/")
+}
+
+func (p *PodProxy) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://docker"+r.URL.RequestURI(), nil)
+	if err != nil {
+		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri info request: %v", err))
+		return
+	}
+	resp, err := p.daemonClient.Do(req)
+	if err != nil {
+		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri upstream error: %v", err))
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+		return
+	}
+
+	var info map[string]any
+	if json.Unmarshal(body, &info) != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
+
+	pol := p.PolicySnapshot()
+	if pol.MemoryLimitBytes > 0 {
+		info["MemTotal"] = pol.MemoryLimitBytes
+	}
+	if pol.CPUQuota > 0 && pol.CPUPeriod > 0 {
+		ncpu := max(1, int((pol.CPUQuota+int64(pol.CPUPeriod)-1)/int64(pol.CPUPeriod)))
+		info["NCPU"] = ncpu
+	}
+	if pol.PodName != "" {
+		info["Name"] = pol.PodName
+	}
+	info["DockerRootDir"] = "/var/lib/docker"
+	if warns, ok := info["Warnings"].([]any); ok {
+		var cleanWarns []any
+		for _, item := range warns {
+			s, _ := item.(string)
+			if strings.Contains(s, "docker-nri") || strings.Contains(s, "kubepods") {
+				continue
+			}
+			cleanWarns = append(cleanWarns, item)
+		}
+		info["Warnings"] = cleanWarns
+	}
+
+	out, err := json.Marshal(info)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+func (p *PodProxy) handleContainerUpdate(w http.ResponseWriter, r *http.Request) {
+	const maxUpdateBody = 1 << 20 // 1 MiB
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxUpdateBody))
+	_ = r.Body.Close()
+	if err != nil {
+		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("read container update payload: %v", err))
+		return
+	}
+
+	var payload map[string]any
+	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+			writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("invalid container update JSON: %v", err))
+			return
+		}
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+
+	pol := p.PolicySnapshot()
+	if err := sanitizeContainerUpdate(pol, payload); err != nil {
+		writeDockerError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	newBody, err := json.Marshal(payload)
+	if err != nil {
+		writeDockerError(w, http.StatusInternalServerError, fmt.Sprintf("marshal container update: %v", err))
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(newBody))
+	r.ContentLength = int64(len(newBody))
+	r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
+	p.reverseProxy.ServeHTTP(w, r)
+}
+
+func sanitizeContainerUpdate(pol Policy, payload map[string]any) error {
+	canon := canonicalizeMapKeys(payload)
+
+	if rawDevs, ok := canon["devices"]; ok && rawDevs != nil {
+		if s, isSlice := rawDevs.([]any); !isSlice || len(s) > 0 {
+			return errors.New("docker-nri: updating container Devices is forbidden")
+		}
+	}
+	if rawRules, ok := canon["devicecgrouprules"]; ok && rawRules != nil {
+		if s, isSlice := rawRules.([]any); !isSlice || len(s) > 0 {
+			return errors.New("docker-nri: custom DeviceCgroupRules are forbidden")
+		}
+	}
+	deleteCI(payload, "Devices", "DeviceCgroupRules", "KernelMemory", "KernelMemoryTCP", "OomKillDisable", "CpusetCpus", "CpusetMems", "BlkioWeight")
+
+	if pol.MemoryLimitBytes > 0 {
+		for _, k := range []string{"Memory", "MemorySwap", "MemoryReservation"} {
+			if raw, exists := getCI(payload, k); exists && raw != nil {
+				if v, ok := toInt64(raw); ok {
+					if v < 0 || (v > 0 && v > pol.MemoryLimitBytes) {
+						setCI(payload, k, pol.MemoryLimitBytes)
+					}
+				}
+			}
+		}
+	}
+
+	if pol.CPUQuota > 0 && pol.CPUPeriod > 0 {
+		maxNano := int64(float64(pol.CPUQuota) / float64(pol.CPUPeriod) * 1e9)
+		if raw, exists := getCI(payload, "NanoCpus"); exists && raw != nil {
+			if v, ok := toInt64(raw); ok && (v < 0 || (v > 0 && v > maxNano)) {
+				setCI(payload, "NanoCpus", maxNano)
+			}
+		}
+		if rawQ, exists := getCI(payload, "CpuQuota"); exists && rawQ != nil {
+			if q, ok := toInt64(rawQ); ok {
+				per := int64(100000)
+				if rawP, pExists := getCI(payload, "CpuPeriod"); pExists && rawP != nil {
+					if pVal, pOK := toInt64(rawP); pOK && pVal > 0 {
+						per = pVal
+					}
+				}
+				if q < 0 || (q > 0 && float64(q)/float64(per) > float64(pol.CPUQuota)/float64(pol.CPUPeriod)) {
+					setCI(payload, "CpuQuota", pol.CPUQuota)
+					setCI(payload, "CpuPeriod", pol.CPUPeriod)
+				}
+			}
+		}
+	}
+
+	maxPids := DefaultInnerPidsLimit
+	if pol.PidsLimit > 0 && pol.PidsLimit < maxPids {
+		maxPids = pol.PidsLimit
+	}
+	if rawPids, exists := getCI(payload, "PidsLimit"); exists && rawPids != nil {
+		if p, ok := toInt64(rawPids); ok && (p <= 0 || p > maxPids) {
+			setCI(payload, "PidsLimit", maxPids)
+		}
+	}
+	return nil
 }
 
 func (p *PodProxy) checkQuotaExceeded() (bool, int64, int64) {
@@ -484,20 +669,21 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 
 	// 1. Strip privileged / host-escape knobs at the API boundary (docker-nri-runc
 	// enforces the identical invariants again on OCI config.json).
-	if rawVD, ok := hc["VolumeDriver"].(string); ok {
-		vd := strings.TrimSpace(rawVD)
-		if vd != "" && !strings.EqualFold(vd, "local") {
-			return nil, nil, http.StatusBadRequest, fmt.Errorf("docker-nri: custom VolumeDriver %q is forbidden", vd)
+	if rawVD, ok := getCI(hc, "VolumeDriver"); ok && rawVD != nil {
+		if s, isStr := rawVD.(string); isStr {
+			vd := strings.TrimSpace(s)
+			if vd != "" && !strings.EqualFold(vd, "local") {
+				return nil, nil, http.StatusBadRequest, fmt.Errorf("docker-nri: custom VolumeDriver %q is forbidden", vd)
+			}
 		}
 	}
-	delete(hc, "VolumeDriver")
-	hc["Privileged"] = false
-	delete(hc, "SecurityOpt")
-	delete(hc, "CgroupParent")
-	delete(hc, "UsernsMode")
-	delete(hc, "Devices")
-	hc["CgroupnsMode"] = "private"
-	hc["Runtime"] = "docker-nri-runc"
+	if err := sanitizeHostConfigSecurityKnobs(pol, hc); err != nil {
+		return nil, nil, http.StatusBadRequest, err
+	}
+	deleteCI(hc, "VolumeDriver", "SecurityOpt", "CgroupParent", "UsernsMode", "Devices", "DeviceCgroupRules", "OomKillDisable", "KernelMemory", "KernelMemoryTCP")
+	setCI(hc, "Privileged", false)
+	setCI(hc, "CgroupnsMode", "private")
+	setCI(hc, "Runtime", "docker-nri-runc")
 	sanitizeCapAdd(hc)
 
 	var stagedKeys []string
@@ -613,9 +799,14 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 }
 
 func sanitizeCapAdd(hc map[string]any) {
-	rawCaps, ok := hc["CapAdd"].([]any)
+	rawVal, ok := getCI(hc, "CapAdd")
+	if !ok || rawVal == nil {
+		deleteCI(hc, "CapAdd")
+		return
+	}
+	rawCaps, ok := rawVal.([]any)
 	if !ok || len(rawCaps) == 0 {
-		delete(hc, "CapAdd")
+		deleteCI(hc, "CapAdd")
 		return
 	}
 	var kept []string
@@ -629,10 +820,230 @@ func sanitizeCapAdd(hc map[string]any) {
 			kept = append(kept, norm)
 		}
 	}
+	deleteCI(hc, "CapAdd")
 	if len(kept) > 0 {
 		hc["CapAdd"] = kept
+	}
+}
+
+var allowedLogConfigKeys = map[string]bool{
+	"max-size":        true,
+	"max-file":        true,
+	"compress":        true,
+	"labels":          true,
+	"labels-regex":    true,
+	"env":             true,
+	"env-regex":       true,
+	"tag":             true,
+	"mode":            true,
+	"max-buffer-size": true,
+}
+
+var dockerUlimitToOCI = map[string]string{
+	"cpu":        "RLIMIT_CPU",
+	"fsize":      "RLIMIT_FSIZE",
+	"data":       "RLIMIT_DATA",
+	"stack":      "RLIMIT_STACK",
+	"core":       "RLIMIT_CORE",
+	"rss":        "RLIMIT_RSS",
+	"nproc":      "RLIMIT_NPROC",
+	"nofile":     "RLIMIT_NOFILE",
+	"memlock":    "RLIMIT_MEMLOCK",
+	"as":         "RLIMIT_AS",
+	"locks":      "RLIMIT_LOCKS",
+	"sigpending": "RLIMIT_SIGPENDING",
+	"msgqueue":   "RLIMIT_MSGQUEUE",
+	"nice":       "RLIMIT_NICE",
+	"rtprio":     "RLIMIT_RTPRIO",
+	"rttime":     "RLIMIT_RTTIME",
+}
+
+func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
+	// N-4a: Reject custom DeviceCgroupRules.
+	if rawRules, exists := getCI(hc, "DeviceCgroupRules"); exists && rawRules != nil {
+		if list, ok := rawRules.([]any); !ok || len(list) > 0 {
+			return errors.New("docker-nri: custom DeviceCgroupRules are forbidden")
+		}
+	}
+
+	// N-2: Restrict LogConfig to local/json-file/none so dockerd never dials host Unix sockets.
+	if rawLog, exists := getCI(hc, "LogConfig"); exists && rawLog != nil {
+		logCfg, ok := rawLog.(map[string]any)
+		if !ok {
+			return errors.New("docker-nri: invalid HostConfig.LogConfig")
+		}
+		if rawType, tExists := getCI(logCfg, "Type"); tExists && rawType != nil {
+			logType, _ := rawType.(string)
+			lt := strings.ToLower(strings.TrimSpace(logType))
+			switch lt {
+			case "", "json-file", "local", "none":
+			default:
+				return fmt.Errorf("docker-nri: log driver %q is forbidden in Pod sandbox mode (allowed: json-file, local, none)", logType)
+			}
+		}
+		if rawCfgMap, cExists := getCI(logCfg, "Config"); cExists && rawCfgMap != nil {
+			cfgMap, ok := rawCfgMap.(map[string]any)
+			if !ok {
+				return errors.New("docker-nri: invalid HostConfig.LogConfig.Config")
+			}
+			for k, v := range cfgMap {
+				lk := strings.ToLower(strings.TrimSpace(k))
+				if !allowedLogConfigKeys[lk] {
+					return fmt.Errorf("docker-nri: log-opt %q is forbidden in Pod sandbox mode", k)
+				}
+				if lk == "max-size" {
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+						const maxLogFileBytes = 100 << 20 // 100 MiB
+						sz, pErr := ParseByteQuantity(s)
+						if pErr != nil || sz > maxLogFileBytes {
+							return fmt.Errorf("docker-nri: log-opt max-size %q exceeds 100Mi limit", s)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// N-3: Clamp OomScoreAdj >= MinInnerOomScoreAdj(pol.DevboxPID) so inner containers
+	// never outrank the outer DevBox init/sshd or Guaranteed Pods on the node.
+	minOom := MinInnerOomScoreAdj("/proc", pol.DevboxPID)
+	if rawOom, exists := getCI(hc, "OomScoreAdj"); exists && rawOom != nil {
+		if oomVal, ok := toInt64(rawOom); ok {
+			clamped := max(int(oomVal), minOom)
+			if clamped > 1000 {
+				clamped = 1000
+			}
+			setCI(hc, "OomScoreAdj", clamped)
+		} else {
+			setCI(hc, "OomScoreAdj", minOom)
+		}
 	} else {
-		delete(hc, "CapAdd")
+		hc["OomScoreAdj"] = minOom
+	}
+
+	// N-4b: Clamp ShmSize <= Pod MemoryLimitBytes.
+	if rawShm, exists := getCI(hc, "ShmSize"); exists && rawShm != nil {
+		shmVal, ok := toInt64(rawShm)
+		if !ok || shmVal < 0 {
+			return errors.New("docker-nri: invalid HostConfig.ShmSize")
+		}
+		if pol.MemoryLimitBytes > 0 && shmVal > pol.MemoryLimitBytes {
+			setCI(hc, "ShmSize", pol.MemoryLimitBytes)
+		}
+	}
+
+	// N-4c: Clamp Ulimits against outer DevBox hard rlimits.
+	if rawUlimits, exists := getCI(hc, "Ulimits"); exists && rawUlimits != nil {
+		uList, ok := rawUlimits.([]any)
+		if !ok {
+			return errors.New("docker-nri: invalid HostConfig.Ulimits")
+		}
+		outerLimits := ReadProcessRlimits("/proc", pol.DevboxPID)
+		var sanitized []map[string]any
+		for _, item := range uList {
+			uMap, ok := item.(map[string]any)
+			if !ok {
+				return errors.New("docker-nri: Ulimits entry must be object")
+			}
+			rawName, _ := getCI(uMap, "Name")
+			nameStr, _ := rawName.(string)
+			normName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(nameStr), "rlimit_"))
+			ociKey, known := dockerUlimitToOCI[normName]
+			if !known {
+				return fmt.Errorf("docker-nri: unsupported ulimit %q", nameStr)
+			}
+			rawSoft, _ := getCI(uMap, "Soft")
+			rawHard, _ := getCI(uMap, "Hard")
+			softVal, sOK := toInt64(rawSoft)
+			hardVal, hOK := toInt64(rawHard)
+			if !sOK || !hOK {
+				return fmt.Errorf("docker-nri: ulimit %q requires integer Soft and Hard", nameStr)
+			}
+			ceil, hasCeil := outerLimits[ociKey]
+			if ociKey == "RLIMIT_NPROC" && (!hasCeil || ceil > uint64(DefaultInnerPidsLimit)) {
+				ceil = uint64(DefaultInnerPidsLimit)
+				hasCeil = true
+			}
+			clampedHard := clampRlimitValue(hardVal, ceil, hasCeil)
+			clampedSoft := clampRlimitValue(softVal, ceil, hasCeil)
+			if clampedHard >= 0 && (clampedSoft < 0 || clampedSoft > clampedHard) {
+				clampedSoft = clampedHard
+			}
+			sanitized = append(sanitized, map[string]any{
+				"Name": normName,
+				"Soft": clampedSoft,
+				"Hard": clampedHard,
+			})
+		}
+		deleteCI(hc, "Ulimits")
+		if len(sanitized) > 0 {
+			hc["Ulimits"] = sanitized
+		}
+	}
+	return nil
+}
+
+func clampRlimitValue(requested int64, ceil uint64, hasCeil bool) int64 {
+	if !hasCeil || ceil == RlimitUnlimited {
+		return requested
+	}
+	maxInt := int64(min(ceil, uint64(1<<62)))
+	if requested < 0 || requested > maxInt {
+		return maxInt
+	}
+	return requested
+}
+
+func canonicalizeMapKeys(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	return out
+}
+
+func getCI(m map[string]any, key string) (any, bool) {
+	if v, ok := m[key]; ok {
+		return v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func setCI(m map[string]any, canonicalKey string, val any) {
+	deleteCI(m, canonicalKey)
+	m[canonicalKey] = val
+}
+
+func deleteCI(m map[string]any, keys ...string) {
+	for k := range m {
+		trimmed := strings.TrimSpace(k)
+		for _, target := range keys {
+			if strings.EqualFold(trimmed, target) {
+				delete(m, k)
+				break
+			}
+		}
+	}
+}
+
+func toInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case json.Number:
+		parsed, err := n.Int64()
+		return parsed, err == nil
+	default:
+		return 0, false
 	}
 }
 
