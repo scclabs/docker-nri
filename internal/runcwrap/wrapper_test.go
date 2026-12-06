@@ -205,6 +205,9 @@ func TestSanitizeOCISpecLocksDownHostEscapes(t *testing.T) {
 	if err != nil || target1 != "libcuda.so.550.90.07" {
 		t.Fatalf("libcuda.so.1 symlink = (%q, %v), want libcuda.so.550.90.07", target1, err)
 	}
+	if !slices.Contains(spec.Process.Env, "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu") {
+		t.Fatalf("expected LD_LIBRARY_PATH injected for cross-distro GPU libs, got %v", spec.Process.Env)
+	}
 
 	// 6. Unauthorized host bind mount (/etc/shadow) must fail closed!
 	spec.Mounts = append(spec.Mounts, specs.Mount{

@@ -955,9 +955,19 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 func rewritePIDMode(pol Policy, payload, hc map[string]any) error {
 	rawMode, _ := hc["PidMode"].(string)
 	mode := strings.TrimSpace(rawMode)
+	if labels, ok := payload["Labels"].(map[string]any); ok && mode == "" {
+		if lVal, ok := labels["docker.nri.scclabs.dev/pid-mode"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(lVal)) {
+			case "isolated", "private":
+				mode = "private"
+			case "pod", "shared":
+				mode = "host"
+			}
+		}
+	}
 	switch {
-	case strings.EqualFold(mode, "private"):
-		// Explicit escape hatch (`docker run --pid=private`) for workloads
+	case strings.EqualFold(mode, "private") || strings.EqualFold(mode, "isolated"):
+		// Explicit escape hatch (`docker run --pid=private` or label) for workloads
 		// requiring an isolated PID 1 namespace.
 		delete(hc, "PidMode")
 		return nil

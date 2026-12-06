@@ -685,6 +685,7 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	// or mask /proc/driver/nvidia when no GPUs are requested; then validate all mounts.
 	if hasGPU {
 		injectDriverMounts(spec, pol.DriverMounts)
+		ensureDriverLibraryPath(spec.Process, pol.DriverMounts)
 	}
 	if pol.LXCFSProcDir != "" {
 		injectLXCFSMounts(spec, pol.LXCFSProcDir)
@@ -1028,6 +1029,54 @@ func injectDriverMounts(spec *specs.Spec, driverMounts []nri.DriverMount) {
 			Source:      dm.HostPath,
 			Options:     opts,
 		})
+	}
+}
+
+// ensureDriverLibraryPath appends host NVIDIA driver library directories (such
+// as Debian/Ubuntu /usr/lib/x86_64-linux-gnu) to LD_LIBRARY_PATH so RHEL/UBI/Alpine
+// inner containers locate libcuda.so.1 without manual environment overrides.
+func ensureDriverLibraryPath(proc *specs.Process, driverMounts []nri.DriverMount) {
+	if proc == nil || len(driverMounts) == 0 {
+		return
+	}
+	var libDirs []string
+	for _, dm := range driverMounts {
+		dst := path.Clean(dm.ContainerPath)
+		if versionedSoRe.MatchString(path.Base(dst)) {
+			dir := path.Dir(dst)
+			if dir != "" && dir != "/" && !slices.Contains(libDirs, dir) {
+				libDirs = append(libDirs, dir)
+			}
+		}
+	}
+	if len(libDirs) == 0 {
+		return
+	}
+	ldIdx := -1
+	var curVal string
+	for i, kv := range proc.Env {
+		if after, ok := strings.CutPrefix(kv, "LD_LIBRARY_PATH="); ok {
+			ldIdx = i
+			curVal = after
+			break
+		}
+	}
+	var parts []string
+	for seg := range strings.SplitSeq(curVal, ":") {
+		if seg != "" && !slices.Contains(parts, seg) {
+			parts = append(parts, seg)
+		}
+	}
+	for _, d := range libDirs {
+		if !slices.Contains(parts, d) {
+			parts = append(parts, d)
+		}
+	}
+	merged := "LD_LIBRARY_PATH=" + strings.Join(parts, ":")
+	if ldIdx >= 0 {
+		proc.Env[ldIdx] = merged
+	} else {
+		proc.Env = append(proc.Env, merged)
 	}
 }
 
