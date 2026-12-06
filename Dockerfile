@@ -15,7 +15,7 @@ RUN curl -fsSL "https://github.com/docker/cli/archive/refs/tags/v${DOCKER_VERSIO
 	| tar -xz --strip-components=1 \
 	&& sed -i 's|"/usr/local/lib/docker/cli-plugins",|"/run/devbox-docker/cli-plugins", "/run/docker-nri/cli-plugins", "/usr/local/lib/docker/cli-plugins",|' \
 		cli-plugins/manager/manager_unix.go \
-	&& sed -i 's|return n == "" || n.IsHost() || validContainer(string(n))|return n == "" || n == "private" || n == "isolated" || n.IsHost() || validContainer(string(n))|' \
+	&& sed -i 's/return n == "" || n.IsHost() || validContainer(string(n))/return n == "" || n == "private" || n == "isolated" || n.IsHost() || validContainer(string(n))/' \
 		vendor/github.com/docker/docker/api/types/container/hostconfig.go \
 	&& GO111MODULE=off CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} VERSION=${DOCKER_VERSION} \
 		./scripts/build/binary \
