@@ -54,6 +54,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM gcr.io/distroless/static:nonroot
 LABEL org.opencontainers.image.source="https://github.com/scclabs/docker-nri"
 USER 0:0
+WORKDIR /
 COPY --from=engine-bins /out/bundle /bundle
 COPY --from=builder /out/docker-nri /docker-nri
 ENTRYPOINT ["/docker-nri"]

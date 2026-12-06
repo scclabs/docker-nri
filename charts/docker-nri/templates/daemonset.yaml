@@ -39,6 +39,7 @@ spec:
         - name: docker-nri
           image: {{ $image }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          workingDir: /
           args:
             - --socket-path={{ .Values.nriSocketPath }}
             - --containerd-sock={{ .Values.containerdSocketPath }}
