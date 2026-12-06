@@ -21,16 +21,9 @@ package nri
 import (
 	"io/fs"
 	"path/filepath"
+	"syscall"
 	"time"
 )
-
-func ResolvePodCgroups(int, string) (string, string, error) {
-	return "", "", errLinuxOnly
-}
-
-func PreparePodCgroups(string, string, string) (string, error) {
-	return "", errLinuxOnly
-}
 
 func SpawnPodDockerd(string, string, string, string, string) (int, error) {
 	return 0, errLinuxOnly
@@ -50,15 +43,43 @@ func PurgeContainerdNamespace(string, string, string) {}
 
 func SweepOrphanContainerdNamespaces(string, string, map[string]struct{}) {}
 
+func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
+	if dataDir == "" {
+		return 0, 0, 0, false
+	}
+	var stfs syscall.Statfs_t
+	if err := syscall.Statfs(dataDir, &stfs); err != nil || stfs.Blocks == 0 || stfs.Bsize <= 0 {
+		return 0, 0, 0, false
+	}
+	bsize := int64(stfs.Bsize)
+	limit := int64(stfs.Blocks) * bsize
+	free := int64(stfs.Bfree) * bsize
+	avail := int64(stfs.Bavail) * bsize
+	used := max(limit-free, 0)
+	return used, limit, avail, true
+}
+
 func MeasurePodStorageBytes(_, _, _, dataDir string) int64 {
 	var total int64
+	seenInodes := map[[2]uint64]struct{}{}
 	_ = filepath.WalkDir(dataDir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() {
-			total += info.Size()
+		info, iErr := d.Info()
+		if iErr != nil || !info.Mode().IsRegular() {
+			return nil
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			inoKey := [2]uint64{uint64(st.Dev), uint64(st.Ino)} //nolint:unconvert
+			if _, dup := seenInodes[inoKey]; dup {
+				return nil
+			}
+			seenInodes[inoKey] = struct{}{}
+			total += st.Blocks * 512
+			return nil
+		}
+		total += info.Size()
 		return nil
 	})
 	return total

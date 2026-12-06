@@ -46,6 +46,7 @@ spec:
             - --opt-dir={{ .Values.optDir }}
             - --runtime-root={{ .Values.runtimeRoot }}
             - --data-root={{ .Values.dataRoot }}
+            - --lxcfs-root={{ .Values.lxcfsPath }}
             - --plugin-name={{ .Values.pluginName }}
             - --plugin-idx={{ .Values.pluginIdx }}
           securityContext:

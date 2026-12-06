@@ -11,16 +11,17 @@ Pod-scoped sandboxed Docker Engine NRI daemon for Kubernetes under **Pod Securit
 
 Two defense-in-depth layers isolate every inner container (`docker run`, `docker compose`, `docker build`):
 
-1. **Per-Pod HTTP ReverseProxy**: blocks `/plugins*`, `/swarm*`, `/nodes*`, `/services*`; enforces per-Pod storage quotas (`507 Insufficient Storage` without Pod eviction in ephemeral mode); resolves bind mounts strictly inside `/proc/<podPid>/root` via `openat2(RESOLVE_IN_ROOT)` (preserving native UID=0 throughput on OverlayFS, NFS, and IBM GPFS without UserNS `idmap` errors); and expands `--gpus` strictly from the Pod's allocated NVIDIA GPU device & driver snapshot.
-2. **`docker-nri-runc` OCI Wrapper**: intercepts `runc` / `buildkit-runc` before container creation to redirect `--net=host` / `--pid=host` / `--ipc=host` / `--uts=host` to the Pod's own namespaces & `/dev/shm`, strip `CAP_SYS_ADMIN` / `CAP_NET_ADMIN` / `CAP_MKNOD`, enforce `noNewPrivileges` and `Seccomp`, lock `cgroupsPath` under `<podCgroup>/docker/<id>`, and verify all bind/device sources against the Pod's policy.
+1. **Per-Pod HTTP ReverseProxy**: blocks `/plugins*`, `/swarm*`, `/nodes*`, `/services*`; enforces per-Pod storage quotas (`507 Insufficient Storage` without Pod eviction in ephemeral mode) and exposes live quota telemetry via `docker info` and `<mount>/quota.json`; shares the Pod's PID namespace by default (`ps` / `htop` / `nvidia-smi` visibility with `--pid=private` escape hatch); resolves bind mounts strictly inside `/proc/<podPid>/root` via `openat2(RESOLVE_IN_ROOT)` (preserving native UID=0 throughput on OverlayFS, NFS, and IBM GPFS without UserNS `idmap` errors); and expands `--gpus` strictly from the Pod's allocated NVIDIA GPU device & driver snapshot.
+2. **`docker-nri-runc` OCI Wrapper**: intercepts `runc` / `buildkit-runc` before container creation to redirect `--net=host` / `--pid=host` / `--ipc=host` / `--uts=host` to the Pod's own namespaces & `/dev/shm`, strip `CAP_SYS_ADMIN` / `CAP_NET_ADMIN` / `CAP_MKNOD`, enforce `noNewPrivileges` and `Seccomp`, lock `cgroupsPath` under `<podCgroup>/docker/<id>` (with unified Pod-level limit convergence and read-only `<mount>/cgroup` + LXCFS auto-injection), and verify all bind/device sources against the Pod's policy.
 
 ## Pod Annotations
 
 | Annotation | Example | Description |
 | --- | --- | --- |
-| `docker.nri.scclabs.dev/mount.<container>` | `/run/devbox-docker` | Mounts read-only static `docker`, `docker-buildx`, `docker-compose` and per-Pod `docker.sock`, and injects `PATH` + `DOCKER_HOST` |
+| `docker.nri.scclabs.dev/mount.<container>` | `/run/devbox-docker` | Mounts read-only static `docker`, `docker-buildx`, `docker-compose`, per-Pod `docker.sock`, read-only `cgroup`/`storage` views + `quota.json`, and injects `PATH` + `DOCKER_HOST` |
 | `docker.nri.scclabs.dev/storage-limit.<container>` | `50Gi` | Optional writable image/snapshot/volume quota in ephemeral mode (returns `507` when exceeded) |
-| `docker.nri.scclabs.dev/data-mount.<container>` | `/mnt/.devbox-docker` | Optional persistent `ext4`/`xfs` block volume mount path adopted as `overlay2` `data-root` and stripped from the container mount table |
+| `docker.nri.scclabs.dev/data-mount.<container>` | `/mnt/.devbox-docker` | Optional persistent `ext4`/`xfs` block volume mount path adopted as `overlay2` `data-root` (exposing read-only `<mount>/storage` for `df -h`) and stripped from the container mount table |
+| `docker.nri.scclabs.dev/pid-mode.<container>` | `pod` | Default inner-container PID namespace mode: `pod` (default, shares workload PIDNS; pass `--pid=private` per container to isolate) or `isolated` |
 
 ## Installation
 

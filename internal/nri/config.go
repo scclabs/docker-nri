@@ -40,6 +40,10 @@ const (
 	// the specified container path as dockerd's overlay2 data-root and strips
 	// the raw mount from the user container.
 	AnnotationDataMountPrefix = "docker.nri.scclabs.dev/data-mount."
+	// AnnotationPIDModePrefix controls default inner-container PID namespace sharing
+	// ("pod" [default] shares the workload container PIDNS; "isolated" gives each
+	// inner container a separate PID 1 namespace unless --pid=host is passed).
+	AnnotationPIDModePrefix = "docker.nri.scclabs.dev/pid-mode."
 
 	// DefaultMountPath is the standard container mount path for docker-nri.
 	DefaultMountPath = "/run/devbox-docker"
@@ -56,10 +60,14 @@ const (
 	DefaultDataRoot = "/var/lib/docker-nri"
 	// DefaultContainerdSock is the host containerd gRPC socket.
 	DefaultContainerdSock = "/run/containerd/containerd.sock"
+	// DefaultLXCFSRoot is the host FUSE mountpoint for LXCFS when deployed on the node.
+	DefaultLXCFSRoot = "/var/lib/lxcfs"
 
 	// PersistedBindsFilename stores active bindKey -> canonicalContainerPath
 	// inside DataDir so persistent containers recover -v mounts across Pod restarts.
 	PersistedBindsFilename = ".docker-nri-binds.json"
+	// QuotaFilename is written inside GuestDir to expose live Docker storage quota metrics.
+	QuotaFilename = "quota.json"
 
 	// DefaultInnerPidsLimit bounds per-container tasks when --pids-limit is unset,
 	// preventing inner fork bombs from starving the Pod or node PID space.
@@ -73,6 +81,17 @@ const (
 	RlimitUnlimited uint64 = ^uint64(0)
 )
 
+// LXCFSProcFiles lists the LXCFS virtualized /proc files permitted by runc >= 1.2 checkProcMount.
+var LXCFSProcFiles = []string{
+	"cpuinfo",
+	"diskstats",
+	"loadavg",
+	"meminfo",
+	"stat",
+	"swaps",
+	"uptime",
+}
+
 var validPodKeyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
 
 // ContainerConfig holds parsed docker.nri.scclabs.dev/* annotations for one container.
@@ -80,6 +99,7 @@ type ContainerConfig struct {
 	MountPath         string
 	DataMountPath     string
 	StorageLimitBytes int64
+	IsolatePID        bool
 }
 
 var forbiddenContainerMounts = map[string]struct{}{
@@ -137,10 +157,23 @@ func ParseContainerConfig(annotations map[string]string, containerName string) (
 		}
 		limitBytes = parsed
 	}
+	isolatePID := false
+	if rawPIDMode, hasPIDMode := annotations[AnnotationPIDModePrefix+containerName]; hasPIDMode {
+		switch strings.ToLower(strings.TrimSpace(rawPIDMode)) {
+		case "", "pod", "shared":
+			isolatePID = false
+		case "isolated", "private":
+			isolatePID = true
+		default:
+			return nil, fmt.Errorf("docker-nri: invalid pid-mode %q (expected \"pod\" or \"isolated\")", rawPIDMode)
+		}
+	}
+
 	return &ContainerConfig{
 		MountPath:         cleanedMount,
 		DataMountPath:     cleanedDataMount,
 		StorageLimitBytes: limitBytes,
+		IsolatePID:        isolatePID,
 	}, nil
 }
 
@@ -276,16 +309,29 @@ type Policy struct {
 	MountPath         string        `json:"mountPath"`
 	DataMountPath     string        `json:"dataMountPath,omitempty"`
 	PersistentData    bool          `json:"persistentData,omitempty"`
+	IsolatePID        bool          `json:"isolatePid,omitempty"`
 	StorageLimitBytes int64         `json:"storageLimitBytes"`
 	MemoryLimitBytes  int64         `json:"memoryLimitBytes,omitempty"`
 	CPUQuota          int64         `json:"cpuQuota,omitempty"`
 	CPUPeriod         uint64        `json:"cpuPeriod,omitempty"`
 	PidsLimit         int64         `json:"pidsLimit,omitempty"`
+	GuestDir          string        `json:"guestDir,omitempty"`
 	PrivateDir        string        `json:"privateDir"`
 	BindsDir          string        `json:"bindsDir"`
 	DataDir           string        `json:"dataDir"`
+	LXCFSProcDir      string        `json:"lxcfsProcDir,omitempty"`
 	GPUDevices        []GPUDevice   `json:"gpuDevices,omitempty"`
 	DriverMounts      []DriverMount `json:"driverMounts,omitempty"`
+}
+
+// QuotaStatus exposes live storage usage and limits at <GuestDir>/quota.json
+// and via GET /info DriverStatus.
+type QuotaStatus struct {
+	Mode           string `json:"mode"`
+	UsedBytes      int64  `json:"usedBytes"`
+	LimitBytes     int64  `json:"limitBytes,omitempty"`
+	AvailableBytes int64  `json:"availableBytes,omitempty"`
+	UpdatedAt      string `json:"updatedAt"`
 }
 
 // PodState is persisted at /run/docker-nri/<podKey>/private/state.json so

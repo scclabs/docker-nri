@@ -20,7 +20,7 @@ limitations under the License.
 // The same static binary serves four modes:
 //   - default daemon: installs the host bundle into /opt/docker-nri and serves
 //     containerd NRI events (20-docker-nri) + per-Pod HTTP ReverseProxies.
-//   - docker-nri-runc / devbox-runc / runc / buildkit-runc (by argv[0] or --runc-wrapper):
+//   - docker-nri-runc / runc / buildkit-runc (by argv[0] or --runc-wrapper):
 //     sanitizes OCI config.json / process specs before exec'ing host runc.
 //   - --spawn-daemon: joins the Pod's NetNS, cgroup, and private MountNS before
 //     exec'ing per-Pod dockerd.
@@ -69,7 +69,7 @@ func main() {
 
 func run(argv0 string, args []string) int {
 	switch filepath.Base(argv0) {
-	case "docker-nri-runc", "devbox-runc", "runc", "buildkit-runc":
+	case "docker-nri-runc", "runc", "buildkit-runc":
 		return runcwrap.Run(args)
 	}
 	if len(args) > 0 && args[0] == "--runc-wrapper" {
@@ -90,6 +90,7 @@ func run(argv0 string, args []string) int {
 		runtimeRoot    string
 		dataRoot       string
 		containerdSock string
+		lxcfsRoot      string
 		policyFile     string
 		daemonSock     string
 	)
@@ -105,6 +106,7 @@ func run(argv0 string, args []string) int {
 	fsFlags.StringVar(&runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for per-Pod sockets and staged mounts.")
 	fsFlags.StringVar(&dataRoot, "data-root", nri.DefaultDataRoot, "Host directory for per-Pod dockerd data-root.")
 	fsFlags.StringVar(&containerdSock, "containerd-sock", nri.DefaultContainerdSock, "Host containerd gRPC socket.")
+	fsFlags.StringVar(&lxcfsRoot, "lxcfs-root", nri.DefaultLXCFSRoot, "Host LXCFS FUSE mountpoint auto-injected when active (\"-\" to disable).")
 	fsFlags.StringVar(&policyFile, "policy-file", "", "Path to policy.json (--spawn-daemon mode).")
 	fsFlags.StringVar(&daemonSock, "daemon-sock", "", "Path to daemon.sock (--spawn-daemon mode).")
 
@@ -125,7 +127,7 @@ func run(argv0 string, args []string) int {
 		}
 		return 0
 	}
-	return runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, runtimeRoot, dataRoot, containerdSock)
+	return runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, runtimeRoot, dataRoot, containerdSock, lxcfsRoot)
 }
 
 func runHealthCheck(socketPath, readyFile string) int {
@@ -145,7 +147,7 @@ func runHealthCheck(socketPath, readyFile string) int {
 	return 0
 }
 
-func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, runtimeRoot, dataRoot, containerdSock string) int {
+func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, runtimeRoot, dataRoot, containerdSock, lxcfsRoot string) int {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 
 	if err := installHostBundle(bundleSrc, optDir); err != nil {
@@ -160,7 +162,6 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 		log.Printf("Failed to prepare shared data root %s: %v", dataRoot, err)
 		return 1
 	}
-	nri.CleanupLegacyHostDirs()
 	log.Printf("Installed docker-nri bundle optDir=%s runtimeRoot=%s version=%s", optDir, runtimeRoot, version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -172,6 +173,7 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 		RuntimeRoot:    runtimeRoot,
 		DataRoot:       dataRoot,
 		ContainerdSock: containerdSock,
+		LXCFSRoot:      lxcfsRoot,
 		SelfBin:        filepath.Join(optDir, "bin", "docker-nri"),
 		Logf:           log.Printf,
 	}

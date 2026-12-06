@@ -20,6 +20,9 @@ runtimeRoot: /run/docker-nri
 # Host directory for per-Pod dockerd data-root (and persistent PVC mountpoints).
 dataRoot: /var/lib/docker-nri
 
+# Optional host LXCFS FUSE mountpoint auto-injected read-only when active ("-" to disable).
+lxcfsPath: /var/lib/lxcfs
+
 pluginName: docker-nri
 # Runs after 10-overlay-nri so injected guest mounts and stripped data mounts
 # compose cleanly with persistent container rootfs OverlayFS.

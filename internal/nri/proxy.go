@@ -80,10 +80,13 @@ type PodProxy struct {
 	StageBindFn   StageBindFunc
 	UnmountBindFn func(stagePath string) error
 	MeasureFn     func(policy Policy) int64
+	StatfsFn      func(dataDir string) (used, limit, avail int64, ok bool)
 
-	// Cached storage usage (2s TTL, invalidated on write endpoints).
-	usageCachedAt time.Time
-	usageBytes    int64
+	// Cached storage usage (non-blocking async refresh after initial sample).
+	usageKnown      bool
+	usageRefreshing bool
+	usageCachedAt   time.Time
+	usageBytes      int64
 
 	// Staged bind reference tracking.
 	stagedPaths      map[string]string   // bindKey -> stagedHostPath
@@ -115,8 +118,9 @@ func NewPodProxy(policy Policy, guestSock, daemonSock string) *PodProxy {
 		readyCh:        make(chan struct{}),
 		closedCh:       make(chan struct{}),
 		readyTimeout:   35 * time.Second,
-		StageBindFn:    StageContainerBind,
-		UnmountBindFn:  UnmountStagedBind,
+		StageBindFn:      StageContainerBind,
+		UnmountBindFn:    UnmountStagedBind,
+		StatfsFn:         StatfsVolumeBytes,
 		stagedPaths:      map[string]string{},
 		pendingCounts:    map[string]int{},
 		containerBinds:   map[string][]string{},
@@ -259,7 +263,7 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				used/(1<<20), limit/(1<<20)))
 			return
 		}
-		defer p.invalidateUsageCache()
+		defer p.triggerAsyncQuotaRefresh()
 	}
 
 	if r.Method == http.MethodGet && normPath == "/info" {
@@ -285,6 +289,7 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.reverseProxy.ServeHTTP(w, r)
 
 	if isContainerRemovalEndpoint(r.Method, normPath) {
+		p.triggerAsyncQuotaRefresh()
 		go p.reconcileStagedBinds()
 	}
 }
@@ -364,27 +369,37 @@ func isContainerUpdateEndpoint(method, normPath string) bool {
 }
 
 func (p *PodProxy) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://docker"+r.URL.RequestURI(), nil)
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://docker"+r.URL.RequestURI(), nil)
 	if err != nil {
 		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri info request: %v", err))
 		return
 	}
-	resp, err := p.daemonClient.Do(req)
+	for k, vals := range r.Header {
+		for _, v := range vals {
+			upReq.Header.Add(k, v)
+		}
+	}
+	resp, err := p.daemonClient.Do(upReq)
 	if err != nil {
 		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri upstream error: %v", err))
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil || resp.StatusCode != http.StatusOK {
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(body)
 		return
 	}
 
 	var info map[string]any
-	if json.Unmarshal(body, &info) != nil {
+	if json.Unmarshal(body, &info) != nil || info == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
@@ -415,12 +430,34 @@ func (p *PodProxy) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		info["Warnings"] = cleanWarns
 	}
 
+	qs := p.RefreshQuotaSync()
+	var driverStatus []any
+	if existing, ok := info["DriverStatus"].([]any); ok {
+		driverStatus = existing
+	}
+	driverStatus = append(driverStatus,
+		[]string{"Quota Mode", qs.Mode},
+		[]string{"Quota Used", formatBytesIEC(qs.UsedBytes)},
+	)
+	if qs.LimitBytes > 0 {
+		driverStatus = append(driverStatus,
+			[]string{"Quota Limit", formatBytesIEC(qs.LimitBytes)},
+			[]string{"Quota Available", formatBytesIEC(qs.AvailableBytes)},
+		)
+	}
+	info["DriverStatus"] = driverStatus
+
 	out, err := json.Marshal(info)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
-		return
+		out = body
+	}
+	for k, vals := range resp.Header {
+		if strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
@@ -531,6 +568,7 @@ func (p *PodProxy) checkQuotaExceeded() (bool, int64, int64) {
 	p.mu.Lock()
 	pol := p.policy
 	measureFn := p.MeasureFn
+	known := p.usageKnown
 	cachedAt := p.usageCachedAt
 	cachedBytes := p.usageBytes
 	p.mu.Unlock()
@@ -538,21 +576,133 @@ func (p *PodProxy) checkQuotaExceeded() (bool, int64, int64) {
 	if pol.StorageLimitBytes <= 0 || measureFn == nil {
 		return false, 0, pol.StorageLimitBytes
 	}
-	now := time.Now()
-	if now.Sub(cachedAt) > 2*time.Second {
-		cachedBytes = measureFn(pol)
-		p.mu.Lock()
-		p.usageBytes = cachedBytes
-		p.usageCachedAt = now
-		p.mu.Unlock()
+	if !known {
+		qs := p.RefreshQuotaSync()
+		return qs.UsedBytes >= pol.StorageLimitBytes, qs.UsedBytes, pol.StorageLimitBytes
+	}
+	if time.Since(cachedAt) > 2*time.Second {
+		p.triggerAsyncQuotaRefresh()
 	}
 	return cachedBytes >= pol.StorageLimitBytes, cachedBytes, pol.StorageLimitBytes
 }
 
 func (p *PodProxy) invalidateUsageCache() {
 	p.mu.Lock()
+	p.usageKnown = false
 	p.usageCachedAt = time.Time{}
 	p.mu.Unlock()
+}
+
+// RefreshQuotaSync computes current Pod storage quota metrics synchronously and
+// atomically writes <GuestDir>/quota.json when GuestDir is configured.
+func (p *PodProxy) RefreshQuotaSync() QuotaStatus {
+	p.mu.Lock()
+	pol := p.policy
+	measureFn := p.MeasureFn
+	statfsFn := p.StatfsFn
+	p.mu.Unlock()
+
+	qs := computeQuotaStatus(pol, measureFn, statfsFn)
+	now := time.Now()
+	p.mu.Lock()
+	p.usageBytes = qs.UsedBytes
+	p.usageCachedAt = now
+	p.usageKnown = true
+	p.mu.Unlock()
+
+	writeQuotaFile(pol.GuestDir, qs)
+	return qs
+}
+
+func (p *PodProxy) triggerAsyncQuotaRefresh() {
+	p.mu.Lock()
+	select {
+	case <-p.closedCh:
+		p.mu.Unlock()
+		return
+	default:
+	}
+	if p.usageRefreshing {
+		p.mu.Unlock()
+		return
+	}
+	p.usageRefreshing = true
+	p.mu.Unlock()
+
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			p.usageRefreshing = false
+			p.mu.Unlock()
+		}()
+		p.RefreshQuotaSync()
+	}()
+}
+
+func computeQuotaStatus(
+	pol Policy,
+	measureFn func(Policy) int64,
+	statfsFn func(string) (int64, int64, int64, bool),
+) QuotaStatus {
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	if pol.PersistentData {
+		qs := QuotaStatus{Mode: "persistent", UpdatedAt: nowStr}
+		if statfsFn != nil {
+			if used, limit, avail, ok := statfsFn(pol.DataDir); ok {
+				qs.UsedBytes = used
+				qs.LimitBytes = limit
+				qs.AvailableBytes = avail
+			}
+		}
+		return qs
+	}
+	var used int64
+	if measureFn != nil {
+		used = max(measureFn(pol), 0)
+	}
+	var avail int64
+	if pol.StorageLimitBytes > 0 {
+		avail = max(pol.StorageLimitBytes-used, 0)
+	}
+	return QuotaStatus{
+		Mode:           "ephemeral",
+		UsedBytes:      used,
+		LimitBytes:     pol.StorageLimitBytes,
+		AvailableBytes: avail,
+		UpdatedAt:      nowStr,
+	}
+}
+
+func writeQuotaFile(guestDir string, qs QuotaStatus) {
+	if guestDir == "" {
+		return
+	}
+	raw, err := json.MarshalIndent(qs, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = writeFileAtomic(filepath.Join(guestDir, QuotaFilename), append(raw, '\n'), 0o644)
+}
+
+func formatBytesIEC(b int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+		tib = 1024 * gib
+	)
+	switch {
+	case b >= tib:
+		return fmt.Sprintf("%.2f TiB", float64(b)/float64(tib))
+	case b >= gib:
+		return fmt.Sprintf("%.2f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.2f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.2f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }
 
 func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
@@ -686,6 +836,10 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 	setCI(hc, "Runtime", "docker-nri-runc")
 	sanitizeCapAdd(hc)
 
+	if err := rewritePIDMode(pol, payload, hc); err != nil {
+		return nil, nil, http.StatusBadRequest, err
+	}
+
 	var stagedKeys []string
 	stageOne := func(rawSrc string) (string, error) {
 		key, hostPath, err := p.acquireStagedBind(pol, rawSrc)
@@ -796,6 +950,58 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 		delete(hc, "Binds")
 	}
 	return payload, stagedKeys, http.StatusOK, nil
+}
+
+func rewritePIDMode(pol Policy, payload, hc map[string]any) error {
+	rawMode, _ := hc["PidMode"].(string)
+	mode := strings.TrimSpace(rawMode)
+	switch {
+	case strings.EqualFold(mode, "private"):
+		// Explicit escape hatch (`docker run --pid=private`) for workloads
+		// requiring an isolated PID 1 namespace.
+		delete(hc, "PidMode")
+		return nil
+	case mode == "":
+		if pol.IsolatePID {
+			delete(hc, "PidMode")
+			return nil
+		}
+		hc["PidMode"] = "host"
+		injectDefaultEnvIfUnset(payload, "TINI_SUBREAPER", "true")
+		return nil
+	case strings.EqualFold(mode, "host"):
+		hc["PidMode"] = "host"
+		injectDefaultEnvIfUnset(payload, "TINI_SUBREAPER", "true")
+		return nil
+	case strings.HasPrefix(mode, "container:"):
+		target := strings.TrimSpace(strings.TrimPrefix(mode, "container:"))
+		if target == "" {
+			return errors.New("docker-nri: empty container reference in PidMode")
+		}
+		hc["PidMode"] = "container:" + target
+		return nil
+	default:
+		return fmt.Errorf("docker-nri: unsupported PidMode %q", rawMode)
+	}
+}
+
+func injectDefaultEnvIfUnset(payload map[string]any, key, val string) {
+	prefix := key + "="
+	var envList []any
+	if existing, ok := payload["Env"].([]any); ok {
+		envList = existing
+	} else if existingStr, ok := payload["Env"].([]string); ok {
+		for _, s := range existingStr {
+			envList = append(envList, s)
+		}
+	}
+	for _, item := range envList {
+		if s, ok := item.(string); ok && strings.HasPrefix(s, prefix) {
+			return
+		}
+	}
+	envList = append(envList, prefix+val)
+	payload["Env"] = envList
 }
 
 func sanitizeCapAdd(hc map[string]any) {

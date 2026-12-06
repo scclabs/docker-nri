@@ -48,8 +48,23 @@ func TestParseContainerConfigAndByteQuantity(t *testing.T) {
 	if err != nil || cfg == nil {
 		t.Fatalf("ParseContainerConfig() = (%v, %v), want valid config", cfg, err)
 	}
-	if cfg.MountPath != "/run/devbox-docker" || cfg.StorageLimitBytes != 60*(1<<30) {
+	if cfg.MountPath != "/run/devbox-docker" || cfg.StorageLimitBytes != 60*(1<<30) || cfg.IsolatePID {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+
+	isoCfg, err := ParseContainerConfig(map[string]string{
+		"docker.nri.scclabs.dev/mount.devbox":    "/run/devbox-docker",
+		"docker.nri.scclabs.dev/pid-mode.devbox": "isolated",
+	}, "devbox")
+	if err != nil || isoCfg == nil || !isoCfg.IsolatePID {
+		t.Fatalf("ParseContainerConfig(pid-mode=isolated) = (%+v, %v), want IsolatePID=true", isoCfg, err)
+	}
+
+	if _, err := ParseContainerConfig(map[string]string{
+		"docker.nri.scclabs.dev/mount.devbox":    "/run/devbox-docker",
+		"docker.nri.scclabs.dev/pid-mode.devbox": "invalid-mode",
+	}, "devbox"); err == nil {
+		t.Fatal("expected invalid pid-mode to be rejected")
 	}
 
 	for _, badMount := range []string{"relative/path", "/usr", "/etc", "/run/devbox-docker/", "/run/../etc"} {
@@ -283,6 +298,21 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 	if gotHC["Runtime"] != "docker-nri-runc" {
 		t.Fatalf("Runtime = %v, want docker-nri-runc", gotHC["Runtime"])
 	}
+	if gotHC["PidMode"] != "host" {
+		t.Fatalf("default PidMode = %v, want host (Pod-scoped shared PIDNS)", gotHC["PidMode"])
+	}
+	mu.Lock()
+	gotEnv, _ := lastCreateBody["Env"].([]any)
+	mu.Unlock()
+	hasTiniSubreaper := false
+	for _, e := range gotEnv {
+		if s, _ := e.(string); s == "TINI_SUBREAPER=true" {
+			hasTiniSubreaper = true
+		}
+	}
+	if !hasTiniSubreaper {
+		t.Fatalf("expected TINI_SUBREAPER=true in Env, got %v", gotEnv)
+	}
 	caps, _ := gotHC["CapAdd"].([]any)
 	if len(caps) != 1 || caps[0] != "CHOWN" {
 		t.Fatalf("CapAdd = %v, want [CHOWN]", caps)
@@ -469,8 +499,9 @@ func TestPersistentDataMountStripsVolumeAndPreservesDataAcrossStop(t *testing.T)
 	if boundSrc != kubeletPVCMount || boundDst != filepath.Join(shortDir, "data", wantKey) {
 		t.Fatalf("BindDataDisk = (%q -> %q), want (%q -> %q)", boundSrc, boundDst, kubeletPVCMount, filepath.Join(shortDir, "data", wantKey))
 	}
-	// Verify /mnt/.devbox-docker was stripped from container mount table!
+	// Verify /mnt/.devbox-docker was stripped and /run/devbox-docker/storage was added ro!
 	removedDataMount := false
+	addedStorageStatfs := false
 	for _, m := range adj.Mounts {
 		if dst, marked := m.IsMarkedForRemoval(); marked && dst == "/mnt/.devbox-docker" {
 			removedDataMount = true
@@ -479,9 +510,15 @@ func TestPersistentDataMountStripsVolumeAndPreservesDataAcrossStop(t *testing.T)
 		if m.Destination == "/mnt/.devbox-docker" {
 			t.Fatalf("raw /mnt/.devbox-docker must not be added: %+v", m)
 		}
+		if m.Destination == "/run/devbox-docker/storage" && m.Source == filepath.Join(boundDst, ".statfs") {
+			addedStorageStatfs = true
+		}
 	}
 	if !removedDataMount {
 		t.Fatalf("expected /mnt/.devbox-docker marked for removal in %+v", adj.Mounts)
+	}
+	if !addedStorageStatfs {
+		t.Fatalf("expected /run/devbox-docker/storage -> .statfs mount in %+v", adj.Mounts)
 	}
 
 	// Simulate an image layer file stored inside DataDir on the persistent PVC,
@@ -788,5 +825,291 @@ func TestSecurityRound2ProxyHardening(t *testing.T) {
 	mu.Unlock()
 	if gotOom != 0 || gotShm != (32<<30) || gotHard != 65535 {
 		t.Fatalf("clamped create knobs = (oom=%d, shm=%d, nofile=%d), want (0, 32Gi, 65535)", gotOom, gotShm, gotHard)
+	}
+}
+
+func TestPodProxyPIDPrivateEscapeAndSystemInfoQuota(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-info-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	daemonSock := filepath.Join(shortDir, "d.sock")
+	guestDir := filepath.Join(shortDir, "guest")
+	if err := os.MkdirAll(guestDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guestSock := filepath.Join(guestDir, "docker.sock")
+
+	var (
+		mu             sync.Mutex
+		lastCreateBody map[string]any
+	)
+	daemonLn, err := net.Listen("unix", daemonSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = daemonLn.Close() })
+
+	daemonMux := http.NewServeMux()
+	daemonMux.HandleFunc("/_ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	})
+	daemonMux.HandleFunc("/v1.47/info", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ID":"pod-docker","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]]}`))
+	})
+	daemonMux.HandleFunc("/v1.47/containers/create", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		mu.Lock()
+		lastCreateBody = m
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Id":"cid-priv","Warnings":[]}`))
+	})
+	daemonSrv := &http.Server{Handler: daemonMux}
+	go func() { _ = daemonSrv.Serve(daemonLn) }()
+	t.Cleanup(func() { _ = daemonSrv.Close() })
+
+	pol := Policy{
+		PodKey:            "pod-q1",
+		DevboxPID:         2345,
+		MountPath:         "/run/devbox-docker",
+		StorageLimitBytes: 50 << 30, // 50 GiB
+		GuestDir:          guestDir,
+		PrivateDir:        filepath.Join(shortDir, "priv"),
+		BindsDir:          filepath.Join(shortDir, "priv", "binds"),
+		DataDir:           filepath.Join(shortDir, "data"),
+	}
+	proxy := NewPodProxy(pol, guestSock, daemonSock)
+	proxy.MeasureFn = func(Policy) int64 { return 12 << 30 } // 12 GiB
+	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.CloseListener)
+	go proxy.WaitUntilDaemonReady()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", guestSock)
+			},
+		},
+		Timeout: 5 * time.Second,
+	}
+
+	privResp, err := client.Post(
+		"http://docker/v1.47/containers/create",
+		"application/json",
+		strings.NewReader(`{"Image":"alpine","HostConfig":{"PidMode":"private"}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = privResp.Body.Close()
+	if privResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /containers/create (--pid=private) = %d, want 201", privResp.StatusCode)
+	}
+	mu.Lock()
+	privHC, _ := lastCreateBody["HostConfig"].(map[string]any)
+	mu.Unlock()
+	if pm, exists := privHC["PidMode"]; exists && pm != "" {
+		t.Fatalf("expected PidMode removed for --pid=private, got %v", pm)
+	}
+
+	infoResp, err := client.Get("http://docker/v1.47/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoBytes, _ := io.ReadAll(infoResp.Body)
+	_ = infoResp.Body.Close()
+	if !strings.Contains(string(infoBytes), "Quota Limit") || !strings.Contains(string(infoBytes), "50.00 GiB") {
+		t.Fatalf("GET /info missing enriched Quota Limit: %s", string(infoBytes))
+	}
+
+	rawQuota, err := os.ReadFile(filepath.Join(guestDir, QuotaFilename))
+	if err != nil {
+		t.Fatalf("missing guest quota.json: %v", err)
+	}
+	var qs QuotaStatus
+	if err := json.Unmarshal(rawQuota, &qs); err != nil {
+		t.Fatalf("invalid quota.json: %v", err)
+	}
+	if qs.Mode != "ephemeral" || qs.UsedBytes != 12<<30 || qs.LimitBytes != 50<<30 || qs.AvailableBytes != 38<<30 {
+		t.Fatalf("unexpected quota.json: %+v", qs)
+	}
+}
+
+func TestCgroupFastProcResolutionAndPodLimitConvergence(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	cgRoot := filepath.Join(dir, "cgroup")
+
+	podRel := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod99.slice"
+	ctrRel := podRel + "/cri-containerd-devbox.scope"
+	podDir := filepath.Join(cgRoot, strings.TrimPrefix(podRel, "/"))
+	ctrDir := filepath.Join(cgRoot, strings.TrimPrefix(ctrRel, "/"))
+	if err := os.MkdirAll(ctrDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(procRoot, "777"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "777", "cgroup"), []byte("0::"+ctrRel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPod, gotCtr, err := ResolvePodCgroupsWithProc(777, procRoot, cgRoot)
+	if err != nil {
+		t.Fatalf("ResolvePodCgroupsWithProc() error = %v", err)
+	}
+	if gotPod != podRel || gotCtr != ctrRel {
+		t.Fatalf("got (%q, %q), want (%q, %q)", gotPod, gotCtr, podRel, ctrRel)
+	}
+
+	_ = os.WriteFile(filepath.Join(podDir, "memory.max"), []byte("max\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(podDir, "cpu.max"), []byte("max 100000\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ctrDir, "memory.max"), []byte("8589934592\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ctrDir, "cpu.max"), []byte("400000 100000\n"), 0o644)
+
+	if _, err := PreparePodCgroups(cgRoot, gotPod, gotCtr); err != nil {
+		t.Fatalf("PreparePodCgroups() error = %v", err)
+	}
+	podMem, _ := os.ReadFile(filepath.Join(podDir, "memory.max"))
+	podCPU, _ := os.ReadFile(filepath.Join(podDir, "cpu.max"))
+	if strings.TrimSpace(string(podMem)) != "8589934592" {
+		t.Fatalf("expected Burstable memory.max converged onto podDir, got %q", string(podMem))
+	}
+	if strings.TrimSpace(string(podCPU)) != "400000 100000" {
+		t.Fatalf("expected Burstable cpu.max converged onto podDir, got %q", string(podCPU))
+	}
+}
+
+func TestMeasurePodStorageBytesDeduplicatesHardlinksAndSparseFiles(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	realFile := filepath.Join(dataDir, "layer.bin")
+	payload := bytes.Repeat([]byte("A"), 64*1024)
+	if err := os.WriteFile(realFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	singleBytes := MeasurePodStorageBytes("", "", "pod-x", dataDir)
+	if singleBytes <= 0 {
+		t.Fatalf("expected positive allocated bytes, got %d", singleBytes)
+	}
+
+	if err := os.Link(realFile, filepath.Join(dataDir, "layer-hardlink.bin")); err != nil {
+		t.Fatal(err)
+	}
+	afterHardlink := MeasurePodStorageBytes("", "", "pod-x", dataDir)
+	if afterHardlink != singleBytes {
+		t.Fatalf("hardlink double-counted: got %d, want %d", afterHardlink, singleBytes)
+	}
+
+	sparseFile, err := os.Create(filepath.Join(dataDir, "sparse.img"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sparseFile.Truncate(200 << 20); err != nil {
+		_ = sparseFile.Close()
+		t.Fatal(err)
+	}
+	_ = sparseFile.Close()
+	afterSparse := MeasurePodStorageBytes("", "", "pod-x", dataDir)
+	if afterSparse >= 50<<20 {
+		t.Fatalf("sparse file apparent size counted instead of allocated blocks: got %d", afterSparse)
+	}
+}
+
+func TestNRIPluginLXCFSInjectionAndEarlyCgroupMount(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-lxcfs-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	procRoot := filepath.Join(shortDir, "proc")
+	cgRoot := filepath.Join(shortDir, "cgroup")
+	hostRoot := filepath.Join(shortDir, "hostroot")
+	podCg := "/kubepods.slice/pod-lxcfs.slice"
+	pauseCg := podCg + "/pause.scope"
+	if err := os.MkdirAll(filepath.Join(cgRoot, strings.TrimPrefix(pauseCg, "/")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(procRoot, "321"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(procRoot, "321", "cgroup"), []byte("0::"+pauseCg+"\n"), 0o644)
+
+	lxcfsProc := filepath.Join(hostRoot, "var", "lib", "lxcfs", "proc")
+	if err := os.MkdirAll(lxcfsProc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"meminfo", "cpuinfo", "stat", "uptime"} {
+		_ = os.WriteFile(filepath.Join(lxcfsProc, f), []byte("virtualized\n"), 0o444)
+	}
+	mountInfoFile := filepath.Join(shortDir, "mountinfo")
+	_ = os.WriteFile(mountInfoFile, []byte("99 1 0:55 / /var/lib/lxcfs rw,nosuid,nodev,relatime shared:40 - fuse.lxcfs lxcfs rw\n"), 0o644)
+
+	p := &Plugin{
+		HostOptDir:     filepath.Join(shortDir, "opt"),
+		RuntimeRoot:    filepath.Join(shortDir, "run"),
+		DataRoot:       filepath.Join(shortDir, "data"),
+		CgroupRoot:     cgRoot,
+		ProcRoot:       procRoot,
+		HostRoot:       hostRoot,
+		HostMountInfo:  mountInfoFile,
+		LXCFSRoot:      DefaultLXCFSRoot,
+		PrepareGuestFn: func(_, _ string) error { return nil },
+	}
+	t.Cleanup(p.CloseListenersGracefully)
+
+	pod := &api.PodSandbox{
+		Id:        "sbx-lxcfs",
+		Uid:       "bbbb1111-2222-3333-4444-555555555555",
+		Namespace: "default",
+		Name:      "devbox-lxcfs",
+		Pid:       321,
+		Annotations: map[string]string{
+			"docker.nri.scclabs.dev/mount.devbox": "/run/devbox-docker",
+		},
+	}
+	ctr := &api.Container{
+		Id:   "ctr-l1",
+		Name: "devbox",
+		Mounts: []*api.Mount{
+			{Destination: "/proc/uptime", Source: "/var/lib/lxcfs/proc/uptime", Type: "bind"},
+		},
+	}
+
+	adj, _, err := p.CreateContainer(context.Background(), pod, ctr)
+	if err != nil {
+		t.Fatalf("CreateContainer() error = %v", err)
+	}
+
+	gotDsts := map[string]string{}
+	for _, m := range adj.Mounts {
+		gotDsts[m.Destination] = m.Source
+	}
+	wantCgHost := filepath.Join(cgRoot, strings.TrimPrefix(podCg, "/"))
+	if gotDsts["/run/devbox-docker/cgroup"] != wantCgHost {
+		t.Fatalf("missing /run/devbox-docker/cgroup -> %q in %+v", wantCgHost, gotDsts)
+	}
+	for _, wantProc := range []string{"/proc/meminfo", "/proc/cpuinfo", "/proc/stat"} {
+		if gotDsts[wantProc] != "/var/lib/lxcfs"+wantProc {
+			t.Fatalf("missing LXCFS mount for %s in %+v", wantProc, gotDsts)
+		}
+	}
+	if _, dup := gotDsts["/proc/uptime"]; dup {
+		t.Fatal("should not duplicate already-mounted /proc/uptime")
 	}
 }
