@@ -216,6 +216,19 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			continue
 		}
 
+		if st.Policy.DevboxPID > 1 && ProcessAlive(st.Policy.DevboxPID) {
+			if st.Policy.PodCgroup != "" {
+				_, _ = PreparePodCgroups(p.cgroupRoot(), st.Policy.PodCgroup, st.Policy.ContainerCgroup)
+				memB, cpuQ, cpuPer, pidsM := ReadEffectivePodLimits(p.cgroupRoot(), st.Policy.PodCgroup, st.Policy.ContainerCgroup)
+				st.Policy.MemoryLimitBytes = memB
+				st.Policy.CPUQuota = cpuQ
+				st.Policy.CPUPeriod = cpuPer
+				st.Policy.PidsLimit = pidsM
+			}
+			EnforceGuestReadOnlyInContainerNS(st.Policy.DevboxPID, st.Policy.MountPath)
+			_ = writeStateFiles(st.Policy.PrivateDir, st)
+		}
+
 		proxy := p.newConfiguredProxy(st.Policy, st.GuestSock, st.DaemonSock)
 		if err := proxy.ListenAndServeGuestSocket(); err != nil {
 			p.logf("Failed to rebind guest socket for pod=%s: %v", st.Policy.PodKey, err)
@@ -387,7 +400,19 @@ func (p *Plugin) CreateContainer(
 		Destination: cfg.MountPath,
 		Type:        "bind",
 		Source:      guestDir,
-		Options:     []string{"rbind", "rw", "nosuid", "nodev"},
+		Options:     []string{"bind", "rw", "nosuid", "nodev", "noexec"},
+	})
+	adjust.AddMount(&api.Mount{
+		Destination: path.Join(cfg.MountPath, "bin"),
+		Type:        "bind",
+		Source:      filepath.Join(p.hostOptDir(), "client", "bin"),
+		Options:     []string{"bind", "ro", "nosuid", "nodev"},
+	})
+	adjust.AddMount(&api.Mount{
+		Destination: path.Join(cfg.MountPath, "cli-plugins"),
+		Type:        "bind",
+		Source:      filepath.Join(p.hostOptDir(), "client", "cli-plugins"),
+		Options:     []string{"bind", "ro", "nosuid", "nodev"},
 	})
 
 	binPath := path.Join(cfg.MountPath, "bin")
@@ -543,6 +568,11 @@ func (p *Plugin) spawnForEntry(entry *podEntry) {
 
 	pol.PodCgroup = podCg
 	pol.ContainerCgroup = ctrCg
+	memB, cpuQ, cpuPer, pidsM := ReadEffectivePodLimits(p.cgroupRoot(), podCg, ctrCg)
+	pol.MemoryLimitBytes = memB
+	pol.CPUQuota = cpuQ
+	pol.CPUPeriod = cpuPer
+	pol.PidsLimit = pidsM
 	pol.GPUDevices = gpus
 	pol.DriverMounts = driverMounts
 

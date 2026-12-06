@@ -117,9 +117,10 @@ func PreparePodCgroups(cgroupRoot, podCgroup, containerCgroup string) (string, e
 	enableSubtreeControllers(podDir)
 	enableSubtreeControllers(dockerDir)
 
-	// When a Burstable Pod slice has "max" on the slice level, mirror the main
-	// DevBox container's limits onto <podCgroup>/docker so inner containers
-	// cannot exceed the DevBox limit and starve the node.
+	// When a Burstable Pod slice has "max" on the slice level, write the main
+	// DevBox container's limits onto BOTH <podCgroup> (so DevBox + dockerd + all
+	// inner containers share a single 1x Pod budget rather than 2x) and
+	// <podCgroup>/docker as fallback.
 	for _, limitFile := range []string{"memory.max", "cpu.max", "pids.max"} {
 		podVal, _ := os.ReadFile(filepath.Join(podDir, limitFile))
 		trimmedPod := strings.TrimSpace(string(podVal))
@@ -127,10 +128,17 @@ func PreparePodCgroups(cgroupRoot, podCgroup, containerCgroup string) (string, e
 			if ctrVal, err := os.ReadFile(filepath.Join(ctrDir, limitFile)); err == nil {
 				trimmedCtr := strings.TrimSpace(string(ctrVal))
 				if trimmedCtr != "" && trimmedCtr != "max" && !strings.HasPrefix(trimmedCtr, "max ") {
+					_ = os.WriteFile(filepath.Join(podDir, limitFile), []byte(trimmedCtr+"\n"), 0o644)
 					_ = os.WriteFile(filepath.Join(dockerDir, limitFile), []byte(trimmedCtr+"\n"), 0o644)
 				}
 			}
 		}
+	}
+	// Ensure <podCgroup>/docker always enforces a finite pids.max ceiling even if
+	// kubelet left pids unlimited on the container scope.
+	const maxDockerSubtreePids = DefaultInnerPidsLimit * 4
+	if curPids := readPositiveInt64File(filepath.Join(dockerDir, "pids.max")); curPids <= 0 || curPids > maxDockerSubtreePids {
+		_ = os.WriteFile(filepath.Join(dockerDir, "pids.max"), []byte(strconv.FormatInt(maxDockerSubtreePids, 10)+"\n"), 0o644)
 	}
 	return daemonDir, nil
 }

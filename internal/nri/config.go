@@ -21,7 +21,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -58,6 +60,10 @@ const (
 	// PersistedBindsFilename stores active bindKey -> canonicalContainerPath
 	// inside DataDir so persistent containers recover -v mounts across Pod restarts.
 	PersistedBindsFilename = ".docker-nri-binds.json"
+
+	// DefaultInnerPidsLimit bounds per-container tasks when --pids-limit is unset,
+	// preventing inner fork bombs from starving the Pod or node PID space.
+	DefaultInnerPidsLimit int64 = 8192
 )
 
 var validPodKeyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
@@ -264,6 +270,10 @@ type Policy struct {
 	DataMountPath     string        `json:"dataMountPath,omitempty"`
 	PersistentData    bool          `json:"persistentData,omitempty"`
 	StorageLimitBytes int64         `json:"storageLimitBytes"`
+	MemoryLimitBytes  int64         `json:"memoryLimitBytes,omitempty"`
+	CPUQuota          int64         `json:"cpuQuota,omitempty"`
+	CPUPeriod         uint64        `json:"cpuPeriod,omitempty"`
+	PidsLimit         int64         `json:"pidsLimit,omitempty"`
 	PrivateDir        string        `json:"privateDir"`
 	BindsDir          string        `json:"bindsDir"`
 	DataDir           string        `json:"dataDir"`
@@ -278,4 +288,97 @@ type PodState struct {
 	DockerdPID int    `json:"dockerdPid"`
 	DaemonSock string `json:"daemonSock"`
 	GuestSock  string `json:"guestSock"`
+}
+
+// ReadEffectivePodLimits inspects both the Pod slice cgroup and the DevBox
+// container cgroup under cgroupRoot, returning the tightest positive memory,
+// CPU quota/period, and PIDs limits across the two levels.
+func ReadEffectivePodLimits(cgroupRoot, podCgroup, containerCgroup string) (memBytes int64, cpuQuota int64, cpuPeriod uint64, pidsMax int64) {
+	if cgroupRoot == "" {
+		cgroupRoot = "/sys/fs/cgroup"
+	}
+	var dirs []string
+	if strings.TrimSpace(podCgroup) != "" && podCgroup != "/" {
+		dirs = append(dirs, filepath.Join(cgroupRoot, strings.TrimPrefix(podCgroup, "/")))
+	}
+	if strings.TrimSpace(containerCgroup) != "" && containerCgroup != "/" {
+		dirs = append(dirs, filepath.Join(cgroupRoot, strings.TrimPrefix(containerCgroup, "/")))
+	}
+	for _, dir := range dirs {
+		if m := readPositiveInt64File(filepath.Join(dir, "memory.max")); m > 0 && (memBytes == 0 || m < memBytes) {
+			memBytes = m
+		}
+		if p := readPositiveInt64File(filepath.Join(dir, "pids.max")); p > 0 && (pidsMax == 0 || p < pidsMax) {
+			pidsMax = p
+		}
+		if q, per := readCPUMaxFile(filepath.Join(dir, "cpu.max")); q > 0 && per > 0 {
+			if cpuQuota == 0 || cpuPeriod == 0 || float64(q)/float64(per) < float64(cpuQuota)/float64(cpuPeriod) {
+				cpuQuota = q
+				cpuPeriod = per
+			}
+		}
+	}
+	return memBytes, cpuQuota, cpuPeriod, pidsMax
+}
+
+func readPositiveInt64File(p string) int64 {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return 0
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "max" {
+		return 0
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func readCPUMaxFile(p string) (int64, uint64) {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return 0, 0
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 || fields[0] == "max" {
+		return 0, 0
+	}
+	quota, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || quota <= 0 {
+		return 0, 0
+	}
+	period := uint64(100000)
+	if len(fields) >= 2 {
+		if per, pErr := strconv.ParseUint(fields[1], 10, 64); pErr == nil && per > 0 {
+			period = per
+		}
+	}
+	return quota, period
+}
+
+// ReadProcessCapBnd parses CapBnd from <procRoot>/<pid>/status as a 64-bit mask.
+func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if after, ok := strings.CutPrefix(line, "CapBnd:"); ok {
+			hexStr := strings.TrimSpace(after)
+			mask, pErr := strconv.ParseUint(hexStr, 16, 64)
+			if pErr == nil {
+				return mask, true
+			}
+		}
+	}
+	return 0, false
 }

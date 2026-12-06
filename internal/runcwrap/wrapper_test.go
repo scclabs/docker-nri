@@ -17,6 +17,7 @@ limitations under the License.
 package runcwrap
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -279,5 +280,90 @@ func TestSanitizeMountsRedirectsHostShmToPodShm(t *testing.T) {
 	}
 	if spec2.Mounts[0].Type != "bind" || spec2.Mounts[0].Source != podShm {
 		t.Fatalf("expected bind source %q, got %+v", podShm, spec2.Mounts[0])
+	}
+}
+
+func TestSecurityRuncWrapClampsLimitsCapsAndBlocksVolumeSubmounts(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an outer Pod that dropped SETUID/SETGID and only kept CHOWN + DAC_OVERRIDE (0x3).
+	if err := os.WriteFile(filepath.Join(fakeProc, "5678", "status"), []byte("CapBnd:\t0000000000000003\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := filepath.Join(dir, "data", "p-1")
+	cleanVolData := filepath.Join(dataDir, "volumes", "clean", "_data")
+	if err := os.MkdirAll(cleanVolData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := nri.Policy{
+		PodKey:           "p-1",
+		DevboxPID:        5678,
+		PodCgroup:        "/kubepods.slice/kubepods-pod1.slice",
+		DataDir:          dataDir,
+		MemoryLimitBytes: 4 << 30, // 4 GiB
+		CPUQuota:         200000,  // 2 cores
+		CPUPeriod:        100000,
+		PidsLimit:        4096,
+	}
+
+	spec := &specs.Spec{
+		Process: &specs.Process{
+			Capabilities: &specs.LinuxCapabilities{
+				Bounding:  []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_AUDIT_WRITE", "CAP_SETUID"},
+				Effective: []string{"CAP_CHOWN", "CAP_SETFCAP", "CAP_SETUID"},
+				Permitted: []string{"CAP_CHOWN", "CAP_SETFCAP", "CAP_SETUID"},
+			},
+		},
+		Mounts: []specs.Mount{
+			{Destination: "/vol", Type: "bind", Source: cleanVolData, Options: []string{"rbind", "rw"}},
+		},
+	}
+
+	if err := SanitizeOCISpec(spec, pol, "ctr-sec", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(clean) error = %v", err)
+	}
+
+	// 1. Dynamic CapBnd intersection: SETFCAP, SETPCAP, AUDIT_WRITE, and SETUID (absent in 0x3) all stripped!
+	if !slices.Equal(spec.Process.Capabilities.Bounding, []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE"}) {
+		t.Fatalf("clamped Bounding = %v, want [CAP_CHOWN CAP_DAC_OVERRIDE]", spec.Process.Capabilities.Bounding)
+	}
+
+	// 2. Leaf cgroup resources populated & clamped to Pod budget!
+	if spec.Linux.Resources.Memory == nil || spec.Linux.Resources.Memory.Limit == nil || *spec.Linux.Resources.Memory.Limit != 4<<30 {
+		t.Fatalf("Memory.Limit = %+v, want 4GiB", spec.Linux.Resources.Memory)
+	}
+	if spec.Linux.Resources.CPU == nil || spec.Linux.Resources.CPU.Quota == nil || *spec.Linux.Resources.CPU.Quota != 200000 {
+		t.Fatalf("CPU = %+v, want quota=200000", spec.Linux.Resources.CPU)
+	}
+	if spec.Linux.Resources.Pids == nil || spec.Linux.Resources.Pids.Limit == nil || *spec.Linux.Resources.Pids.Limit != 4096 {
+		t.Fatalf("Pids = %+v, want 4096", spec.Linux.Resources.Pids)
+	}
+
+	// 3. Volume with opts.json (poisoned local o=bind volume) MUST fail closed!
+	if err := os.WriteFile(filepath.Join(dataDir, "volumes", "clean", "opts.json"), []byte(`{"MountType":"none","MountDevice":"/","MountOpts":"bind"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SanitizeOCISpec(spec, pol, "ctr-sec", fakeProc, filepath.Join(dir, "cg")); err == nil || !strings.Contains(err.Error(), "opts.json") {
+		t.Fatalf("expected opts.json volume to be rejected, got %v", err)
+	}
+	_ = os.Remove(filepath.Join(dataDir, "volumes", "clean", "opts.json"))
+
+	// 4. Volume submount present in /proc/1/mountinfo MUST fail closed!
+	if err := os.MkdirAll(filepath.Join(fakeProc, "1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mountInfoLine := fmt.Sprintf("99 28 8:2 / %s rw,relatime - ext4 /dev/sda2 rw\n", cleanVolData)
+	if err := os.WriteFile(filepath.Join(fakeProc, "1", "mountinfo"), []byte(mountInfoLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SanitizeOCISpec(spec, pol, "ctr-sec", fakeProc, filepath.Join(dir, "cg")); err == nil || !strings.Contains(err.Error(), "forbidden submount") {
+		t.Fatalf("expected submount inside volumes/ to be rejected, got %v", err)
 	}
 }

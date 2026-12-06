@@ -167,9 +167,10 @@ func CleanupLegacyHostDirs() {
 	<-done
 }
 
-// PrepareGuestClientMounts bind-mounts the host static Docker CLI and CLI
-// plugins read-only into guestDir/{bin,cli-plugins} so even UID 0 with
-// CAP_DAC_OVERRIDE inside a workload container cannot tamper with shared binaries.
+// PrepareGuestClientMounts validates the host static Docker CLI and CLI plugin
+// directories and creates the read-only mountpoint target directories inside guestDir.
+// CreateContainer injects explicit read-only OCI mounts onto <mount>/bin and
+// <mount>/cli-plugins so runc enforces MS_RDONLY inside the container MountNS.
 func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 	if err := os.MkdirAll(guestDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir guest dir %s: %w", guestDir, err)
@@ -183,21 +184,39 @@ func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 		if _, err := os.Stat(src); err != nil {
 			return fmt.Errorf("missing client bundle dir %s: %w", src, err)
 		}
-		if err := os.MkdirAll(dst, 0o755); err != nil {
+		if err := os.MkdirAll(dst, 0o555); err != nil {
 			return fmt.Errorf("mkdir %s: %w", dst, err)
-		}
-		isMP, _ := checkMountPointShared("/proc/self/mountinfo", dst)
-		if !isMP {
-			if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
-				return fmt.Errorf("bind-mount %s -> %s: %w", src, dst, err)
-			}
-		}
-		roFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV)
-		if err := unix.Mount("", dst, "", roFlags, ""); err != nil {
-			return fmt.Errorf("remount read-only %s: %w", dst, err)
 		}
 	}
 	return nil
+}
+
+// EnforceGuestReadOnlyInContainerNS enters a live workload container's mount
+// namespace on a dedicated disposable OS thread and remounts <mountPath>/bin and
+// <mountPath>/cli-plugins read-only, protecting pre-existing containers across
+// DaemonSet rolling upgrades.
+func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
+	if devboxPID <= 1 || strings.TrimSpace(mountPath) == "" {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		if unix.Unshare(unix.CLONE_FS) != nil {
+			return
+		}
+		nsPath := fmt.Sprintf("/proc/%d/ns/mnt", devboxPID)
+		if setnsByPath(nsPath, unix.CLONE_NEWNS) != nil {
+			return
+		}
+		roFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV)
+		for _, sub := range []string{"bin", "cli-plugins"} {
+			target := path.Join(mountPath, sub)
+			_ = unix.Mount("", target, "", roFlags, "")
+		}
+	}()
+	<-done
 }
 
 // ValidateBindSourcePath rejects pseudo-filesystems and NRI/init runtime

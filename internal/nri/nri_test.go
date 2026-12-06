@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -377,11 +378,17 @@ func TestNRIPluginCreateContainerInjectsMountAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateContainer() error = %v", err)
 	}
-	if adj == nil || len(adj.Mounts) != 1 {
+	if adj == nil || len(adj.Mounts) != 3 {
 		t.Fatalf("unexpected ContainerAdjustment mounts: %+v", adj)
 	}
-	if adj.Mounts[0].Destination != "/run/devbox-docker" {
-		t.Fatalf("mount destination = %q, want /run/devbox-docker", adj.Mounts[0].Destination)
+	if adj.Mounts[0].Destination != "/run/devbox-docker" || !slices.Contains(adj.Mounts[0].Options, "noexec") {
+		t.Fatalf("mount[0] = %+v, want /run/devbox-docker with noexec", adj.Mounts[0])
+	}
+	if adj.Mounts[1].Destination != "/run/devbox-docker/bin" || !slices.Contains(adj.Mounts[1].Options, "ro") {
+		t.Fatalf("mount[1] = %+v, want /run/devbox-docker/bin with ro", adj.Mounts[1])
+	}
+	if adj.Mounts[2].Destination != "/run/devbox-docker/cli-plugins" || !slices.Contains(adj.Mounts[2].Options, "ro") {
+		t.Fatalf("mount[2] = %+v, want /run/devbox-docker/cli-plugins with ro", adj.Mounts[2])
 	}
 
 	var gotPath, gotDockerHost string
@@ -403,6 +410,9 @@ func TestNRIPluginCreateContainerInjectsMountAndEnv(t *testing.T) {
 	sockStat, err := os.Stat(filepath.Join(adj.Mounts[0].Source, "docker.sock"))
 	if err != nil || sockStat.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("guest docker.sock was not pre-bound before container creation: (%v, %v)", sockStat, err)
+	}
+	if sockStat.Mode().Perm() != 0o660 {
+		t.Fatalf("guest docker.sock perm = %#o, want 0660", sockStat.Mode().Perm())
 	}
 }
 
@@ -515,5 +525,120 @@ func TestPersistentDataMountStripsVolumeAndPreservesDataAcrossStop(t *testing.T)
 	proxy2.RestagePersistedBinds(proxy2.PolicySnapshot())
 	if len(restaged) != 1 || restaged[0] != "/workspace/html" {
 		t.Fatalf("RestagePersistedBinds() = %v, want [/workspace/html]", restaged)
+	}
+}
+
+func TestSecurityC1VolumeDriverBypassBlocked(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-c1-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	daemonSock := filepath.Join(shortDir, "daemon.sock")
+	guestSock := filepath.Join(shortDir, "guest.sock")
+
+	ln, err := net.Listen("unix", daemonSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_ping" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"Name":"v1","Driver":"local"}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	proxy := NewPodProxy(Policy{PodKey: "pod-c1", DevboxPID: 1234}, guestSock, daemonSock)
+	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.CloseListener)
+	proxy.WaitUntilDaemonReady()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", guestSock)
+			},
+		},
+	}
+
+	// 1. Exploit C-1: docker volume create --opt type=none --opt device=/ --opt o=bind rootvol -> MUST 400!
+	exploitBody := `{"Name":"rootvol","Driver":"local","DriverOpts":{"type":"none","device":"/","o":"bind"}}`
+	resp, err := client.Post("http://docker/v1.47/volumes/create", "application/json", strings.NewReader(exploitBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /volumes/create with o=bind,device=/ status = %d, want 400", resp.StatusCode)
+	}
+
+	// 2. Custom volume plugin -> MUST 400!
+	resp2, err := client.Post("http://docker/v1.47/volumes/create", "application/json", strings.NewReader(`{"Name":"v","Driver":"nfs"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /volumes/create with Driver=nfs status = %d, want 400", resp2.StatusCode)
+	}
+
+	// 3. Inline VolumeOptions.DriverConfig.Options in POST /containers/create -> MUST 400!
+	ctrCreate := `{"Image":"ubuntu:24.04","HostConfig":{"Mounts":[{"Type":"volume","Source":"v2","Target":"/host","VolumeOptions":{"DriverConfig":{"Name":"local","Options":{"type":"none","device":"/","o":"bind"}}}}]}}`
+	resp3, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(ctrCreate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /containers/create with VolumeOptions.DriverConfig status = %d, want 400", resp3.StatusCode)
+	}
+
+	// 4. Plain named volume without DriverOpts -> MUST 201!
+	resp4, err := client.Post("http://docker/v1.47/volumes/create", "application/json", strings.NewReader(`{"Name":"cleanvol","Driver":"local"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp4.Body.Close()
+	if resp4.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /volumes/create clean volume status = %d, want 201", resp4.StatusCode)
+	}
+}
+
+func TestReadEffectivePodLimitsAndCapBnd(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Burstable Pod: pod slice has "max", container scope has 32Gi / 8 cores / 629145 pids.
+	podDir := filepath.Join(dir, "cg", "kubepods.slice", "pod1.slice")
+	ctrDir := filepath.Join(podDir, "devbox.scope")
+	if err := os.MkdirAll(ctrDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(podDir, "memory.max"), []byte("max\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(podDir, "cpu.max"), []byte("max 100000\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ctrDir, "memory.max"), []byte("34359738368\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ctrDir, "cpu.max"), []byte("800000 100000\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ctrDir, "pids.max"), []byte("629145\n"), 0o644)
+
+	memB, cpuQ, cpuPer, pidsM := ReadEffectivePodLimits(filepath.Join(dir, "cg"), "/kubepods.slice/pod1.slice", "/kubepods.slice/pod1.slice/devbox.scope")
+	if memB != 34359738368 || cpuQ != 800000 || cpuPer != 100000 || pidsM != 629145 {
+		t.Fatalf("ReadEffectivePodLimits() = (%d, %d, %d, %d)", memB, cpuQ, cpuPer, pidsM)
+	}
+
+	procDir := filepath.Join(dir, "proc", "42")
+	_ = os.MkdirAll(procDir, 0o755)
+	_ = os.WriteFile(filepath.Join(procDir, "status"), []byte("Name:\tdevbox-init\nCapBnd:\t00000000000404fb\n"), 0o644)
+	mask, ok := ReadProcessCapBnd(filepath.Join(dir, "proc"), 42)
+	if !ok || mask != 0x404fb {
+		t.Fatalf("ReadProcessCapBnd() = (%#x, %v), want (0x404fb, true)", mask, ok)
 	}
 }

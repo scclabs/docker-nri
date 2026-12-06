@@ -41,18 +41,16 @@ import (
 var apiVersionPrefixRe = regexp.MustCompile(`^/v[0-9]+\.[0-9]+(/|$)`)
 
 // BaselineAllowedCapNames lists the Linux capabilities allowed inside inner
-// containers (matching PSA baseline without CAP_SYS_ADMIN, CAP_NET_ADMIN, or CAP_MKNOD).
+// containers (matching DevBox PSA baseline without CAP_SYS_ADMIN, CAP_NET_ADMIN,
+// CAP_MKNOD, CAP_SETFCAP, CAP_SETPCAP, or CAP_AUDIT_WRITE).
 var BaselineAllowedCapNames = []string{
-	"AUDIT_WRITE",
 	"CHOWN",
 	"DAC_OVERRIDE",
 	"FOWNER",
 	"FSETID",
 	"KILL",
 	"NET_BIND_SERVICE",
-	"SETFCAP",
 	"SETGID",
-	"SETPCAP",
 	"SETUID",
 	"SYS_CHROOT",
 }
@@ -142,7 +140,7 @@ func (p *PodProxy) ListenAndServeGuestSocket() error {
 	if uln, ok := ln.(*net.UnixListener); ok {
 		uln.SetUnlinkOnClose(false)
 	}
-	if err := os.Chmod(p.guestSock, 0o666); err != nil {
+	if err := os.Chmod(p.guestSock, 0o660); err != nil {
 		_ = ln.Close()
 		return fmt.Errorf("chmod %s: %w", p.guestSock, err)
 	}
@@ -264,6 +262,11 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer p.invalidateUsageCache()
 	}
 
+	if r.Method == http.MethodPost && normPath == "/volumes/create" {
+		p.handleVolumeCreate(w, r)
+		return
+	}
+
 	if r.Method == http.MethodPost && normPath == "/containers/create" {
 		p.handleContainerCreate(w, r)
 		return
@@ -367,6 +370,62 @@ func (p *PodProxy) invalidateUsageCache() {
 	p.mu.Unlock()
 }
 
+func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
+	const maxVolumeBody = 1 << 20 // 1 MiB
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxVolumeBody))
+	_ = r.Body.Close()
+	if err != nil {
+		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("read volume create payload: %v", err))
+		return
+	}
+
+	var payload map[string]any
+	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+			writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("invalid volume create JSON: %v", err))
+			return
+		}
+		if err := validateVolumeCreatePayload(payload); err != nil {
+			writeDockerError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	r.ContentLength = int64(len(bodyBytes))
+	r.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
+	p.reverseProxy.ServeHTTP(w, r)
+}
+
+func validateVolumeCreatePayload(payload map[string]any) error {
+	for k, v := range payload {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "name":
+			if s, ok := v.(string); ok {
+				if err := validateVolumeName(s); err != nil {
+					return err
+				}
+			}
+		case "driver":
+			if s, ok := v.(string); ok {
+				drv := strings.TrimSpace(s)
+				if drv != "" && !strings.EqualFold(drv, "local") {
+					return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", drv)
+				}
+			}
+		case "driveropts", "opts":
+			if v == nil {
+				continue
+			}
+			optsMap, ok := v.(map[string]any)
+			if !ok || len(optsMap) > 0 {
+				return errors.New("docker-nri: volume driver options (o=bind, device, type) are forbidden")
+			}
+		}
+	}
+	return nil
+}
+
 func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	const maxCreateBody = 16 << 20 // 16 MiB
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxCreateBody))
@@ -425,6 +484,13 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 
 	// 1. Strip privileged / host-escape knobs at the API boundary (docker-nri-runc
 	// enforces the identical invariants again on OCI config.json).
+	if rawVD, ok := hc["VolumeDriver"].(string); ok {
+		vd := strings.TrimSpace(rawVD)
+		if vd != "" && !strings.EqualFold(vd, "local") {
+			return nil, nil, http.StatusBadRequest, fmt.Errorf("docker-nri: custom VolumeDriver %q is forbidden", vd)
+		}
+	}
+	delete(hc, "VolumeDriver")
 	hc["Privileged"] = false
 	delete(hc, "SecurityOpt")
 	delete(hc, "CgroupParent")
@@ -486,6 +552,9 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 			switch mType {
 			case "volume":
 				if err := validateVolumeName(src); err != nil {
+					return nil, stagedKeys, http.StatusBadRequest, err
+				}
+				if err := validateMountVolumeOptions(m); err != nil {
 					return nil, stagedKeys, http.StatusBadRequest, err
 				}
 			case "tmpfs":
@@ -604,6 +673,42 @@ func validateVolumeName(name string) error {
 	}
 	if name == "." || name == ".." || strings.Contains(name, "/") || strings.Contains(name, `\`) {
 		return fmt.Errorf("docker-nri: invalid volume name %q", name)
+	}
+	return nil
+}
+
+func validateMountVolumeOptions(m map[string]any) error {
+	volOpts, ok := m["VolumeOptions"].(map[string]any)
+	if !ok || volOpts == nil {
+		return nil
+	}
+	for k, v := range volOpts {
+		if !strings.EqualFold(strings.TrimSpace(k), "DriverConfig") || v == nil {
+			continue
+		}
+		drvCfg, ok := v.(map[string]any)
+		if !ok {
+			return errors.New("docker-nri: invalid VolumeOptions.DriverConfig")
+		}
+		for dk, dv := range drvCfg {
+			switch strings.ToLower(strings.TrimSpace(dk)) {
+			case "name":
+				if s, ok := dv.(string); ok {
+					name := strings.TrimSpace(s)
+					if name != "" && !strings.EqualFold(name, "local") {
+						return fmt.Errorf("docker-nri: custom volume driver %q is forbidden", name)
+					}
+				}
+			case "options":
+				if dv == nil {
+					continue
+				}
+				optsMap, ok := dv.(map[string]any)
+				if !ok || len(optsMap) > 0 {
+					return errors.New("docker-nri: volume DriverConfig options are forbidden")
+				}
+			}
+		}
 	}
 	return nil
 }

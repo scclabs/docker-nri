@@ -17,9 +17,11 @@ limitations under the License.
 package runcwrap
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -36,20 +38,29 @@ import (
 )
 
 // AllowedOCICapabilities lists the exact Linux capabilities permitted for inner
-// containers (PSA baseline minus CAP_MKNOD, CAP_NET_RAW, CAP_SYS_ADMIN, CAP_NET_ADMIN).
+// containers (matching DevBox PSA baseline: 9 capabilities, bitmask 0x404fb).
 var AllowedOCICapabilities = []string{
-	"CAP_AUDIT_WRITE",
 	"CAP_CHOWN",
 	"CAP_DAC_OVERRIDE",
 	"CAP_FOWNER",
 	"CAP_FSETID",
 	"CAP_KILL",
 	"CAP_NET_BIND_SERVICE",
-	"CAP_SETFCAP",
 	"CAP_SETGID",
-	"CAP_SETPCAP",
 	"CAP_SETUID",
 	"CAP_SYS_CHROOT",
+}
+
+var capBitByName = map[string]uint{
+	"CAP_CHOWN":            0,
+	"CAP_DAC_OVERRIDE":     1,
+	"CAP_FOWNER":           3,
+	"CAP_FSETID":           4,
+	"CAP_KILL":             5,
+	"CAP_SETGID":           6,
+	"CAP_SETUID":           7,
+	"CAP_NET_BIND_SERVICE": 10,
+	"CAP_SYS_CHROOT":       18,
 }
 
 var defaultMaskedPaths = []string{
@@ -259,9 +270,18 @@ func Run(args []string) int {
 			return 1
 		}
 	case "exec":
-		args = sanitizeExecCLIArgs(args)
+		allowedCaps := AllowedOCICapabilities
+		if policyPath, err := ResolvePolicyPath(nri.DefaultRuntimeRoot, env, inv); err == nil {
+			if rawPol, rErr := os.ReadFile(policyPath); rErr == nil {
+				var pol nri.Policy
+				if json.Unmarshal(rawPol, &pol) == nil {
+					allowedCaps = effectiveAllowedCapabilities("/proc", pol.DevboxPID)
+				}
+			}
+		}
+		args = sanitizeExecCLIArgsWithAllowed(args, allowedCaps)
 		if inv.ProcessFile != "" {
-			if err := SanitizeProcessFile(inv.ProcessFile); err != nil {
+			if err := SanitizeProcessFileWithAllowed(inv.ProcessFile, allowedCaps); err != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
 				return 1
 			}
@@ -289,6 +309,7 @@ func locateHostRunc() (string, error) {
 	}
 	selfInfo, _ := os.Stat("/proc/self/exe")
 	candidates := []string{
+		filepath.Join(nri.DefaultHostOptDir, "bin", "runc-real"),
 		"/usr/bin/runc",
 		"/usr/sbin/runc",
 		"/usr/local/sbin/runc",
@@ -351,6 +372,11 @@ func SanitizeBundle(bundleDir string, pol nri.Policy, containerID string) error 
 // SanitizeProcessFile clamps capabilities and sets NoNewPrivileges on a runc
 // exec --process JSON file so `docker exec --privileged` cannot escalate.
 func SanitizeProcessFile(processPath string) error {
+	return SanitizeProcessFileWithAllowed(processPath, AllowedOCICapabilities)
+}
+
+// SanitizeProcessFileWithAllowed clamps capabilities against allowedCaps and sets NoNewPrivileges.
+func SanitizeProcessFileWithAllowed(processPath string, allowedCaps []string) error {
 	raw, err := os.ReadFile(processPath)
 	if err != nil {
 		return fmt.Errorf("read process spec %s: %w", processPath, err)
@@ -359,7 +385,7 @@ func SanitizeProcessFile(processPath string) error {
 	if err := json.Unmarshal(raw, &proc); err != nil {
 		return fmt.Errorf("parse process spec %s: %w", processPath, err)
 	}
-	sanitizeProcess(&proc)
+	sanitizeProcess(&proc, allowedCaps)
 	out, err := json.Marshal(&proc)
 	if err != nil {
 		return err
@@ -368,6 +394,10 @@ func SanitizeProcessFile(processPath string) error {
 }
 
 func sanitizeExecCLIArgs(args []string) []string {
+	return sanitizeExecCLIArgsWithAllowed(args, AllowedOCICapabilities)
+}
+
+func sanitizeExecCLIArgsWithAllowed(args []string, allowedCaps []string) []string {
 	out := make([]string, 0, len(args)+1)
 	hasNNP := false
 	for i := 0; i < len(args); i++ {
@@ -380,7 +410,7 @@ func sanitizeExecCLIArgs(args []string) []string {
 		if a == "--cap" || a == "-c" {
 			if i+1 < len(args) {
 				capVal := normalizeCapName(args[i+1])
-				if slices.Contains(AllowedOCICapabilities, capVal) {
+				if slices.Contains(allowedCaps, capVal) {
 					out = append(out, a, capVal)
 				}
 				i++
@@ -389,7 +419,7 @@ func sanitizeExecCLIArgs(args []string) []string {
 		}
 		if after, ok := strings.CutPrefix(a, "--cap="); ok {
 			capVal := normalizeCapName(after)
-			if slices.Contains(AllowedOCICapabilities, capVal) {
+			if slices.Contains(allowedCaps, capVal) {
 				out = append(out, "--cap="+capVal)
 			}
 			continue
@@ -424,10 +454,11 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 		return fmt.Errorf("DevBox container process %d is not running: %w", pol.DevboxPID, err)
 	}
 
+	allowedCaps := effectiveAllowedCapabilities(procRoot, pol.DevboxPID)
 	if spec.Process == nil {
 		spec.Process = &specs.Process{}
 	}
-	sanitizeProcess(spec.Process)
+	sanitizeProcess(spec.Process, allowedCaps)
 
 	if spec.Linux == nil {
 		spec.Linux = &specs.Linux{}
@@ -447,9 +478,11 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 		}
 	}
 
-	// 2. Cgroup confinement: force into <podCgroup>/docker/<leaf>.
+	// 2. Cgroup confinement: force into <podCgroup>/docker/<leaf> and clamp
+	// leaf Memory, CPU, and PIDs limits against the Pod's budget.
 	leaf := sanitizeCgroupLeaf(containerID)
 	spec.Linux.CgroupsPath = path.Join(pol.PodCgroup, "docker", leaf)
+	clampContainerResources(spec.Linux, pol)
 
 	// 3. Devices & Device cgroup rules: allow only safe pseudo-devices + Pod GPUs.
 	hasGPU := sanitizeDevices(spec.Linux, pol.GPUDevices)
@@ -459,7 +492,7 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	if hasGPU {
 		injectDriverMounts(spec, pol.DriverMounts)
 	}
-	if err := sanitizeMounts(spec, pol); err != nil {
+	if err := sanitizeMounts(spec, pol, procRoot); err != nil {
 		return err
 	}
 
@@ -478,13 +511,75 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	return nil
 }
 
-func sanitizeProcess(proc *specs.Process) {
+func effectiveAllowedCapabilities(procRoot string, devboxPID int) []string {
+	mask, ok := nri.ReadProcessCapBnd(procRoot, devboxPID)
+	if !ok {
+		return slices.Clone(AllowedOCICapabilities)
+	}
+	var out []string
+	for _, capName := range AllowedOCICapabilities {
+		if bit, known := capBitByName[capName]; known && (mask&(uint64(1)<<bit)) != 0 {
+			out = append(out, capName)
+		}
+	}
+	return out
+}
+
+func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
+	if linuxSpec.Resources == nil {
+		linuxSpec.Resources = &specs.LinuxResources{}
+	}
+	res := linuxSpec.Resources
+
+	if pol.MemoryLimitBytes > 0 {
+		if res.Memory == nil {
+			res.Memory = &specs.LinuxMemory{}
+		}
+		if res.Memory.Limit == nil || *res.Memory.Limit <= 0 || *res.Memory.Limit > pol.MemoryLimitBytes {
+			res.Memory.Limit = int64Ptr(pol.MemoryLimitBytes)
+		}
+		if res.Memory.Swap != nil && (*res.Memory.Swap <= 0 || *res.Memory.Swap > pol.MemoryLimitBytes) {
+			res.Memory.Swap = int64Ptr(pol.MemoryLimitBytes)
+		}
+	}
+
+	if pol.CPUQuota > 0 && pol.CPUPeriod > 0 {
+		if res.CPU == nil {
+			res.CPU = &specs.LinuxCPU{}
+		}
+		if res.CPU.Quota == nil || *res.CPU.Quota <= 0 {
+			res.CPU.Quota = int64Ptr(pol.CPUQuota)
+			res.CPU.Period = uint64Ptr(pol.CPUPeriod)
+		} else {
+			userPer := uint64(100000)
+			if res.CPU.Period != nil && *res.CPU.Period > 0 {
+				userPer = *res.CPU.Period
+			}
+			if float64(*res.CPU.Quota)/float64(userPer) > float64(pol.CPUQuota)/float64(pol.CPUPeriod) {
+				res.CPU.Quota = int64Ptr(pol.CPUQuota)
+				res.CPU.Period = uint64Ptr(pol.CPUPeriod)
+			}
+		}
+	}
+
+	maxPids := nri.DefaultInnerPidsLimit
+	if pol.PidsLimit > 0 && pol.PidsLimit < maxPids {
+		maxPids = pol.PidsLimit
+	}
+	if res.Pids == nil {
+		res.Pids = &specs.LinuxPids{Limit: int64Ptr(maxPids)}
+	} else if res.Pids.Limit == nil || *res.Pids.Limit <= 0 || *res.Pids.Limit > maxPids {
+		res.Pids.Limit = int64Ptr(maxPids)
+	}
+}
+
+func sanitizeProcess(proc *specs.Process, allowedCaps []string) {
 	proc.NoNewPrivileges = true
 	if strings.EqualFold(proc.ApparmorProfile, "unconfined") {
 		proc.ApparmorProfile = ""
 	}
 	if proc.Capabilities == nil {
-		base := slices.Clone(AllowedOCICapabilities)
+		base := slices.Clone(allowedCaps)
 		proc.Capabilities = &specs.LinuxCapabilities{
 			Bounding:  slices.Clone(base),
 			Effective: slices.Clone(base),
@@ -492,18 +587,18 @@ func sanitizeProcess(proc *specs.Process) {
 		}
 		return
 	}
-	proc.Capabilities.Bounding = filterAllowedCaps(proc.Capabilities.Bounding)
-	proc.Capabilities.Effective = filterAllowedCaps(proc.Capabilities.Effective)
-	proc.Capabilities.Permitted = filterAllowedCaps(proc.Capabilities.Permitted)
-	proc.Capabilities.Inheritable = filterAllowedCaps(proc.Capabilities.Inheritable)
-	proc.Capabilities.Ambient = filterAllowedCaps(proc.Capabilities.Ambient)
+	proc.Capabilities.Bounding = filterAllowedCaps(proc.Capabilities.Bounding, allowedCaps)
+	proc.Capabilities.Effective = filterAllowedCaps(proc.Capabilities.Effective, allowedCaps)
+	proc.Capabilities.Permitted = filterAllowedCaps(proc.Capabilities.Permitted, allowedCaps)
+	proc.Capabilities.Inheritable = filterAllowedCaps(proc.Capabilities.Inheritable, allowedCaps)
+	proc.Capabilities.Ambient = filterAllowedCaps(proc.Capabilities.Ambient, allowedCaps)
 }
 
-func filterAllowedCaps(in []string) []string {
+func filterAllowedCaps(in, allowedCaps []string) []string {
 	var out []string
 	for _, c := range in {
 		norm := normalizeCapName(c)
-		if slices.Contains(AllowedOCICapabilities, norm) && !slices.Contains(out, norm) {
+		if slices.Contains(allowedCaps, norm) && !slices.Contains(out, norm) {
 			out = append(out, norm)
 		}
 	}
@@ -727,7 +822,7 @@ func unallocatedNvidiaProcPaths(procRoot string, driverMounts []nri.DriverMount)
 	return masked
 }
 
-func sanitizeMounts(spec *specs.Spec, pol nri.Policy) error {
+func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 	allowedDrivers := map[string]struct{}{}
 	for _, dm := range pol.DriverMounts {
 		allowedDrivers[filepath.Clean(dm.HostPath)] = struct{}{}
@@ -767,9 +862,13 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy) error {
 		}
 		switch {
 		case pol.PrivateDir != "" && hasPathPrefix(src, filepath.Clean(pol.PrivateDir)):
-			// openat2-staged bind mount or per-Pod exec dir.
+			if sameHostRootInode(src) {
+				return fmt.Errorf("forbidden host root inode at staged mount source %q", m.Source)
+			}
 		case pol.DataDir != "" && hasPathPrefix(src, filepath.Clean(pol.DataDir)):
-			// per-Pod dockerd container files (resolv.conf, hosts, volumes, buildkit).
+			if err := validateDataDirMountSource(src, filepath.Clean(pol.DataDir), pol.PersistentData, procRoot); err != nil {
+				return err
+			}
 		case hasPathPrefix(src, "/var/lib/containerd") || hasPathPrefix(src, "/run/containerd"):
 			// containerd / BuildKit snapshot mounts.
 		case isAllowedDriverSource(src, allowedDrivers):
@@ -779,6 +878,92 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy) error {
 		}
 	}
 	return nil
+}
+
+func validateDataDirMountSource(src, cleanDataDir string, persistentData bool, procRoot string) error {
+	if sameHostRootInode(src) {
+		return fmt.Errorf("forbidden host root inode at data-root mount source %q", src)
+	}
+	if persistentData {
+		dataInfo, dErr := os.Stat(cleanDataDir)
+		srcInfo, sErr := os.Stat(src)
+		if dErr == nil && sErr == nil {
+			dSys, dOK := dataInfo.Sys().(*syscall.Stat_t)
+			sSys, sOK := srcInfo.Sys().(*syscall.Stat_t)
+			if dOK && sOK && dSys.Dev != sSys.Dev {
+				return fmt.Errorf("forbidden cross-device mount source %q inside persistent data-root", src)
+			}
+		}
+	}
+	volumesDir := filepath.Join(cleanDataDir, "volumes")
+	if hasPathPrefix(src, volumesDir) {
+		rel, err := filepath.Rel(volumesDir, src)
+		if err == nil && rel != "." && rel != "" {
+			volName, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+			if volName != "" {
+				optsFile := filepath.Join(volumesDir, volName, "opts.json")
+				if raw, rErr := os.ReadFile(optsFile); rErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
+					return fmt.Errorf("forbidden volume driver options (opts.json) on %q", src)
+				}
+			}
+		}
+		if procRoot == "" {
+			procRoot = "/proc"
+		}
+		for _, mi := range []string{filepath.Join(procRoot, "1", "mountinfo"), filepath.Join(procRoot, "self", "mountinfo")} {
+			if mp := findMountPointUnderPrefix(mi, volumesDir); mp != "" {
+				return fmt.Errorf("forbidden submount %q inside Docker volumes directory", mp)
+			}
+		}
+	}
+	return nil
+}
+
+func findMountPointUnderPrefix(mountInfoFile, prefix string) string {
+	f, err := os.Open(mountInfoFile)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+
+	cleanPrefix := filepath.Clean(prefix)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		before, _, ok := strings.Cut(sc.Text(), " - ")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(before)
+		if len(fields) < 5 {
+			continue
+		}
+		mp := filepath.Clean(strings.ReplaceAll(fields[4], `\040`, " "))
+		if hasPathPrefix(mp, cleanPrefix) {
+			return mp
+		}
+	}
+	return ""
+}
+
+func sameHostRootInode(p string) bool {
+	rootInfo, rErr := os.Stat("/")
+	targetInfo, tErr := os.Stat(p)
+	if rErr != nil || tErr != nil {
+		return false
+	}
+	return sameFileInode(rootInfo, targetInfo)
+}
+
+func sameFileInode(a, b fs.FileInfo) bool {
+	if os.SameFile(a, b) {
+		return true
+	}
+	sa, oka := a.Sys().(*syscall.Stat_t)
+	sb, okb := b.Sys().(*syscall.Stat_t)
+	if oka && okb {
+		return sa.Dev == sb.Dev && sa.Ino == sb.Ino
+	}
+	return false
 }
 
 func isAllowedDriverSource(cleanedSrc string, allowed map[string]struct{}) bool {
@@ -830,7 +1015,8 @@ func mergeUniqueStrings(existing, required []string) []string {
 	return out
 }
 
-func int64Ptr(v int64) *int64 { return &v }
+func int64Ptr(v int64) *int64   { return &v }
+func uint64Ptr(v uint64) *uint64 { return &v }
 
 // ensureDriverSonameSymlinks creates standard SONAME symlinks (e.g.
 // libcuda.so.1 -> libcuda.so.550.90.07 and libcuda.so -> libcuda.so.1) inside

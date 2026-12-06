@@ -35,6 +35,8 @@ func CleanupLegacyHostDirs() {}
 
 func PrepareGuestClientMounts(string, string) error { return errLinuxOnly }
 
+func EnforceGuestReadOnlyInContainerNS(int, string) {}
+
 func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
 	if !strings.HasPrefix(rawSrc, "/") {
 		return "", fmt.Errorf("bind source %q must be an absolute path", rawSrc)
