@@ -54,13 +54,13 @@ spec:
             readOnlyRootFilesystem: true
           livenessProbe:
             exec:
-              command: ["/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+              command: ["{{ .Values.optDir }}/bin/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
             initialDelaySeconds: 5
             periodSeconds: 15
             failureThreshold: 3
           readinessProbe:
             exec:
-              command: ["/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+              command: ["{{ .Values.optDir }}/bin/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
             initialDelaySeconds: 2
             periodSeconds: 10
             failureThreshold: 3

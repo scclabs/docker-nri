@@ -38,6 +38,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -59,6 +60,10 @@ const (
 )
 
 func main() {
+	// Pin main() to M0 (the TGID leader thread) so disposable goroutines that
+	// call runtime.LockOSThread() + setns(CLONE_NEWNS) never run on M0 and
+	// never mutate /proc/<tgid>/ns/mnt used by kubelet exec probes.
+	runtime.LockOSThread()
 	os.Exit(run(os.Args[0], os.Args[1:]))
 }
 
