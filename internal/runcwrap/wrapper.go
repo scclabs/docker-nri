@@ -542,8 +542,8 @@ func SanitizeUpdateResources(res *specs.LinuxResources, pol nri.Policy) {
 
 	if res.Memory != nil {
 		res.Memory.DisableOOMKiller = nil
-		res.Memory.Kernel = nil
-		res.Memory.KernelTCP = nil
+		res.Memory.Kernel = nil    //nolint:staticcheck // strip deprecated OCI field defensively
+		res.Memory.KernelTCP = nil //nolint:staticcheck // strip deprecated OCI field defensively
 		if pol.MemoryLimitBytes > 0 {
 			if res.Memory.Limit != nil && (*res.Memory.Limit <= 0 || *res.Memory.Limit > pol.MemoryLimitBytes) {
 				res.Memory.Limit = int64Ptr(pol.MemoryLimitBytes)
@@ -730,8 +730,8 @@ func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
 	res := linuxSpec.Resources
 	if res.Memory != nil {
 		res.Memory.DisableOOMKiller = nil
-		res.Memory.Kernel = nil
-		res.Memory.KernelTCP = nil
+		res.Memory.Kernel = nil    //nolint:staticcheck // strip deprecated OCI field defensively
+		res.Memory.KernelTCP = nil //nolint:staticcheck // strip deprecated OCI field defensively
 	}
 
 	if pol.MemoryLimitBytes > 0 {
