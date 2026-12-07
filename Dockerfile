@@ -2,7 +2,7 @@ ARG GO_IMAGE=golang:1.26
 ARG DOCKER_VERSION=27.5.1
 ARG RUNC_VERSION=1.6.0
 
-# Stage 1a: Build static docker CLI with /run/devbox-docker/cli-plugins and /run/docker-nri/cli-plugins in default search dirs.
+# Stage 1a: Build static docker CLI with /run/devbox-docker/cli-plugins, /run/docker-nri/cli-plugins, and DOCKER_NRI_CLI_PLUGINS_DIR support.
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS cli-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
@@ -13,6 +13,19 @@ RUN curl -fsSL "https://github.com/docker/cli/archive/refs/tags/v${DOCKER_VERSIO
 	| tar -xz --strip-components=1 \
 	&& sed -i 's|"/usr/local/lib/docker/cli-plugins",|"/run/devbox-docker/cli-plugins", "/run/docker-nri/cli-plugins", "/usr/local/lib/docker/cli-plugins",|' \
 		cli-plugins/manager/manager_unix.go \
+	&& printf '%s\n' \
+		'//go:build !windows' \
+		'' \
+		'package manager' \
+		'' \
+		'import "os"' \
+		'' \
+		'func init() {' \
+		'	if dir := os.Getenv("DOCKER_NRI_CLI_PLUGINS_DIR"); dir != "" {' \
+		'		defaultSystemPluginDirs = append([]string{dir}, defaultSystemPluginDirs...)' \
+		'	}' \
+		'}' \
+		> cli-plugins/manager/nri_plugin_dir_unix.go \
 	&& GO111MODULE=off CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} VERSION=${DOCKER_VERSION} \
 		./scripts/build/binary \
 	&& cp -L build/docker /docker-cli

@@ -42,3 +42,126 @@ resources:
   limits:
     cpu: 500m
     memory: 256Mi
+
+# Structured daemon logging and per-Pod dockerd.log rotation settings.
+logging:
+  # Log level: debug, info, warn, error.
+  level: info
+  # Log output format: text or json.
+  format: text
+  # Maximum size in bytes of per-Pod dockerd.log before rotation (default 10 MiB).
+  dockerdLogMaxBytes: 10485760
+  # Trailing bytes retained in dockerd.log.1 during rotation (default 256 KiB).
+  dockerdLogTailBytes: 262144
+
+# Security audit logging for admission, policy denials, and container lifecycle actions.
+audit:
+  enabled: false
+
+# Prometheus metrics endpoint (/metrics, /healthz, /readyz), headless Service, and ServiceMonitor.
+metrics:
+  enabled: true
+  port: 9090
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+# Per-Pod storage quota defaults and BuildKit garbage collection settings.
+storage:
+  # Default writable storage quota in ephemeral mode when Pod annotation is unset.
+  defaultLimit: 50Gi
+  # Optional hard ceiling for docker.nri.scclabs.dev/storage-limit.<container> (empty = unlimited).
+  maxLimit: ""
+  # Enable embedded BuildKit garbage collection inside per-Pod dockerd.
+  buildkitGCEnabled: true
+  # Explicit BuildKit GC keep-storage threshold (empty = auto 25% of quota clamped [512MiB, 10GiB], or 20GiB persistent).
+  buildkitGCKeepStorage: ""
+
+# Per-Pod dockerd lazy-start, idle-stop, maintenance loop, and crash watchdog settings.
+lifecycle:
+  # Defer per-Pod dockerd startup until first Docker API call when Pod annotation is unset.
+  defaultLazyStart: false
+  # Stop idle per-Pod dockerd after inactivity duration (e.g. "30m", empty = disabled).
+  defaultIdleTimeout: ""
+  # Background maintenance interval for idle-stop, log rotation, and crash watchdog checks.
+  maintenanceInterval: 15s
+  # Maximum dockerd restarts allowed within watchdogWindow before halting restarts.
+  watchdogMaxRestarts: 5
+  # Sliding time window for watchdogMaxRestarts.
+  watchdogWindow: 5m
+
+# Cluster-wide Pod admission, registry, container, capability, and host device policies.
+policy:
+  # Allowlist of Kubernetes namespaces permitted to use docker-nri (empty = all non-denied namespaces).
+  allowedNamespaces: []
+  # Denylist of Kubernetes namespaces (takes precedence over allowedNamespaces).
+  deniedNamespaces: []
+  # Allowlist of registry prefixes/globs (empty = all non-blocked registries).
+  allowedRegistries: []
+  # Denylist of registry prefixes/globs (takes precedence over allowedRegistries).
+  blockedRegistries: []
+  # Maximum running inner containers allowed per Pod (0 = unlimited).
+  maxContainersPerPod: 0
+  # Allow inner containers to request --net=host (redirected to the Pod's own NetNS).
+  allowHostNetwork: true
+  # Allow inner containers to request --pid=host (views outer workload container PIDNS).
+  allowHostPID: true
+  # Default per-inner-container pids.max when --pids-limit is unset.
+  defaultInnerPidsLimit: 8192
+  # Maximum RLIMIT_NOFILE enforced for inner containers.
+  defaultMaxNofile: 65535
+  # Additional Linux capabilities allowed beyond the 9-capability PSA baseline set (intersected with Pod CapBnd).
+  extraAllowedCapabilities: []
+  # Additional character device glob patterns allowed from devices already present in the outer Pod /dev.
+  allowedHostDevices: []
+
+# Per-Pod dockerd networking, DNS, registry mirror, proxy, and logging settings.
+daemon:
+  # Bridge IPv4 CIDR inside each Pod's isolated network namespace.
+  bip: 198.18.0.1/24
+  # Default bridge IPAM address pools inside each Pod's network namespace.
+  defaultAddressPools:
+    - base: 198.19.0.0/16
+      size: 24
+  # Enable IPv6 on inner Docker bridge networks.
+  ipv6: false
+  # IPv6 subnet CIDR when ipv6 is enabled.
+  fixedCidrV6: ""
+  # Custom DNS servers for inner containers (empty = inherit Pod /etc/resolv.conf).
+  dns: []
+  # Custom DNS search domains for inner containers.
+  dnsSearch: []
+  # Default /dev/shm size for inner containers (e.g. "256m", empty = dockerd default).
+  defaultShmSize: ""
+  # Registry mirrors configured for per-Pod dockerd (merged with host containerd mirrors).
+  registryMirrors: []
+  # Insecure HTTP/self-signed registries allowed for per-Pod dockerd.
+  insecureRegistries: []
+  # Path to registry TLS certs directory (auto-set to /etc/docker-nri/certs.d when registryCerts is non-empty).
+  registryCertsDir: ""
+  # Cluster-wide outbound HTTP/HTTPS proxy and NO_PROXY overrides for dockerd image pulls.
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: ""
+  # Inherit HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables from the workload container.
+  inheritPodProxy: true
+  # Inner container json-file log driver max-size and max-file rotation options.
+  logMaxSize: 50m
+  logMaxFile: "3"
+  # Graceful dockerd shutdown timeout in seconds.
+  shutdownTimeout: 5
+  # Maximum concurrent layer downloads per dockerd (0 = dockerd default).
+  maxConcurrentDownloads: 0
+  # Maximum concurrent layer uploads per dockerd (0 = dockerd default).
+  maxConcurrentUploads: 0
+
+# Custom registry CA/client TLS certificates mounted under /etc/docker-nri/certs.d/<host>/<file>.
+# Example:
+# registryCerts:
+#   my-harbor.local:
+#     ca.crt: |
+#       -----BEGIN CERTIFICATE-----
+#       ...
+#       -----END CERTIFICATE-----
+registryCerts: {}

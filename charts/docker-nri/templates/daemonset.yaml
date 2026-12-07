@@ -1,6 +1,12 @@
 {{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
 {{- $nriDir := dir .Values.nriSocketPath }}
 {{- $ctrdDir := dir .Values.containerdSocketPath }}
+{{- $hasCertFiles := false }}
+{{- range $host, $files := .Values.registryCerts }}
+  {{- range $file, $content := $files }}
+    {{- $hasCertFiles = true }}
+  {{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -20,6 +26,8 @@ spec:
     type: RollingUpdate
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         app.kubernetes.io/name: docker-nri
         app.kubernetes.io/instance: {{ .Release.Name }}
@@ -56,6 +64,16 @@ spec:
             - --lxcfs-root={{ .Values.lxcfsPath }}
             - --plugin-name={{ .Values.pluginName }}
             - --plugin-idx={{ .Values.pluginIdx }}
+            - --config-file=/etc/docker-nri/config.json
+            {{- if .Values.metrics.enabled }}
+            - --metrics-addr=:{{ .Values.metrics.port }}
+            {{- end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          {{- end }}
           securityContext:
             runAsUser: 0
             privileged: true
@@ -89,6 +107,15 @@ spec:
               mountPropagation: Bidirectional
             - name: tmp
               mountPath: /tmp
+            - name: config
+              mountPath: /etc/docker-nri/config.json
+              subPath: config.json
+              readOnly: true
+            {{- if $hasCertFiles }}
+            - name: certs
+              mountPath: /etc/docker-nri/certs.d
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
@@ -119,6 +146,22 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-config
+        {{- if $hasCertFiles }}
+        - name: certs
+          configMap:
+            name: {{ .Release.Name }}-certs
+            items:
+              {{- range $host, $files := .Values.registryCerts }}
+              {{- range $file, $_ := $files }}
+              {{- $key := printf "%s__%s" ($host | replace ":" "_" | replace "/" "_") $file }}
+              - key: {{ $key | quote }}
+                path: {{ printf "%s/%s" $host $file | quote }}
+              {{- end }}
+              {{- end }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

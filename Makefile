@@ -24,3 +24,12 @@ docker-push:
 helm-lint:
 	helm lint charts/docker-nri
 	helm template docker-nri charts/docker-nri >/dev/null
+	helm template docker-nri charts/docker-nri --set metrics.enabled=false >/dev/null
+	helm lint charts/docker-nri \
+		--set metrics.serviceMonitor.enabled=true \
+		--set audit.enabled=true \
+		--set-string 'registryCerts.my-harbor\.local:5000.ca\.crt=-----BEGIN CERTIFICATE-----'
+	helm template docker-nri charts/docker-nri \
+		--set metrics.serviceMonitor.enabled=true \
+		--set audit.enabled=true \
+		--set-string 'registryCerts.my-harbor\.local:5000.ca\.crt=-----BEGIN CERTIFICATE-----' >/dev/null

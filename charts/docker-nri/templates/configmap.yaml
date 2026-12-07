@@ -1,0 +1,109 @@
+{{- $metricsAddr := "" }}
+{{- if .Values.metrics.enabled }}
+{{- $metricsAddr = printf ":%v" .Values.metrics.port }}
+{{- end }}
+{{- $hasCertFiles := false }}
+{{- range $host, $files := .Values.registryCerts }}
+  {{- range $file, $content := $files }}
+    {{- $hasCertFiles = true }}
+  {{- end }}
+{{- end }}
+{{- $registryCertsDir := .Values.daemon.registryCertsDir }}
+{{- if and (not $registryCertsDir) $hasCertFiles }}
+{{- $registryCertsDir = "/etc/docker-nri/certs.d" }}
+{{- end }}
+{{- $cfg := dict
+  "logging" (dict
+    "level" .Values.logging.level
+    "format" .Values.logging.format
+    "dockerdLogMaxBytes" .Values.logging.dockerdLogMaxBytes
+    "dockerdLogTailBytes" .Values.logging.dockerdLogTailBytes
+  )
+  "audit" (dict
+    "enabled" .Values.audit.enabled
+  )
+  "metrics" (dict
+    "addr" $metricsAddr
+  )
+  "storage" (dict
+    "defaultLimit" .Values.storage.defaultLimit
+    "maxLimit" .Values.storage.maxLimit
+    "buildkitGCEnabled" .Values.storage.buildkitGCEnabled
+    "buildkitGCKeepStorage" .Values.storage.buildkitGCKeepStorage
+  )
+  "lifecycle" (dict
+    "defaultLazyStart" .Values.lifecycle.defaultLazyStart
+    "defaultIdleTimeout" .Values.lifecycle.defaultIdleTimeout
+    "maintenanceInterval" .Values.lifecycle.maintenanceInterval
+    "watchdogMaxRestarts" .Values.lifecycle.watchdogMaxRestarts
+    "watchdogWindow" .Values.lifecycle.watchdogWindow
+  )
+  "policy" (dict
+    "allowedNamespaces" (default (list) .Values.policy.allowedNamespaces)
+    "deniedNamespaces" (default (list) .Values.policy.deniedNamespaces)
+    "allowedRegistries" (default (list) .Values.policy.allowedRegistries)
+    "blockedRegistries" (default (list) .Values.policy.blockedRegistries)
+    "maxContainersPerPod" .Values.policy.maxContainersPerPod
+    "allowHostNetwork" .Values.policy.allowHostNetwork
+    "allowHostPID" .Values.policy.allowHostPID
+    "defaultInnerPidsLimit" .Values.policy.defaultInnerPidsLimit
+    "defaultMaxNofile" .Values.policy.defaultMaxNofile
+    "extraAllowedCapabilities" (default (list) .Values.policy.extraAllowedCapabilities)
+    "allowedHostDevices" (default (list) .Values.policy.allowedHostDevices)
+  )
+  "daemon" (dict
+    "bip" .Values.daemon.bip
+    "defaultAddressPools" (default (list) .Values.daemon.defaultAddressPools)
+    "ipv6" .Values.daemon.ipv6
+    "fixedCidrV6" .Values.daemon.fixedCidrV6
+    "dns" (default (list) .Values.daemon.dns)
+    "dnsSearch" (default (list) .Values.daemon.dnsSearch)
+    "defaultShmSize" .Values.daemon.defaultShmSize
+    "registryMirrors" (default (list) .Values.daemon.registryMirrors)
+    "insecureRegistries" (default (list) .Values.daemon.insecureRegistries)
+    "registryCertsDir" $registryCertsDir
+    "httpProxy" .Values.daemon.httpProxy
+    "httpsProxy" .Values.daemon.httpsProxy
+    "noProxy" .Values.daemon.noProxy
+    "inheritPodProxy" .Values.daemon.inheritPodProxy
+    "logMaxSize" .Values.daemon.logMaxSize
+    "logMaxFile" (.Values.daemon.logMaxFile | toString)
+    "shutdownTimeout" .Values.daemon.shutdownTimeout
+    "maxConcurrentDownloads" .Values.daemon.maxConcurrentDownloads
+    "maxConcurrentUploads" .Values.daemon.maxConcurrentUploads
+  )
+}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: docker-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+data:
+  config.json: |
+{{ $cfg | toPrettyJson | indent 4 }}
+{{- if $hasCertFiles }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-certs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: docker-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+data:
+{{- range $host, $files := .Values.registryCerts }}
+  {{- range $file, $content := $files }}
+  {{- $key := printf "%s__%s" ($host | replace ":" "_" | replace "/" "_") $file }}
+  {{ $key }}: |
+{{ $content | replace "\r\n" "\n" | trimSuffix "\n" | indent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}
