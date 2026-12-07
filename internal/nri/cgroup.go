@@ -27,6 +27,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/containerd/nri/pkg/api"
 )
 
 // ResolvePodCgroups finds the ground-truth host cgroup v2 paths for pid under
@@ -136,6 +138,12 @@ func resolveCgroupsFromProcFile(procCgroupFile, cgroupRoot string) (string, stri
 // converges Burstable container memory/cpu/pids limits onto BOTH <podCgroup>
 // (for a unified 1x Pod budget) and <podCgroup>/docker.
 func PreparePodCgroups(cgroupRoot, podCgroup, containerCgroup string) (string, error) {
+	return PreparePodCgroupsWithLimit(cgroupRoot, podCgroup, containerCgroup, DefaultInnerPidsLimit)
+}
+
+// PreparePodCgroupsWithLimit is like PreparePodCgroups, allowing callers to
+// configure a higher DefaultInnerPidsLimit floor for the <podCgroup>/docker subtree.
+func PreparePodCgroupsWithLimit(cgroupRoot, podCgroup, containerCgroup string, defaultInnerPidsLimit int64) (string, error) {
 	if cgroupRoot == "" {
 		cgroupRoot = "/sys/fs/cgroup"
 	}
@@ -166,11 +174,387 @@ func PreparePodCgroups(cgroupRoot, podCgroup, containerCgroup string) (string, e
 			}
 		}
 	}
-	const maxDockerSubtreePids = DefaultInnerPidsLimit * 4
+	maxDockerSubtreePids := effectiveMaxDockerSubtreePids(defaultInnerPidsLimit)
 	if curPids := readPositiveInt64File(filepath.Join(dockerDir, "pids.max")); curPids <= 0 || curPids > maxDockerSubtreePids {
 		_ = os.WriteFile(filepath.Join(dockerDir, "pids.max"), []byte(strconv.FormatInt(maxDockerSubtreePids, 10)+"\n"), 0o644)
 	}
 	return daemonDir, nil
+}
+
+func effectiveMaxDockerSubtreePids(defaultInnerPidsLimit int64) int64 {
+	base := DefaultInnerPidsLimit
+	if defaultInnerPidsLimit > base {
+		base = defaultInnerPidsLimit
+	}
+	return base * 4
+}
+
+// SyncPodCgroupLimits propagates In-Place Pod Resize resource changes (from res
+// when non-nil and/or current <podCgroup> and <containerCgroup> files) onto
+// <podCgroup> and <podCgroup>/docker, handling both scale-up and scale-down.
+func SyncPodCgroupLimits(cgroupRoot, podCgroup, containerCgroup string, res *api.LinuxResources) error {
+	return SyncPodCgroupLimitsWithCap(cgroupRoot, podCgroup, containerCgroup, res, DefaultInnerPidsLimit)
+}
+
+// SyncPodCgroupLimitsWithCap behaves like SyncPodCgroupLimits while respecting a
+// configured defaultInnerPidsLimit cap when higher than DefaultInnerPidsLimit.
+func SyncPodCgroupLimitsWithCap(cgroupRoot, podCgroup, containerCgroup string, res *api.LinuxResources, defaultInnerPidsLimit int64) error {
+	if strings.TrimSpace(podCgroup) == "" || podCgroup == "/" {
+		return nil
+	}
+	if cgroupRoot == "" {
+		cgroupRoot = "/sys/fs/cgroup"
+	}
+	podDir := filepath.Join(cgroupRoot, strings.TrimPrefix(podCgroup, "/"))
+	if _, err := os.Stat(podDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat pod cgroup %s: %w", podDir, err)
+	}
+
+	dockerDir := filepath.Join(podDir, "docker")
+	if err := os.MkdirAll(dockerDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir cgroup %s: %w", dockerDir, err)
+	}
+	enableSubtreeControllers(podDir)
+	enableSubtreeControllers(dockerDir)
+
+	var ctrDir, ctrBase string
+	if strings.TrimSpace(containerCgroup) != "" && containerCgroup != "/" {
+		ctrDir = filepath.Join(cgroupRoot, strings.TrimPrefix(containerCgroup, "/"))
+		ctrBase = filepath.Base(ctrDir)
+	}
+
+	var resMem int64
+	var hasResMem, unlimitResMem bool
+	if res != nil && res.GetMemory() != nil && res.GetMemory().GetLimit() != nil {
+		v := res.GetMemory().GetLimit().GetValue()
+		if v > 0 {
+			resMem = v
+			hasResMem = true
+		} else if v < 0 {
+			hasResMem = true
+			unlimitResMem = true
+		}
+	}
+	syncPodScalarLimit(podDir, ctrDir, dockerDir, "memory.max",
+		hasSiblingPositiveLimit(podDir, ctrBase, "memory.max"),
+		resMem, hasResMem, unlimitResMem, 0)
+
+	var resCPU *api.LinuxCPU
+	if res != nil {
+		resCPU = res.GetCpu()
+	}
+	syncPodCPULimit(podDir, ctrDir, dockerDir,
+		hasSiblingPositiveLimit(podDir, ctrBase, "cpu.max"), resCPU)
+
+	var resPids int64
+	var hasResPids, unlimitResPids bool
+	if pVal, ok := extractNRIResPidsLimit(res); ok {
+		if pVal > 0 {
+			resPids = pVal
+			hasResPids = true
+		} else if pVal < 0 {
+			hasResPids = true
+			unlimitResPids = true
+		}
+	}
+	syncPodScalarLimit(podDir, ctrDir, dockerDir, "pids.max",
+		hasSiblingPositiveLimit(podDir, ctrBase, "pids.max"),
+		resPids, hasResPids, unlimitResPids, effectiveMaxDockerSubtreePids(defaultInnerPidsLimit))
+
+	return nil
+}
+
+func extractNRIResPidsLimit(res *api.LinuxResources) (int64, bool) {
+	if res == nil {
+		return 0, false
+	}
+	p := res.GetPids()
+	if p == nil {
+		return 0, false
+	}
+	switch v := any(p).(type) {
+	case interface{ GetValue() int64 }:
+		return v.GetValue(), true
+	case interface{ GetLimit() int64 }:
+		return v.GetLimit(), true
+	case interface{ GetLimit() *api.OptionalInt64 }:
+		if lim := v.GetLimit(); lim != nil {
+			return lim.GetValue(), true
+		}
+	}
+	return 0, false
+}
+
+func hasSiblingPositiveLimit(podDir, ctrBase, limitFile string) bool {
+	entries, err := os.ReadDir(podDir)
+	if err != nil {
+		return false
+	}
+	otherConstrained := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == "docker" || name == "docker-daemon" {
+			continue
+		}
+		if ctrBase != "" && name == ctrBase {
+			continue
+		}
+		p := filepath.Join(podDir, name, limitFile)
+		if limitFile == "cpu.max" {
+			if q, per := readCPUMaxFile(p); q > 0 && per > 0 {
+				otherConstrained++
+			}
+		} else if readPositiveInt64File(p) > 0 {
+			otherConstrained++
+		}
+	}
+	if ctrBase == "" {
+		return otherConstrained > 1
+	}
+	return otherConstrained > 0
+}
+
+func readCgroupScalarLimit(p string) (val int64, exists bool) {
+	if p == "" {
+		return 0, false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return 0, false
+	}
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return 0, false
+	}
+	if s == "max" {
+		return 0, true
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func readCgroupCPUMax(p string) (quota int64, period uint64, unlimited, exists bool) {
+	if p == "" {
+		return 0, 0, false, false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return 0, 0, false, false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return 0, 0, false, false
+	}
+	period = 100000
+	if len(fields) >= 2 {
+		if per, pErr := strconv.ParseUint(fields[1], 10, 64); pErr == nil && per > 0 {
+			period = per
+		}
+	}
+	if fields[0] == "max" {
+		return 0, period, true, true
+	}
+	q, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || q <= 0 {
+		return 0, 0, false, false
+	}
+	return q, period, false, true
+}
+
+func writeCgroupScalar(dir, file string, val int64) {
+	payload := "max\n"
+	if val > 0 {
+		payload = strconv.FormatInt(val, 10) + "\n"
+	}
+	_ = os.WriteFile(filepath.Join(dir, file), []byte(payload), 0o644)
+}
+
+func syncPodScalarLimit(
+	podDir, ctrDir, dockerDir, file string,
+	hasSibling bool,
+	resVal int64, hasRes, unlimitRes bool,
+	maxDockerCap int64,
+) {
+	curPod, podExists := readCgroupScalarLimit(filepath.Join(podDir, file))
+	var curCtr int64
+	var ctrExists bool
+	if ctrDir != "" {
+		curCtr, ctrExists = readCgroupScalarLimit(filepath.Join(ctrDir, file))
+	}
+
+	clampDocker := func(v int64) int64 {
+		if maxDockerCap > 0 && (v <= 0 || v > maxDockerCap) {
+			return maxDockerCap
+		}
+		return v
+	}
+
+	if hasRes {
+		if unlimitRes {
+			if !hasSibling && podExists {
+				writeCgroupScalar(podDir, file, 0)
+			}
+			writeCgroupScalar(dockerDir, file, clampDocker(0))
+			return
+		}
+		if resVal > 0 {
+			if curPod > 0 && curPod < resVal {
+				writeCgroupScalar(podDir, file, resVal)
+			} else if !hasSibling && (curPod <= 0 || curPod > resVal || !podExists) {
+				writeCgroupScalar(podDir, file, resVal)
+			}
+			writeCgroupScalar(dockerDir, file, clampDocker(resVal))
+			return
+		}
+	}
+
+	if ctrExists {
+		if curCtr > 0 {
+			if curPod > 0 && curPod < curCtr {
+				writeCgroupScalar(podDir, file, curCtr)
+			} else if !hasSibling && (curPod <= 0 || curPod > curCtr) {
+				writeCgroupScalar(podDir, file, curCtr)
+			}
+			dockerVal := curCtr
+			if hasSibling && curPod > 0 && curPod < dockerVal {
+				dockerVal = curPod
+			}
+			writeCgroupScalar(dockerDir, file, clampDocker(dockerVal))
+			return
+		}
+		// Container limit is explicitly "max".
+		if !hasSibling && curPod > 0 {
+			writeCgroupScalar(podDir, file, 0)
+			curPod = 0
+		}
+		if curPod > 0 {
+			writeCgroupScalar(dockerDir, file, clampDocker(curPod))
+			return
+		}
+		if maxDockerCap > 0 {
+			curDocker, dExists := readCgroupScalarLimit(filepath.Join(dockerDir, file))
+			if !dExists || curDocker <= 0 || curDocker > maxDockerCap {
+				writeCgroupScalar(dockerDir, file, maxDockerCap)
+			}
+		} else {
+			writeCgroupScalar(dockerDir, file, 0)
+		}
+		return
+	}
+
+	if curPod > 0 {
+		writeCgroupScalar(dockerDir, file, clampDocker(curPod))
+	} else if maxDockerCap > 0 {
+		curDocker, dExists := readCgroupScalarLimit(filepath.Join(dockerDir, file))
+		if !dExists || curDocker <= 0 || curDocker > maxDockerCap {
+			writeCgroupScalar(dockerDir, file, maxDockerCap)
+		}
+	}
+}
+
+func writeCgroupCPUMax(dir string, quota int64, period uint64) {
+	if period == 0 {
+		period = 100000
+	}
+	var payload string
+	if quota > 0 {
+		payload = strconv.FormatInt(quota, 10) + " " + strconv.FormatUint(period, 10) + "\n"
+	} else {
+		payload = "max " + strconv.FormatUint(period, 10) + "\n"
+	}
+	_ = os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(payload), 0o644)
+}
+
+func syncPodCPULimit(podDir, ctrDir, dockerDir string, hasSibling bool, cpu *api.LinuxCPU) {
+	podQ, podPer, podUnlimited, podExists := readCgroupCPUMax(filepath.Join(podDir, "cpu.max"))
+	var ctrQ int64
+	var ctrPer uint64
+	var ctrUnlimited, ctrExists bool
+	if ctrDir != "" {
+		ctrQ, ctrPer, ctrUnlimited, ctrExists = readCgroupCPUMax(filepath.Join(ctrDir, "cpu.max"))
+	}
+
+	var resPeriod uint64
+	if cpu != nil && cpu.GetPeriod() != nil && cpu.GetPeriod().GetValue() > 0 {
+		resPeriod = cpu.GetPeriod().GetValue()
+	}
+	effPer := resPeriod
+	if effPer == 0 {
+		if ctrPer > 0 {
+			effPer = ctrPer
+		} else if podPer > 0 {
+			effPer = podPer
+		} else {
+			effPer = 100000
+		}
+	}
+
+	if cpu != nil && cpu.GetQuota() != nil {
+		q := cpu.GetQuota().GetValue()
+		if q < 0 {
+			if !hasSibling && podExists {
+				writeCgroupCPUMax(podDir, 0, effPer)
+			}
+			writeCgroupCPUMax(dockerDir, 0, effPer)
+			return
+		}
+		if q > 0 {
+			newRatio := float64(q) / float64(effPer)
+			if !podUnlimited && podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) < newRatio {
+				writeCgroupCPUMax(podDir, q, effPer)
+			} else if !hasSibling && (podUnlimited || !podExists || (podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) > newRatio)) {
+				writeCgroupCPUMax(podDir, q, effPer)
+			}
+			writeCgroupCPUMax(dockerDir, q, effPer)
+			return
+		}
+	}
+
+	if ctrExists {
+		if !ctrUnlimited && ctrQ > 0 && ctrPer > 0 {
+			ctrRatio := float64(ctrQ) / float64(ctrPer)
+			if !podUnlimited && podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) < ctrRatio {
+				writeCgroupCPUMax(podDir, ctrQ, ctrPer)
+			} else if !hasSibling && (podUnlimited || !podExists || (podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) > ctrRatio)) {
+				writeCgroupCPUMax(podDir, ctrQ, ctrPer)
+			}
+			dQ, dPer := ctrQ, ctrPer
+			if hasSibling && !podUnlimited && podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) < ctrRatio {
+				dQ, dPer = podQ, podPer
+			}
+			writeCgroupCPUMax(dockerDir, dQ, dPer)
+			return
+		}
+		if ctrUnlimited {
+			if !hasSibling && !podUnlimited && podQ > 0 {
+				writeCgroupCPUMax(podDir, 0, effPer)
+				podUnlimited = true
+			}
+			if !podUnlimited && podQ > 0 && podPer > 0 {
+				writeCgroupCPUMax(dockerDir, podQ, podPer)
+			} else {
+				writeCgroupCPUMax(dockerDir, 0, effPer)
+			}
+			return
+		}
+	}
+
+	if podExists {
+		if !podUnlimited && podQ > 0 && podPer > 0 {
+			writeCgroupCPUMax(dockerDir, podQ, podPer)
+		} else if podUnlimited {
+			writeCgroupCPUMax(dockerDir, 0, effPer)
+		}
+	}
 }
 
 func enableSubtreeControllers(cgDir string) {

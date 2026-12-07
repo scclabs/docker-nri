@@ -27,6 +27,10 @@ func SpawnPodDockerd(string, string, string, string, string) (int, error) {
 	return 0, errLinuxOnly
 }
 
+func SpawnPodDockerdWithLogLimit(string, string, string, string, string, int64, int64) (int, error) {
+	return 0, errLinuxOnly
+}
+
 func RunSpawnDaemon(string, string, string, string) error {
 	return errLinuxOnly
 }
@@ -40,6 +44,8 @@ func CleanupPodCgroups(string, string) {}
 func PurgeContainerdNamespace(string, string, string) {}
 
 func SweepOrphanContainerdNamespaces(string, string, map[string]struct{}) {}
+
+func SweepOrphanContainerdNamespacesCount(string, string, map[string]struct{}) int { return 0 }
 
 func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
 	if dataDir == "" {

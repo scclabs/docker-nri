@@ -759,3 +759,445 @@ func TestSecurityAdversarialOCIHardening(t *testing.T) {
 		t.Fatal("expected spoofed DOCKER_NRI_POLICY_FILE=/etc/passwd to be rejected")
 	}
 }
+
+func hasExactCharDeviceRule(rules []specs.LinuxDeviceCgroup, maj, minNum int64) bool {
+	for _, r := range rules {
+		if r.Allow && r.Type == "c" && r.Major != nil && *r.Major == maj && r.Minor != nil && *r.Minor == minNum && r.Access == "rwm" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSanitizeOCISpecAllowedDevicesAndMIGCapIsolation(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, bdf := range []string{"0000:17:00.0", "0000:65:00.0"} {
+		if err := os.MkdirAll(filepath.Join(fakeProc, "driver", "nvidia", "gpus", bdf), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Non-NVIDIA AllowedDevices accepted with exact cgroup rules; unallocated /dev/kmsg & block devices stripped; /proc/driver/nvidia masked.
+	polExtra := nri.Policy{
+		PodKey:    "pod-dev",
+		DevboxPID: 5678,
+		PodCgroup: "/kubepods.slice/kubepods-pod1.slice",
+		AllowedDevices: []nri.AllowedDevice{
+			{HostPath: "/dev/infiniband/uverbs2", Path: "/dev/infiniband/uverbs0", Major: 231, Minor: 192},
+			{HostPath: "/dev/net/tun", Path: "/dev/net/tun", Major: 10, Minor: 200},
+			{HostPath: "/dev/kfd", Path: "/dev/kfd", Major: 237, Minor: 0},
+		},
+	}
+	specExtra := &specs.Spec{
+		Linux: &specs.Linux{
+			Devices: []specs.LinuxDevice{
+				{Path: "/dev/null", Type: "c", Major: 1, Minor: 3},
+				{Path: "/dev/infiniband/uverbs2", Type: "c", Major: 231, Minor: 192},
+				{Path: "/dev/net/tun", Type: "c", Major: 10, Minor: 200},
+				{Path: "/dev/kfd", Type: "c", Major: 237, Minor: 0},
+				{Path: "/dev/kmsg", Type: "c", Major: 1, Minor: 11},
+				{Path: "/dev/sda", Type: "b", Major: 8, Minor: 0},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(specExtra, polExtra, "ctr-dev-extra", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(extra devices) error = %v", err)
+	}
+	var gotPaths []string
+	for _, d := range specExtra.Linux.Devices {
+		gotPaths = append(gotPaths, d.Path)
+	}
+	wantPaths := []string{"/dev/null", "/dev/infiniband/uverbs0", "/dev/net/tun", "/dev/kfd"}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("kept device paths = %v, want %v", gotPaths, wantPaths)
+	}
+	for _, pair := range [][2]int64{{231, 192}, {10, 200}, {237, 0}} {
+		if !hasExactCharDeviceRule(specExtra.Linux.Resources.Devices, pair[0], pair[1]) {
+			t.Fatalf("missing exact device cgroup rule for (%d, %d): %+v", pair[0], pair[1], specExtra.Linux.Resources.Devices)
+		}
+	}
+	if hasExactCharDeviceRule(specExtra.Linux.Resources.Devices, 1, 11) {
+		t.Fatalf("unallocated /dev/kmsg (1,11) must not have cgroup allow rule: %+v", specExtra.Linux.Resources.Devices)
+	}
+	if !slices.Contains(specExtra.Linux.MaskedPaths, "/proc/driver/nvidia") {
+		t.Fatalf("expected /proc/driver/nvidia masked when only AllowedDevices are used: %v", specExtra.Linux.MaskedPaths)
+	}
+
+	// 2. MIG cap isolation: only requested MIG cap (238, 13) gets an exact rule; no wildcard major 238 rule and unrequested caps/GPUs stay denied/masked.
+	polMIG := nri.Policy{
+		PodKey:    "pod-mig",
+		DevboxPID: 5678,
+		PodCgroup: "/kubepods.slice/kubepods-pod1.slice",
+		GPUDevices: []nri.GPUDevice{
+			{HostPath: "/dev/nvidia-caps/nvidia-cap12", Path: "/dev/nvidia-caps/nvidia-cap12", Major: 238, Minor: 12, IsMIGCap: true, UUID: "MIG-1111"},
+			{HostPath: "/dev/nvidia-caps/nvidia-cap13", Path: "/dev/nvidia-caps/nvidia-cap13", Major: 238, Minor: 13, IsMIGCap: true, UUID: "MIG-2222"},
+			{HostPath: "/dev/nvidiactl", Path: "/dev/nvidiactl", Major: 195, Minor: 255},
+		},
+		AllowedDevices: []nri.AllowedDevice{
+			{HostPath: "/dev/net/tun", Path: "/dev/net/tun", Major: 10, Minor: 200},
+		},
+		DriverMounts: []nri.DriverMount{
+			{HostPath: "/proc/driver/nvidia/gpus/0000:17:00.0", ContainerPath: "/proc/driver/nvidia/gpus/0000:17:00.0"},
+		},
+	}
+	specMIG := &specs.Spec{
+		Linux: &specs.Linux{
+			Devices: []specs.LinuxDevice{
+				{Path: "/dev/nvidia-caps/nvidia-cap13", Type: "c", Major: 238, Minor: 13},
+				{Path: "/dev/nvidia-caps/nvidia-cap99", Type: "c", Major: 238, Minor: 99},
+				{Path: "/dev/nvidiactl", Type: "c", Major: 195, Minor: 255},
+				{Path: "/dev/net/tun", Type: "c", Major: 10, Minor: 200},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(specMIG, polMIG, "ctr-mig", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(MIG) error = %v", err)
+	}
+	if len(specMIG.Linux.Devices) != 3 {
+		t.Fatalf("MIG devices = %+v, want 3 devices (nvidia-cap13, nvidiactl, tun)", specMIG.Linux.Devices)
+	}
+	if !hasExactCharDeviceRule(specMIG.Linux.Resources.Devices, 238, 13) ||
+		!hasExactCharDeviceRule(specMIG.Linux.Resources.Devices, 195, 255) ||
+		!hasExactCharDeviceRule(specMIG.Linux.Resources.Devices, 10, 200) {
+		t.Fatalf("missing expected MIG/control/extra cgroup rules: %+v", specMIG.Linux.Resources.Devices)
+	}
+	for _, r := range specMIG.Linux.Resources.Devices {
+		if r.Allow && r.Major != nil && *r.Major == 238 {
+			if r.Minor == nil || *r.Minor != 13 {
+				t.Fatalf("unexpected broad or unrequested nvidia-caps cgroup rule: %+v", r)
+			}
+		}
+	}
+	if !slices.Contains(specMIG.Linux.MaskedPaths, "/proc/driver/nvidia/gpus/0000:65:00.0") ||
+		slices.Contains(specMIG.Linux.MaskedPaths, "/proc/driver/nvidia/gpus/0000:17:00.0") {
+		t.Fatalf("unexpected unallocated GPU proc masking: %v", specMIG.Linux.MaskedPaths)
+	}
+}
+
+func TestSanitizeOCISpecExtraAllowedCapabilitiesAndCapBnd(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	if err := os.MkdirAll(filepath.Join(fakeProc, "5678", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Baseline 0x404fb | CAP_NET_RAW (bit 13 = 0x2000) | CAP_MKNOD (bit 27 = 0x8000000) = 0x80424fb.
+	// CAP_IPC_LOCK (bit 14) and CAP_SYS_ADMIN (bit 21) are NOT in CapBnd.
+	if err := os.WriteFile(filepath.Join(fakeProc, "5678", "status"), []byte("CapBnd:\t00000000080424fb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := nri.Policy{
+		PodKey:                   "pod-caps",
+		DevboxPID:                5678,
+		PodCgroup:                "/kubepods.slice/kubepods-pod1.slice",
+		ExtraAllowedCapabilities: []string{"net_raw", "CAP_NET_RAW", "ipc_lock", "CAP_SYS_ADMIN", "cap_mknod", "CAP_CHOWN", "CAP_BOGUS"},
+	}
+
+	spec := &specs.Spec{
+		Process: &specs.Process{
+			Capabilities: &specs.LinuxCapabilities{
+				Bounding:    []string{"net_raw", "CAP_IPC_LOCK", "CAP_SYS_ADMIN", "CAP_MKNOD", "CAP_CHOWN", "CAP_NET_ADMIN"},
+				Effective:   []string{"net_raw", "CAP_IPC_LOCK", "CAP_SYS_ADMIN", "CAP_MKNOD", "CAP_CHOWN", "CAP_NET_ADMIN"},
+				Permitted:   []string{"net_raw", "CAP_IPC_LOCK", "CAP_SYS_ADMIN", "CAP_MKNOD", "CAP_CHOWN", "CAP_NET_ADMIN"},
+				Inheritable: []string{"net_raw", "CAP_IPC_LOCK", "CAP_MKNOD"},
+				Ambient:     []string{"net_raw", "CAP_SYS_ADMIN", "CAP_MKNOD"},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(spec, pol, "ctr-caps", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(extra caps) error = %v", err)
+	}
+	wantCaps := []string{"CAP_NET_RAW", "CAP_MKNOD", "CAP_CHOWN"}
+	if !slices.Equal(spec.Process.Capabilities.Bounding, wantCaps) ||
+		!slices.Equal(spec.Process.Capabilities.Effective, wantCaps) ||
+		!slices.Equal(spec.Process.Capabilities.Permitted, wantCaps) {
+		t.Fatalf("unexpected sanitized caps: %+v, want %v", spec.Process.Capabilities, wantCaps)
+	}
+	if !slices.Equal(spec.Process.Capabilities.Inheritable, []string{"CAP_NET_RAW", "CAP_MKNOD"}) ||
+		!slices.Equal(spec.Process.Capabilities.Ambient, []string{"CAP_NET_RAW", "CAP_MKNOD"}) {
+		t.Fatalf("unexpected inheritable/ambient caps: %+v", spec.Process.Capabilities)
+	}
+
+	// Verify exec CLI filtering with effectiveAllowedCapabilities respects CapBnd intersection.
+	execAllowed := effectiveAllowedCapabilities(fakeProc, 5678, pol.ExtraAllowedCapabilities)
+	execGot := sanitizeExecCLIArgsWithAllowed([]string{
+		"exec", "--cap", "net_raw", "--cap=CAP_IPC_LOCK", "-c", "CAP_SYS_ADMIN", "--cap=mknod", "cid", "sh",
+	}, execAllowed)
+	execWant := []string{"exec", "--no-new-privs", "--cap", "CAP_NET_RAW", "--cap=CAP_MKNOD", "cid", "sh"}
+	if !slices.Equal(execGot, execWant) {
+		t.Fatalf("sanitizeExecCLIArgsWithAllowed() = %v, want %v", execGot, execWant)
+	}
+
+	// Missing /proc/<pid>/status fallback deduplicates, normalizes, and drops unknown capabilities.
+	fallback := effectiveAllowedCapabilities(fakeProc, 999999, []string{"net_raw", "CAP_NET_RAW", "CAP_CHOWN", "CAP_BOGUS"})
+	if !slices.Contains(fallback, "CAP_NET_RAW") || slices.Contains(fallback, "CAP_BOGUS") {
+		t.Fatalf("unexpected fallback caps: %v", fallback)
+	}
+	countChown := 0
+	countNetRaw := 0
+	for _, c := range fallback {
+		switch c {
+		case "CAP_CHOWN":
+			countChown++
+		case "CAP_NET_RAW":
+			countNetRaw++
+		}
+	}
+	if countChown != 1 || countNetRaw != 1 {
+		t.Fatalf("expected deduplicated capabilities in fallback, got %v", fallback)
+	}
+}
+
+func TestSanitizePolicyPidsLimitAndMaxNofileOverrides(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	pidDir := filepath.Join(fakeProc, "5678")
+	if err := os.MkdirAll(filepath.Join(pidDir, "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	limitsContent := "Max open files            65535                65535                files\n" +
+		"Max processes             32768                32768                processes\n" +
+		"Max realtime priority     0                    0\n"
+	if err := os.WriteFile(filepath.Join(pidDir, "limits"), []byte(limitsContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. DefaultInnerPidsLimit=16384 (< Pod PidsLimit 629145) & DefaultMaxNofile=32768 override defaults.
+	pol1 := nri.Policy{
+		PodKey:                "pod-lim1",
+		DevboxPID:             5678,
+		PodCgroup:             "/kubepods.slice/pod1.slice",
+		PidsLimit:             629145,
+		DefaultInnerPidsLimit: 16384,
+		DefaultMaxNofile:      32768,
+	}
+	spec1 := &specs.Spec{
+		Process: &specs.Process{
+			Rlimits: []specs.POSIXRlimit{
+				{Type: "RLIMIT_NOFILE", Soft: 1048576, Hard: 1048576},
+				{Type: "RLIMIT_NPROC", Soft: 30000, Hard: 30000},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(spec1, pol1, "ctr-lim1", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(lim1) error = %v", err)
+	}
+	if spec1.Linux.Resources.Pids == nil || spec1.Linux.Resources.Pids.Limit == nil || *spec1.Linux.Resources.Pids.Limit != 16384 {
+		t.Fatalf("Pids.Limit = %+v, want 16384", spec1.Linux.Resources.Pids)
+	}
+	if spec1.Process.Rlimits[0].Hard != 32768 || spec1.Process.Rlimits[0].Soft != 32768 {
+		t.Fatalf("RLIMIT_NOFILE = %+v, want 32768", spec1.Process.Rlimits[0])
+	}
+	if spec1.Process.Rlimits[1].Hard != 16384 || spec1.Process.Rlimits[1].Soft != 16384 {
+		t.Fatalf("RLIMIT_NPROC = %+v, want 16384", spec1.Process.Rlimits[1])
+	}
+	pids500k := int64(500000)
+	upd1 := &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: &pids500k}}
+	SanitizeUpdateResources(upd1, pol1)
+	if *upd1.Pids.Limit != 16384 {
+		t.Fatalf("SanitizeUpdateResources(pol1) Pids.Limit = %d, want 16384", *upd1.Pids.Limit)
+	}
+
+	// 2. DefaultInnerPidsLimit=2048 clamps lower than Pod PidsLimit=4096.
+	pol2 := pol1
+	pol2.PidsLimit = 4096
+	pol2.DefaultInnerPidsLimit = 2048
+	spec2 := &specs.Spec{
+		Process: &specs.Process{
+			Rlimits: []specs.POSIXRlimit{{Type: "RLIMIT_NPROC", Soft: 8192, Hard: 8192}},
+		},
+	}
+	if err := SanitizeOCISpec(spec2, pol2, "ctr-lim2", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(lim2) error = %v", err)
+	}
+	if *spec2.Linux.Resources.Pids.Limit != 2048 || spec2.Process.Rlimits[0].Hard != 2048 {
+		t.Fatalf("pol2 limits = (pids=%d, nproc=%d), want (2048, 2048)", *spec2.Linux.Resources.Pids.Limit, spec2.Process.Rlimits[0].Hard)
+	}
+	pids500k2 := int64(500000)
+	upd2 := &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: &pids500k2}}
+	SanitizeUpdateResources(upd2, pol2)
+	if *upd2.Pids.Limit != 2048 {
+		t.Fatalf("SanitizeUpdateResources(pol2) Pids.Limit = %d, want 2048", *upd2.Pids.Limit)
+	}
+
+	// 3. DefaultInnerPidsLimit=16384 is still capped by Pod PidsLimit=4096.
+	pol3 := pol1
+	pol3.PidsLimit = 4096
+	pol3.DefaultInnerPidsLimit = 16384
+	spec3 := &specs.Spec{
+		Process: &specs.Process{
+			Rlimits: []specs.POSIXRlimit{{Type: "RLIMIT_NPROC", Soft: 16384, Hard: 16384}},
+		},
+	}
+	if err := SanitizeOCISpec(spec3, pol3, "ctr-lim3", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(lim3) error = %v", err)
+	}
+	if *spec3.Linux.Resources.Pids.Limit != 4096 || spec3.Process.Rlimits[0].Hard != 4096 {
+		t.Fatalf("pol3 limits = (pids=%d, nproc=%d), want (4096, 4096)", *spec3.Linux.Resources.Pids.Limit, spec3.Process.Rlimits[0].Hard)
+	}
+	pids500k3 := int64(500000)
+	upd3 := &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: &pids500k3}}
+	SanitizeUpdateResources(upd3, pol3)
+	if *upd3.Pids.Limit != 4096 {
+		t.Fatalf("SanitizeUpdateResources(pol3) Pids.Limit = %d, want 4096", *upd3.Pids.Limit)
+	}
+
+	// 4. Outer Pod RLIMIT_NOFILE=4096 cannot be exceeded even when DefaultMaxNofile=32768.
+	if err := os.WriteFile(filepath.Join(pidDir, "limits"), []byte("Max open files            4096                 4096                 files\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec4 := &specs.Spec{
+		Process: &specs.Process{
+			Rlimits: []specs.POSIXRlimit{{Type: "RLIMIT_NOFILE", Soft: 32768, Hard: 32768}},
+		},
+	}
+	if err := SanitizeOCISpec(spec4, pol1, "ctr-lim4", fakeProc, filepath.Join(dir, "cg")); err != nil {
+		t.Fatalf("SanitizeOCISpec(lim4) error = %v", err)
+	}
+	if spec4.Process.Rlimits[0].Hard != 4096 || spec4.Process.Rlimits[0].Soft != 4096 {
+		t.Fatalf("RLIMIT_NOFILE = %+v, want clamped to outer Pod 4096", spec4.Process.Rlimits[0])
+	}
+
+	// 5. Unlimited outer limits still clamp to DefaultMaxNofile and DefaultInnerPidsLimit.
+	rlimitsOut := sanitizeOCIRlimits(
+		[]specs.POSIXRlimit{
+			{Type: "RLIMIT_NOFILE", Soft: 1048576, Hard: 1048576},
+			{Type: "RLIMIT_NPROC", Soft: 999999, Hard: 999999},
+		},
+		map[string]uint64{
+			"RLIMIT_NOFILE": nri.RlimitUnlimited,
+			"RLIMIT_NPROC":  nri.RlimitUnlimited,
+		},
+		nri.Policy{DefaultInnerPidsLimit: 12288, DefaultMaxNofile: 16384},
+	)
+	if rlimitsOut[0].Hard != 16384 || rlimitsOut[1].Hard != 12288 {
+		t.Fatalf("sanitizeOCIRlimits(unlimited) = %+v, want (16384, 12288)", rlimitsOut)
+	}
+}
+
+func TestSanitizeNamespacesDisallowHostNetworkAndPID(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeProc := filepath.Join(dir, "proc")
+	cgRoot := filepath.Join(dir, "cg")
+	for _, pid := range []string{"5678", "5680", "8888"} {
+		if err := os.MkdirAll(filepath.Join(fakeProc, pid, "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, cgSub := range []string{
+		filepath.Join("kubepods.slice", "kubepods-pod1.slice", "cri-containerd-outer.scope"),
+		filepath.Join("kubepods.slice", "kubepods-pod1.slice", "docker", "ctr-sibling"),
+	} {
+		if err := os.MkdirAll(filepath.Join(cgRoot, cgSub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(fakeProc, "5680", "cgroup"), []byte("0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-outer.scope\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeProc, "8888", "cgroup"), []byte("0::/kubepods.slice/kubepods-pod1.slice/docker/ctr-sibling\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allowFalse := false
+	pol := nri.Policy{
+		PodKey:           "pod-ns",
+		DevboxPID:        5678,
+		PodCgroup:        "/kubepods.slice/kubepods-pod1.slice",
+		PrivateDir:       filepath.Join(dir, "priv"),
+		AllowHostNetwork: &allowFalse,
+		AllowHostPID:     &allowFalse,
+	}
+
+	nsByType := func(namespaces []specs.LinuxNamespace) map[specs.LinuxNamespaceType]string {
+		out := make(map[specs.LinuxNamespaceType]string, len(namespaces))
+		for _, ns := range namespaces {
+			out[ns.Type] = ns.Path
+		}
+		return out
+	}
+
+	// 1. Omitted NetworkNamespace & PIDNamespace (--net=host --pid=host) -> forced fresh ("").
+	specOmitted := &specs.Spec{}
+	if err := SanitizeOCISpec(specOmitted, pol, "ctr-ns1", fakeProc, cgRoot); err != nil {
+		t.Fatalf("SanitizeOCISpec(omitted) error = %v", err)
+	}
+	ns1 := nsByType(specOmitted.Linux.Namespaces)
+	if p, ok := ns1[specs.NetworkNamespace]; !ok || p != "" {
+		t.Fatalf("NetworkNamespace = (%q, %v), want fresh \"\"", p, ok)
+	}
+	if p, ok := ns1[specs.PIDNamespace]; !ok || p != "" {
+		t.Fatalf("PIDNamespace = (%q, %v), want fresh \"\"", p, ok)
+	}
+	if !ShouldUseNestedPIDNS(specOmitted, pol) {
+		t.Fatal("expected ShouldUseNestedPIDNS = true when fresh PIDNS forced and IsolatePID=false")
+	}
+	if specOmitted.Linux.Sysctl["net.ipv4.ping_group_range"] == "" {
+		t.Fatalf("expected ping_group_range sysctl enabled in forced fresh NetNS, got %+v", specOmitted.Linux.Sysctl)
+	}
+
+	// 2. Explicit DevBox Pod NetNS/PIDNS paths -> forced fresh ("").
+	specPodNS := &specs.Spec{
+		Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{
+				{Type: specs.NetworkNamespace, Path: filepath.Join(fakeProc, "5678", "ns", "net")},
+				{Type: specs.PIDNamespace, Path: filepath.Join(fakeProc, "5678", "ns", "pid")},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(specPodNS, pol, "ctr-ns2", fakeProc, cgRoot); err != nil {
+		t.Fatalf("SanitizeOCISpec(podNS) error = %v", err)
+	}
+	ns2 := nsByType(specPodNS.Linux.Namespaces)
+	if ns2[specs.NetworkNamespace] != "" || ns2[specs.PIDNamespace] != "" {
+		t.Fatalf("Pod NetNS/PIDNS paths must be replaced with \"\": %+v", ns2)
+	}
+
+	// 3. Outer DevBox child PIDNS (5680) and host NetNS (/proc/1/ns/net) -> forced fresh ("").
+	specOuterChild := &specs.Spec{
+		Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{
+				{Type: specs.NetworkNamespace, Path: "/proc/1/ns/net"},
+				{Type: specs.PIDNamespace, Path: filepath.Join(fakeProc, "5680", "ns", "pid")},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(specOuterChild, pol, "ctr-ns3", fakeProc, cgRoot); err != nil {
+		t.Fatalf("SanitizeOCISpec(outerChild) error = %v", err)
+	}
+	ns3 := nsByType(specOuterChild.Linux.Namespaces)
+	if ns3[specs.NetworkNamespace] != "" || ns3[specs.PIDNamespace] != "" {
+		t.Fatalf("host NetNS and outer child PIDNS must be replaced with \"\": %+v", ns3)
+	}
+
+	// 4. Private execNetnsPrefix NetNS and sibling inner container PIDNS (8888) -> preserved.
+	execNetns := filepath.Join(pol.PrivateDir, "exec", "netns", "sandbox-1")
+	siblingPIDNS := filepath.Join(fakeProc, "8888", "ns", "pid")
+	specAllowed := &specs.Spec{
+		Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{
+				{Type: specs.NetworkNamespace, Path: execNetns},
+				{Type: specs.PIDNamespace, Path: siblingPIDNS},
+			},
+		},
+	}
+	if err := SanitizeOCISpec(specAllowed, pol, "ctr-ns4", fakeProc, cgRoot); err != nil {
+		t.Fatalf("SanitizeOCISpec(allowed) error = %v", err)
+	}
+	ns4 := nsByType(specAllowed.Linux.Namespaces)
+	if ns4[specs.NetworkNamespace] != execNetns || ns4[specs.PIDNamespace] != siblingPIDNS {
+		t.Fatalf("expected execNetns and sibling inner PIDNS preserved, got %+v", ns4)
+	}
+}
