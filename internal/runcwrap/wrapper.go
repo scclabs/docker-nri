@@ -55,15 +55,47 @@ var AllowedOCICapabilities = []string{
 }
 
 var capBitByName = map[string]uint{
-	"CAP_CHOWN":            0,
-	"CAP_DAC_OVERRIDE":     1,
-	"CAP_FOWNER":           3,
-	"CAP_FSETID":           4,
-	"CAP_KILL":             5,
-	"CAP_SETGID":           6,
-	"CAP_SETUID":           7,
-	"CAP_NET_BIND_SERVICE": 10,
-	"CAP_SYS_CHROOT":       18,
+	"CAP_CHOWN":              0,
+	"CAP_DAC_OVERRIDE":       1,
+	"CAP_DAC_READ_SEARCH":    2,
+	"CAP_FOWNER":             3,
+	"CAP_FSETID":             4,
+	"CAP_KILL":               5,
+	"CAP_SETGID":             6,
+	"CAP_SETUID":             7,
+	"CAP_SETPCAP":            8,
+	"CAP_LINUX_IMMUTABLE":    9,
+	"CAP_NET_BIND_SERVICE":   10,
+	"CAP_NET_BROADCAST":      11,
+	"CAP_NET_ADMIN":          12,
+	"CAP_NET_RAW":            13,
+	"CAP_IPC_LOCK":           14,
+	"CAP_IPC_OWNER":          15,
+	"CAP_SYS_MODULE":         16,
+	"CAP_SYS_RAWIO":          17,
+	"CAP_SYS_CHROOT":         18,
+	"CAP_SYS_PTRACE":         19,
+	"CAP_SYS_PACCT":          20,
+	"CAP_SYS_ADMIN":          21,
+	"CAP_SYS_BOOT":           22,
+	"CAP_SYS_NICE":           23,
+	"CAP_SYS_RESOURCE":       24,
+	"CAP_SYS_TIME":           25,
+	"CAP_SYS_TTY_CONFIG":     26,
+	"CAP_MKNOD":              27,
+	"CAP_LEASE":              28,
+	"CAP_AUDIT_WRITE":        29,
+	"CAP_AUDIT_CONTROL":      30,
+	"CAP_SETFCAP":            31,
+	"CAP_MAC_OVERRIDE":       32,
+	"CAP_MAC_ADMIN":          33,
+	"CAP_SYSLOG":             34,
+	"CAP_WAKE_ALARM":         35,
+	"CAP_BLOCK_SUSPEND":      36,
+	"CAP_AUDIT_READ":         37,
+	"CAP_PERFMON":            38,
+	"CAP_BPF":                39,
+	"CAP_CHECKPOINT_RESTORE": 40,
 }
 
 var defaultMaskedPaths = []string{
@@ -303,11 +335,13 @@ func Run(args []string) int {
 		allowedCaps := AllowedOCICapabilities
 		minOom := 0
 		outerRlimits := nri.ReadProcessRlimits("", 0)
+		var pol nri.Policy
 		if policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv); err == nil {
 			if rawPol, rErr := os.ReadFile(policyPath); rErr == nil {
-				var pol nri.Policy
-				if json.Unmarshal(rawPol, &pol) == nil {
-					allowedCaps = effectiveAllowedCapabilities("/proc", pol.DevboxPID)
+				var loadedPol nri.Policy
+				if json.Unmarshal(rawPol, &loadedPol) == nil {
+					pol = loadedPol
+					allowedCaps = effectiveAllowedCapabilities("/proc", pol.DevboxPID, pol.ExtraAllowedCapabilities)
 					minOom = nri.MinInnerOomScoreAdj("/proc", pol.DevboxPID)
 					outerRlimits = nri.ReadProcessRlimits("/proc", pol.DevboxPID)
 				}
@@ -315,7 +349,7 @@ func Run(args []string) int {
 		}
 		args = sanitizeExecCLIArgsWithAllowed(args, allowedCaps)
 		if inv.ProcessFile != "" {
-			if err := sanitizeProcessFileFull(inv.ProcessFile, allowedCaps, minOom, outerRlimits); err != nil {
+			if err := sanitizeProcessFileFull(inv.ProcessFile, allowedCaps, minOom, outerRlimits, pol); err != nil {
 				_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
 				return 1
 			}
@@ -492,10 +526,10 @@ func SanitizeProcessFile(processPath string) error {
 
 // SanitizeProcessFileWithAllowed clamps capabilities against allowedCaps and sets NoNewPrivileges.
 func SanitizeProcessFileWithAllowed(processPath string, allowedCaps []string) error {
-	return sanitizeProcessFileFull(processPath, allowedCaps, 0, nil)
+	return sanitizeProcessFileFull(processPath, allowedCaps, 0, nil, nri.Policy{})
 }
 
-func sanitizeProcessFileFull(processPath string, allowedCaps []string, minOom int, outerRlimits map[string]uint64) error {
+func sanitizeProcessFileFull(processPath string, allowedCaps []string, minOom int, outerRlimits map[string]uint64, pol nri.Policy) error {
 	raw, err := os.ReadFile(processPath)
 	if err != nil {
 		return fmt.Errorf("read process spec %s: %w", processPath, err)
@@ -504,7 +538,7 @@ func sanitizeProcessFileFull(processPath string, allowedCaps []string, minOom in
 	if err := json.Unmarshal(raw, &proc); err != nil {
 		return fmt.Errorf("parse process spec %s: %w", processPath, err)
 	}
-	sanitizeProcess(&proc, allowedCaps, minOom, outerRlimits)
+	sanitizeProcess(&proc, allowedCaps, minOom, outerRlimits, pol)
 	out, err := json.Marshal(&proc)
 	if err != nil {
 		return err
@@ -663,10 +697,7 @@ func SanitizeUpdateResources(res *specs.LinuxResources, pol nri.Policy) {
 		}
 	}
 
-	maxPids := nri.DefaultInnerPidsLimit
-	if pol.PidsLimit > 0 && pol.PidsLimit < maxPids {
-		maxPids = pol.PidsLimit
-	}
+	maxPids := effectiveDefaultInnerPidsLimit(pol)
 	if res.Pids != nil && res.Pids.Limit != nil {
 		if *res.Pids.Limit <= 0 || *res.Pids.Limit > maxPids {
 			res.Pids.Limit = int64Ptr(maxPids)
@@ -789,13 +820,13 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 		return fmt.Errorf("DevBox container process %d is not running: %w", pol.DevboxPID, err)
 	}
 
-	allowedCaps := effectiveAllowedCapabilities(procRoot, pol.DevboxPID)
+	allowedCaps := effectiveAllowedCapabilities(procRoot, pol.DevboxPID, pol.ExtraAllowedCapabilities)
 	minOom := nri.MinInnerOomScoreAdj(procRoot, pol.DevboxPID)
 	outerRlimits := nri.ReadProcessRlimits(procRoot, pol.DevboxPID)
 	if spec.Process == nil {
 		spec.Process = &specs.Process{}
 	}
-	sanitizeProcess(spec.Process, allowedCaps, minOom, outerRlimits)
+	sanitizeProcess(spec.Process, allowedCaps, minOom, outerRlimits, pol)
 
 	if spec.Linux == nil {
 		spec.Linux = &specs.Linux{}
@@ -816,8 +847,8 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	spec.Linux.CgroupsPath = path.Join(pol.PodCgroup, "docker", leaf)
 	clampContainerResources(spec.Linux, pol)
 
-	// 3. Devices & Device cgroup rules: allow only safe pseudo-devices + Pod GPUs.
-	hasGPU := sanitizeDevices(spec.Linux, pol.GPUDevices)
+	// 3. Devices & Device cgroup rules: allow only safe pseudo-devices + Pod GPUs / allowed devices.
+	hasGPU := sanitizeDevices(spec.Linux, pol)
 
 	// 4. Inject Pod NVIDIA driver mounts into OCI config.json when GPUs are present,
 	// or mask /proc/driver/nvidia when no GPUs are requested; then validate all mounts.
@@ -847,18 +878,42 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	return nil
 }
 
-func effectiveAllowedCapabilities(procRoot string, devboxPID int) []string {
+func effectiveAllowedCapabilities(procRoot string, devboxPID int, extraCaps []string) []string {
+	candidates := slices.Clone(AllowedOCICapabilities)
+	for _, raw := range extraCaps {
+		norm := normalizeCapName(raw)
+		if norm == "" {
+			continue
+		}
+		if _, known := capBitByName[norm]; !known {
+			continue
+		}
+		if !slices.Contains(candidates, norm) {
+			candidates = append(candidates, norm)
+		}
+	}
 	mask, ok := nri.ReadProcessCapBnd(procRoot, devboxPID)
 	if !ok {
-		return slices.Clone(AllowedOCICapabilities)
+		return candidates
 	}
 	var out []string
-	for _, capName := range AllowedOCICapabilities {
+	for _, capName := range candidates {
 		if bit, known := capBitByName[capName]; known && (mask&(uint64(1)<<bit)) != 0 {
 			out = append(out, capName)
 		}
 	}
 	return out
+}
+
+func effectiveDefaultInnerPidsLimit(pol nri.Policy) int64 {
+	maxPids := nri.DefaultInnerPidsLimit
+	if pol.DefaultInnerPidsLimit > 0 {
+		maxPids = pol.DefaultInnerPidsLimit
+	}
+	if pol.PidsLimit > 0 && pol.PidsLimit < maxPids {
+		maxPids = pol.PidsLimit
+	}
+	return maxPids
 }
 
 func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
@@ -903,10 +958,7 @@ func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
 		}
 	}
 
-	maxPids := nri.DefaultInnerPidsLimit
-	if pol.PidsLimit > 0 && pol.PidsLimit < maxPids {
-		maxPids = pol.PidsLimit
-	}
+	maxPids := effectiveDefaultInnerPidsLimit(pol)
 	if res.Pids == nil {
 		res.Pids = &specs.LinuxPids{Limit: int64Ptr(maxPids)}
 	} else if res.Pids.Limit == nil || *res.Pids.Limit <= 0 || *res.Pids.Limit > maxPids {
@@ -934,7 +986,7 @@ func hasPrivatePIDNS(namespaces []specs.LinuxNamespace) bool {
 	return false
 }
 
-func sanitizeProcess(proc *specs.Process, allowedCaps []string, minOom int, outerRlimits map[string]uint64) {
+func sanitizeProcess(proc *specs.Process, allowedCaps []string, minOom int, outerRlimits map[string]uint64, pol nri.Policy) {
 	proc.NoNewPrivileges = true
 	if strings.EqualFold(proc.ApparmorProfile, "unconfined") {
 		proc.ApparmorProfile = ""
@@ -946,8 +998,8 @@ func sanitizeProcess(proc *specs.Process, allowedCaps []string, minOom int, oute
 		v := 1000
 		proc.OOMScoreAdj = &v
 	}
-	if len(proc.Rlimits) > 0 && len(outerRlimits) > 0 {
-		proc.Rlimits = sanitizeOCIRlimits(proc.Rlimits, outerRlimits)
+	if len(proc.Rlimits) > 0 && (len(outerRlimits) > 0 || pol.DefaultInnerPidsLimit > 0 || pol.DefaultMaxNofile > 0) {
+		proc.Rlimits = sanitizeOCIRlimits(proc.Rlimits, outerRlimits, pol)
 	}
 	if proc.Capabilities == nil {
 		base := slices.Clone(allowedCaps)
@@ -965,14 +1017,25 @@ func sanitizeProcess(proc *specs.Process, allowedCaps []string, minOom int, oute
 	proc.Capabilities.Ambient = filterAllowedCaps(proc.Capabilities.Ambient, allowedCaps)
 }
 
-func sanitizeOCIRlimits(in []specs.POSIXRlimit, outer map[string]uint64) []specs.POSIXRlimit {
+func sanitizeOCIRlimits(in []specs.POSIXRlimit, outer map[string]uint64, pol nri.Policy) []specs.POSIXRlimit {
+	pidsCeil := uint64(effectiveDefaultInnerPidsLimit(pol))
 	out := make([]specs.POSIXRlimit, 0, len(in))
 	for _, rl := range in {
 		t := strings.ToUpper(strings.TrimSpace(rl.Type))
 		ceil, hasCeil := outer[t]
-		if t == "RLIMIT_NPROC" && (!hasCeil || ceil > uint64(nri.DefaultInnerPidsLimit)) {
-			ceil = uint64(nri.DefaultInnerPidsLimit)
-			hasCeil = true
+		switch t {
+		case "RLIMIT_NPROC":
+			if !hasCeil || ceil == nri.RlimitUnlimited || ceil > pidsCeil {
+				ceil = pidsCeil
+				hasCeil = true
+			}
+		case "RLIMIT_NOFILE":
+			if pol.DefaultMaxNofile > 0 {
+				if !hasCeil || ceil == nri.RlimitUnlimited || ceil > pol.DefaultMaxNofile {
+					ceil = pol.DefaultMaxNofile
+					hasCeil = true
+				}
+			}
 		}
 		if hasCeil && ceil != nri.RlimitUnlimited {
 			if rl.Hard > ceil {
@@ -1031,23 +1094,31 @@ func sanitizeNamespaces(linuxSpec *specs.Linux, pol nri.Policy, procRoot, cgroup
 		byType[mustFresh] = specs.LinuxNamespace{Type: mustFresh, Path: ""}
 	}
 
+	disallowHostNet := pol.AllowHostNetwork != nil && !*pol.AllowHostNetwork
+	disallowHostPID := pol.AllowHostPID != nil && !*pol.AllowHostPID
+
 	// network, ipc, pid, uts: if omitted (--*=host) or pointing outside this Pod,
-	// redirect to /proc/<devboxPid>/ns/<name>.
+	// redirect to /proc/<devboxPid>/ns/<name>, unless AllowHostNetwork/AllowHostPID
+	// disables host namespace sharing (in which case force a fresh private namespace).
 	redirectTypes := []struct {
-		nsType   specs.LinuxNamespaceType
-		procName string
+		nsType     specs.LinuxNamespaceType
+		procName   string
+		forceFresh bool
 	}{
-		{specs.NetworkNamespace, "net"},
-		{specs.IPCNamespace, "ipc"},
-		{specs.PIDNamespace, "pid"},
-		{specs.UTSNamespace, "uts"},
+		{specs.NetworkNamespace, "net", disallowHostNet},
+		{specs.IPCNamespace, "ipc", false},
+		{specs.PIDNamespace, "pid", disallowHostPID},
+		{specs.UTSNamespace, "uts", false},
 	}
 	for _, rt := range redirectTypes {
-		devboxNSPath := filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID), "ns", rt.procName)
+		fallbackPath := filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID), "ns", rt.procName)
+		if rt.forceFresh {
+			fallbackPath = ""
+		}
 		cur, exists := byType[rt.nsType]
 		if !exists {
 			order = append(order, rt.nsType)
-			byType[rt.nsType] = specs.LinuxNamespace{Type: rt.nsType, Path: devboxNSPath}
+			byType[rt.nsType] = specs.LinuxNamespace{Type: rt.nsType, Path: fallbackPath}
 			continue
 		}
 		if cur.Path == "" {
@@ -1055,7 +1126,7 @@ func sanitizeNamespaces(linuxSpec *specs.Linux, pol nri.Policy, procRoot, cgroup
 			continue
 		}
 		if !isAllowedNamespacePath(cur.Path, rt.procName, pol, procRoot, cgroupRoot) {
-			cur.Path = devboxNSPath
+			cur.Path = fallbackPath
 			byType[rt.nsType] = cur
 		}
 	}
@@ -1069,22 +1140,33 @@ func sanitizeNamespaces(linuxSpec *specs.Linux, pol nri.Policy, procRoot, cgroup
 
 func isAllowedNamespacePath(nsPath, procName string, pol nri.Policy, procRoot, cgroupRoot string) bool {
 	cleaned := filepath.Clean(nsPath)
-	execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
-	if procName == "net" && hasPathPrefix(cleaned, execNetnsPrefix) {
-		return true
+	if procName == "net" && pol.PrivateDir != "" {
+		execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
+		if hasPathPrefix(cleaned, execNetnsPrefix) {
+			return true
+		}
 	}
+	disallowHostNet := pol.AllowHostNetwork != nil && !*pol.AllowHostNetwork
+	if procName == "net" && disallowHostNet {
+		return false
+	}
+	disallowHostPID := pol.AllowHostPID != nil && !*pol.AllowHostPID
 	devboxNS := filepath.Clean(filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID), "ns", procName))
 	if cleaned == devboxNS {
-		return true
+		return !(procName == "pid" && disallowHostPID)
 	}
 	// Allow --net=container:<sibling> / --pid=container:<sibling> ONLY when the
-	// referenced PID belongs to the same PodCgroup.
+	// referenced PID belongs to the same PodCgroup (and when AllowHostPID=false,
+	// only sibling inner containers under <PodCgroup>/docker/*, not outer Pod processes).
 	procClean := filepath.Clean(procRoot)
 	if rel, ok := strings.CutPrefix(cleaned, procClean+"/"); ok {
 		parts := strings.Split(rel, "/")
 		if len(parts) == 3 && parts[1] == "ns" && parts[2] == procName {
 			if pid, err := strconv.Atoi(parts[0]); err == nil && pid > 1 {
-				if pidCg, _, cgErr := nri.ResolvePodCgroupsWithProc(pid, procRoot, cgroupRoot); cgErr == nil {
+				if pidCg, ctrCg, cgErr := nri.ResolvePodCgroupsWithProc(pid, procRoot, cgroupRoot); cgErr == nil {
+					if procName == "pid" && disallowHostPID {
+						return strings.HasPrefix(ctrCg, path.Join(pol.PodCgroup, "docker")+"/")
+					}
 					if hasPathPrefix(pidCg, pol.PodCgroup) {
 						return true
 					}
@@ -1118,26 +1200,37 @@ func sanitizeSpecSysctls(linuxSpec *specs.Linux, pol nri.Policy) {
 }
 
 func hasFreshNetworkNS(namespaces []specs.LinuxNamespace, pol nri.Policy) bool {
-	execNetnsPrefix := filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
+	var execNetnsPrefix string
+	if pol.PrivateDir != "" {
+		execNetnsPrefix = filepath.Clean(filepath.Join(pol.PrivateDir, "exec", "netns"))
+	}
 	for _, ns := range namespaces {
 		if ns.Type == specs.NetworkNamespace {
-			return ns.Path == "" || hasPathPrefix(filepath.Clean(ns.Path), execNetnsPrefix)
+			return ns.Path == "" || (execNetnsPrefix != "" && hasPathPrefix(filepath.Clean(ns.Path), execNetnsPrefix))
 		}
 	}
 	return false
 }
 
-func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
+func sanitizeDevices(linuxSpec *specs.Linux, pol nri.Policy) bool {
 	var allowedGPU map[[2]int64]nri.GPUDevice
-	if len(gpuDevs) > 0 {
-		allowedGPU = make(map[[2]int64]nri.GPUDevice, len(gpuDevs))
-		for _, g := range gpuDevs {
+	if len(pol.GPUDevices) > 0 {
+		allowedGPU = make(map[[2]int64]nri.GPUDevice, len(pol.GPUDevices))
+		for _, g := range pol.GPUDevices {
 			allowedGPU[[2]int64{g.Major, g.Minor}] = g
+		}
+	}
+	var allowedExtra map[[2]int64]nri.AllowedDevice
+	if len(pol.AllowedDevices) > 0 {
+		allowedExtra = make(map[[2]int64]nri.AllowedDevice, len(pol.AllowedDevices))
+		for _, ed := range pol.AllowedDevices {
+			allowedExtra[[2]int64{ed.Major, ed.Minor}] = ed
 		}
 	}
 
 	hasGPU := false
 	var usedGPUs []nri.GPUDevice
+	var usedExtra []nri.AllowedDevice
 	keptDevs := make([]specs.LinuxDevice, 0, len(linuxSpec.Devices))
 	for _, d := range linuxSpec.Devices {
 		if d.Type != "c" {
@@ -1149,10 +1242,18 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
 			continue
 		}
 		if g, ok := allowedGPU[key]; ok {
-			d.Path = g.Path
+			if g.Path != "" {
+				d.Path = g.Path
+			}
 			keptDevs = append(keptDevs, d)
 			usedGPUs = append(usedGPUs, g)
 			hasGPU = true
+		} else if ed, ok := allowedExtra[key]; ok {
+			if ed.Path != "" {
+				d.Path = ed.Path
+			}
+			keptDevs = append(keptDevs, d)
+			usedExtra = append(usedExtra, ed)
 		}
 	}
 	linuxSpec.Devices = keptDevs
@@ -1160,7 +1261,7 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
 	if linuxSpec.Resources == nil {
 		linuxSpec.Resources = &specs.LinuxResources{}
 	}
-	rules := make([]specs.LinuxDeviceCgroup, 0, 10+len(usedGPUs))
+	rules := make([]specs.LinuxDeviceCgroup, 0, 10+len(usedGPUs)+len(usedExtra))
 	rules = append(rules,
 		specs.LinuxDeviceCgroup{Allow: false, Access: "rwm"},
 		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(1), Minor: int64Ptr(3), Access: "rwm"},
@@ -1173,16 +1274,26 @@ func sanitizeDevices(linuxSpec *specs.Linux, gpuDevs []nri.GPUDevice) bool {
 		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(5), Minor: int64Ptr(2), Access: "rwm"},
 		specs.LinuxDeviceCgroup{Allow: true, Type: "c", Major: int64Ptr(136), Access: "rwm"}, // /dev/pts/*
 	)
-	if hasGPU {
-		for _, g := range usedGPUs {
-			rules = append(rules, specs.LinuxDeviceCgroup{
-				Allow:  true,
-				Type:   "c",
-				Major:  int64Ptr(g.Major),
-				Minor:  int64Ptr(g.Minor),
-				Access: "rwm",
-			})
+	seenRules := make(map[[2]int64]bool, len(usedGPUs)+len(usedExtra))
+	appendAllowCharRule := func(maj, minNum int64) {
+		key := [2]int64{maj, minNum}
+		if seenRules[key] {
+			return
 		}
+		seenRules[key] = true
+		rules = append(rules, specs.LinuxDeviceCgroup{
+			Allow:  true,
+			Type:   "c",
+			Major:  int64Ptr(maj),
+			Minor:  int64Ptr(minNum),
+			Access: "rwm",
+		})
+	}
+	for _, g := range usedGPUs {
+		appendAllowCharRule(g.Major, g.Minor)
+	}
+	for _, ed := range usedExtra {
+		appendAllowCharRule(ed.Major, ed.Minor)
 	}
 	linuxSpec.Resources.Devices = rules
 	return hasGPU
