@@ -457,6 +457,25 @@ func isCleanProxyValue(s string) bool {
 // rejects path traversal and symlinks escaping srcDir, and resolves ca = "..."
 // entries in containerd hosts.toml files into <etcUpper>/docker/certs.d/<host>/ca.crt.
 func StageRegistryCerts(srcDirs []string, etcUpper string) error {
+	return stageRegistryCerts(srcDirs, etcUpper, false, nil)
+}
+
+// StageRegistryCertsBestEffort behaves like StageRegistryCerts for host system
+// cert directories (/etc/docker/certs.d, /etc/containerd/certs.d): it still
+// rejects path traversal ("..") in filenames and hosts.toml ca entries, but
+// skips missing directories, broken symlinks, and external symlinks with warnf
+// instead of aborting daemon startup.
+func StageRegistryCertsBestEffort(srcDirs []string, etcUpper string, warnf func(string, ...any)) error {
+	return stageRegistryCerts(srcDirs, etcUpper, true, warnf)
+}
+
+func emitCertWarning(warnf func(string, ...any), format string, args ...any) {
+	if warnf != nil {
+		warnf(format, args...)
+	}
+}
+
+func stageRegistryCerts(srcDirs []string, etcUpper string, bestEffort bool, warnf func(string, ...any)) error {
 	if len(srcDirs) == 0 {
 		return nil
 	}
@@ -472,11 +491,19 @@ func StageRegistryCerts(srcDirs []string, etcUpper string) error {
 		}
 		absSrc, err := filepath.Abs(filepath.Clean(trimmed))
 		if err != nil {
+			if bestEffort {
+				emitCertWarning(warnf, "skipping cert dir %q: %v", trimmed, err)
+				continue
+			}
 			return fmt.Errorf("docker-nri: resolve cert dir %q: %w", trimmed, err)
 		}
 		info, statErr := os.Stat(absSrc)
 		if statErr != nil {
 			if os.IsNotExist(statErr) {
+				continue
+			}
+			if bestEffort {
+				emitCertWarning(warnf, "skipping cert dir %q: %v", trimmed, statErr)
 				continue
 			}
 			return fmt.Errorf("docker-nri: stat cert dir %q: %w", trimmed, statErr)
@@ -486,19 +513,32 @@ func StageRegistryCerts(srcDirs []string, etcUpper string) error {
 		}
 		evalSrc, err := filepath.EvalSymlinks(absSrc)
 		if err != nil {
+			if bestEffort {
+				emitCertWarning(warnf, "skipping cert dir %q: %v", trimmed, err)
+				continue
+			}
 			return fmt.Errorf("docker-nri: eval cert dir %q: %w", trimmed, err)
 		}
 		visited := map[string]struct{}{evalSrc: {}}
-		if err := walkRegistryCertTree(absSrc, evalSrc, absSrc, "", certsDstRoot, visited); err != nil {
+		if err := walkRegistryCertTree(absSrc, evalSrc, absSrc, "", certsDstRoot, visited, bestEffort, warnf); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func walkRegistryCertTree(rootAbs, rootEval, curAbs, relDir, certsDstRoot string, visited map[string]struct{}) error {
+func walkRegistryCertTree(
+	rootAbs, rootEval, curAbs, relDir, certsDstRoot string,
+	visited map[string]struct{},
+	bestEffort bool,
+	warnf func(string, ...any),
+) error {
 	entries, err := os.ReadDir(curAbs)
 	if err != nil {
+		if bestEffort {
+			emitCertWarning(warnf, "skipping unreadable cert dir %q: %v", curAbs, err)
+			return nil
+		}
 		return fmt.Errorf("docker-nri: read cert dir %q: %w", curAbs, err)
 	}
 	for _, e := range entries {
@@ -522,13 +562,25 @@ func walkRegistryCertTree(rootAbs, rootEval, curAbs, relDir, certsDstRoot string
 		if e.Type()&os.ModeSymlink != 0 {
 			resolved, err := filepath.EvalSymlinks(fullPath)
 			if err != nil {
+				if bestEffort {
+					emitCertWarning(warnf, "skipping broken cert symlink %s: %v", fullPath, err)
+					continue
+				}
 				return fmt.Errorf("docker-nri: resolve cert symlink %s: %w", fullPath, err)
 			}
 			if !isWithinDir(rootEval, resolved) {
+				if bestEffort {
+					emitCertWarning(warnf, "skipping external cert symlink %s -> %s (outside %s)", fullPath, resolved, rootAbs)
+					continue
+				}
 				return fmt.Errorf("docker-nri: symlink %s escapes %s", fullPath, rootAbs)
 			}
 			st, statErr := os.Stat(resolved)
 			if statErr != nil {
+				if bestEffort {
+					emitCertWarning(warnf, "skipping cert symlink target %s: %v", resolved, statErr)
+					continue
+				}
 				return fmt.Errorf("docker-nri: stat symlink target %s: %w", resolved, statErr)
 			}
 			if st.IsDir() {
@@ -536,13 +588,13 @@ func walkRegistryCertTree(rootAbs, rootEval, curAbs, relDir, certsDstRoot string
 					continue
 				}
 				visited[resolved] = struct{}{}
-				if err := walkRegistryCertTree(rootAbs, rootEval, resolved, relPath, certsDstRoot, visited); err != nil {
+				if err := walkRegistryCertTree(rootAbs, rootEval, resolved, relPath, certsDstRoot, visited, bestEffort, warnf); err != nil {
 					return err
 				}
 				continue
 			}
 			if st.Mode().IsRegular() {
-				if err := stageCertOrHostsFile(rootAbs, rootEval, resolved, relPath, certsDstRoot); err != nil {
+				if err := stageCertOrHostsFile(rootAbs, rootEval, resolved, relPath, certsDstRoot, bestEffort, warnf); err != nil {
 					return err
 				}
 			}
@@ -550,14 +602,14 @@ func walkRegistryCertTree(rootAbs, rootEval, curAbs, relDir, certsDstRoot string
 		}
 
 		if e.IsDir() {
-			if err := walkRegistryCertTree(rootAbs, rootEval, fullPath, relPath, certsDstRoot, visited); err != nil {
+			if err := walkRegistryCertTree(rootAbs, rootEval, fullPath, relPath, certsDstRoot, visited, bestEffort, warnf); err != nil {
 				return err
 			}
 			continue
 		}
 
 		if e.Type().IsRegular() {
-			if err := stageCertOrHostsFile(rootAbs, rootEval, fullPath, relPath, certsDstRoot); err != nil {
+			if err := stageCertOrHostsFile(rootAbs, rootEval, fullPath, relPath, certsDstRoot, bestEffort, warnf); err != nil {
 				return err
 			}
 		}
@@ -565,7 +617,11 @@ func walkRegistryCertTree(rootAbs, rootEval, curAbs, relDir, certsDstRoot string
 	return nil
 }
 
-func stageCertOrHostsFile(rootAbs, rootEval, srcFile, relPath, certsDstRoot string) error {
+func stageCertOrHostsFile(
+	rootAbs, rootEval, srcFile, relPath, certsDstRoot string,
+	bestEffort bool,
+	warnf func(string, ...any),
+) error {
 	base := filepath.Base(relPath)
 	if strings.EqualFold(base, "hosts.toml") {
 		hostRel := filepath.Dir(relPath)
@@ -574,12 +630,17 @@ func stageCertOrHostsFile(rootAbs, rootEval, srcFile, relPath, certsDstRoot stri
 		}
 		raw, err := readLimitedFile(srcFile, 1<<20)
 		if err != nil {
+			if bestEffort {
+				emitCertWarning(warnf, "skipping unreadable hosts.toml %s: %v", srcFile, err)
+				return nil
+			}
 			return fmt.Errorf("docker-nri: read %s: %w", srcFile, err)
 		}
 		caRefs := parseHostsTomlCA(raw)
 		if len(caRefs) == 0 {
 			return nil
 		}
+		procPrefix := extractProcRootPrefix(rootAbs)
 		var caCombined []byte
 		for _, caRef := range caRefs {
 			if hasDotDotSegment(caRef) || strings.ContainsRune(caRef, '\x00') {
@@ -589,13 +650,24 @@ func stageCertOrHostsFile(rootAbs, rootEval, srcFile, relPath, certsDstRoot stri
 			isRel := !filepath.IsAbs(caRef)
 			if isRel {
 				cand = filepath.Join(filepath.Dir(srcFile), filepath.FromSlash(caRef))
+			} else if procPrefix != "" && !isWithinDir(procPrefix, filepath.Clean(caRef)) {
+				cand = filepath.Join(procPrefix, strings.TrimPrefix(filepath.FromSlash(caRef), string(filepath.Separator)))
 			}
 			resolved, rErr := filepath.EvalSymlinks(cand)
 			if rErr != nil {
+				if bestEffort {
+					if _, lErr := os.Lstat(cand); lErr == nil {
+						emitCertWarning(warnf, "skipping broken hosts.toml ca symlink %s: %v", cand, rErr)
+					}
+				}
 				continue
 			}
 			if isRel || strings.HasPrefix(filepath.Clean(cand), rootAbs+string(filepath.Separator)) {
 				if !isWithinDir(rootEval, resolved) {
+					if bestEffort {
+						emitCertWarning(warnf, "skipping external hosts.toml ca %q -> %s (outside %s)", caRef, resolved, rootAbs)
+						continue
+					}
 					return fmt.Errorf("docker-nri: hosts.toml ca %q escapes %s", caRef, rootAbs)
 				}
 			}
@@ -605,6 +677,10 @@ func stageCertOrHostsFile(rootAbs, rootEval, srcFile, relPath, certsDstRoot stri
 			}
 			b, rErr := readLimitedFile(resolved, 4<<20)
 			if rErr != nil {
+				if bestEffort {
+					emitCertWarning(warnf, "skipping unreadable hosts.toml ca %s: %v", resolved, rErr)
+					continue
+				}
 				return fmt.Errorf("docker-nri: read ca %s: %w", resolved, rErr)
 			}
 			if len(caCombined) > 0 && caCombined[len(caCombined)-1] != '\n' {
@@ -626,6 +702,10 @@ func stageCertOrHostsFile(rootAbs, rootEval, srcFile, relPath, certsDstRoot stri
 	case ".crt", ".cert", ".key", ".pem":
 		data, err := readLimitedFile(srcFile, 4<<20)
 		if err != nil {
+			if bestEffort {
+				emitCertWarning(warnf, "skipping unreadable cert %s: %v", srcFile, err)
+				return nil
+			}
 			return fmt.Errorf("docker-nri: read cert %s: %w", srcFile, err)
 		}
 		perm := os.FileMode(0o644)
@@ -639,15 +719,62 @@ func stageCertOrHostsFile(rootAbs, rootEval, srcFile, relPath, certsDstRoot stri
 	}
 }
 
+func extractProcRootPrefix(rootAbs string) string {
+	cleaned := filepath.Clean(rootAbs)
+	after, ok := strings.CutPrefix(cleaned, "/proc/")
+	if !ok {
+		return ""
+	}
+	pidPart, rest, hasSlash := strings.Cut(after, "/")
+	if !hasSlash || pidPart == "" {
+		return ""
+	}
+	if pidPart != "self" {
+		for i := 0; i < len(pidPart); i++ {
+			if pidPart[i] < '0' || pidPart[i] > '9' {
+				return ""
+			}
+		}
+	}
+	if rest == "root" || strings.HasPrefix(rest, "root/") {
+		return "/proc/" + pidPart + "/root"
+	}
+	return ""
+}
+
 func parseHostsTomlCA(raw []byte) []string {
 	var out []string
+	inArray := false
+	var arrayBuf strings.Builder
+
+	parseArrayItems := func(inner string) {
+		for _, item := range splitTomlArrayItems(inner) {
+			if s, ok := unquoteTomlString(strings.TrimSpace(item)); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+
 	for line := range strings.SplitSeq(string(raw), "\n") {
-		stripped := stripTomlComment(line)
-		k, v, ok := strings.Cut(stripped, "=")
-		if !ok {
+		stripped := strings.TrimSpace(stripTomlComment(line))
+		if stripped == "" {
 			continue
 		}
-		if strings.TrimSpace(k) != "ca" {
+		if inArray {
+			if endIdx := findClosingBracketOutsideQuotes(stripped); endIdx >= 0 {
+				arrayBuf.WriteByte(' ')
+				arrayBuf.WriteString(stripped[:endIdx])
+				parseArrayItems(arrayBuf.String())
+				arrayBuf.Reset()
+				inArray = false
+			} else {
+				arrayBuf.WriteByte(' ')
+				arrayBuf.WriteString(stripped)
+			}
+			continue
+		}
+		k, v, ok := strings.Cut(stripped, "=")
+		if !ok || strings.TrimSpace(k) != "ca" {
 			continue
 		}
 		v = strings.TrimSpace(v)
@@ -655,17 +782,97 @@ func parseHostsTomlCA(raw []byte) []string {
 			continue
 		}
 		if strings.HasPrefix(v, "[") {
-			inner := strings.TrimSuffix(strings.TrimPrefix(v, "["), "]")
-			for item := range strings.SplitSeq(inner, ",") {
-				if s, ok := unquoteTomlString(strings.TrimSpace(item)); ok && s != "" {
-					out = append(out, s)
-				}
+			rest := v[1:]
+			if endIdx := findClosingBracketOutsideQuotes(rest); endIdx >= 0 {
+				parseArrayItems(rest[:endIdx])
+			} else {
+				inArray = true
+				arrayBuf.Reset()
+				arrayBuf.WriteString(rest)
 			}
 		} else if s, ok := unquoteTomlString(v); ok && s != "" {
 			out = append(out, s)
 		}
 	}
 	return out
+}
+
+func findClosingBracketOutsideQuotes(s string) int {
+	var inDouble, inSingle, escaped bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ']':
+			return i
+		}
+	}
+	return -1
+}
+
+func splitTomlArrayItems(s string) []string {
+	var items []string
+	var inDouble, inSingle, escaped bool
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ',':
+			items = append(items, s[start:i])
+			start = i + 1
+		}
+	}
+	if start <= len(s) {
+		items = append(items, s[start:])
+	}
+	return items
+}
+
+func matchesPodContainerdNamespace(ns, base string) bool {
+	return ns == base || ns == base+"-p" || ns == base+"_history"
 }
 
 func stripTomlComment(line string) string {

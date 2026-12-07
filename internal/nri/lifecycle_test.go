@@ -1278,3 +1278,400 @@ func TestLifecycleMaintenanceLogRotationOrphanCleanupAndMetricsSnapshot(t *testi
 		t.Fatalf("missing orphan_cleanups metric:\n%s", mw.Body.String())
 	}
 }
+
+func TestLifecycleActiveRequestsPreventsIdleAutoStop(t *testing.T) {
+	dir := newShortTempDir(t, "dnri-lc-act-")
+	procRoot, cgRoot := setupSyntheticProcAndCgroup(t, dir, 4301,
+		"/kubepods.slice/pod-act.slice", "/kubepods.slice/pod-act.slice/devbox.scope",
+		4<<30, 400000, 100000, 8192)
+
+	var mu sync.Mutex
+	alivePIDs := map[int]bool{4301: true}
+	var terminated []int
+
+	streamEntered := make(chan struct{})
+	var enteredOnce sync.Once
+	releaseStream := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() {
+		releaseOnce.Do(func() { close(releaseStream) })
+	}
+	t.Cleanup(closeRelease)
+
+	p := &Plugin{
+		HostOptDir:     filepath.Join(dir, "opt"),
+		RuntimeRoot:    filepath.Join(dir, "run"),
+		DataRoot:       filepath.Join(dir, "data"),
+		ProcRoot:       procRoot,
+		CgroupRoot:     cgRoot,
+		LXCFSRoot:      "-",
+		PrepareGuestFn: func(_, _ string) error { return nil },
+		ProcessAliveFn: func(pid int) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return alivePIDs[pid]
+		},
+		TerminateFn: func(pid int, _ time.Duration) {
+			mu.Lock()
+			delete(alivePIDs, pid)
+			terminated = append(terminated, pid)
+			mu.Unlock()
+		},
+		HasRunningContainersFn: func(string) (bool, error) {
+			return false, nil
+		},
+		SpawnDaemonFn: func(_, _, _, _, daemonSock string) (int, error) {
+			_ = os.Remove(daemonSock)
+			ln, err := net.Listen("unix", daemonSock)
+			if err != nil {
+				return 0, err
+			}
+			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_ping" {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("OK"))
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/build") {
+					enteredOnce.Do(func() { close(streamEntered) })
+					<-releaseStream
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"stream":"done"}`))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			})}
+			go func() { _ = srv.Serve(ln) }()
+			t.Cleanup(func() {
+				closeRelease()
+				_ = srv.Close()
+			})
+			mu.Lock()
+			alivePIDs[12001] = true
+			mu.Unlock()
+			return 12001, nil
+		},
+	}
+	t.Cleanup(p.CloseListenersGracefully)
+
+	pod := &api.PodSandbox{
+		Id:        "sbx-act",
+		Uid:       "uid-act-1",
+		Namespace: "default",
+		Name:      "act-pod",
+		Annotations: map[string]string{
+			AnnotationMountPrefix + "devbox":       "/run/devbox-docker",
+			AnnotationIdleTimeoutPrefix + "devbox": "25ms",
+		},
+	}
+	ctr := &api.Container{Id: "ctr-act", Name: "devbox", Pid: 4301}
+	adj, _, err := p.CreateContainer(context.Background(), pod, ctr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestSock := filepath.Join(adj.Mounts[0].Source, "docker.sock")
+	if err := p.PostCreateContainer(context.Background(), pod, ctr); err != nil {
+		t.Fatal(err)
+	}
+
+	p.mu.Lock()
+	entry := p.podsByKey["uid-act-1"]
+	p.mu.Unlock()
+	waitUntil(t, 2*time.Second, func() bool {
+		px := getAttachmentProxy(entry, "devbox")
+		return px != nil && px.IsReady()
+	}, "proxy did not become ready")
+	px := getAttachmentProxy(entry, "devbox")
+
+	// Start a long-lived streaming request; Idle Auto-Stop must skip while ActiveRequests() > 0.
+	client, closeIdle := newUnixHTTPClient(guestSock)
+	t.Cleanup(closeIdle)
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, postErr := client.Post("http://docker/v1.47/build", "application/json", strings.NewReader(`{}`))
+		if postErr != nil {
+			reqDone <- postErr
+			return
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			reqDone <- fmt.Errorf("unexpected status %d", resp.StatusCode)
+			return
+		}
+		reqDone <- nil
+	}()
+
+	select {
+	case <-streamEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("streaming request never reached upstream daemon")
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		return px.ActiveRequests() == 1
+	}, "ActiveRequests() did not become 1 during in-flight request")
+
+	p.RunMaintenanceOnce(time.Now().Add(2 * time.Minute))
+	mu.Lock()
+	gotTermDuring := append([]int(nil), terminated...)
+	mu.Unlock()
+	if len(gotTermDuring) != 0 || !px.IsReady() {
+		t.Fatalf("Idle Auto-Stop terminated daemon mid-stream: terminated=%v ready=%t", gotTermDuring, px.IsReady())
+	}
+
+	// Release streaming request; once ActiveRequests drops to 0 and idle timeout elapses, daemon stops.
+	closeRelease()
+	select {
+	case err := <-reqDone:
+		if err != nil {
+			t.Fatalf("streaming request failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("streaming request did not complete")
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		return px.ActiveRequests() == 0
+	}, "ActiveRequests() did not return to 0 after request completed")
+
+	p.RunMaintenanceOnce(time.Now().Add(4 * time.Minute))
+	mu.Lock()
+	gotTerm := append([]int(nil), terminated...)
+	mu.Unlock()
+	if len(gotTerm) != 1 || gotTerm[0] != 12001 || px.IsReady() {
+		t.Fatalf("expected daemon 12001 idle-stopped after stream finished, terminated=%v ready=%t", gotTerm, px.IsReady())
+	}
+}
+
+func TestLifecycleWatchdogEnforcedOnClientWakeRetry(t *testing.T) {
+	dir := newShortTempDir(t, "dnri-lc-wdwake-")
+	procRoot, cgRoot := setupSyntheticProcAndCgroup(t, dir, 4401,
+		"/kubepods.slice/pod-wdw.slice", "/kubepods.slice/pod-wdw.slice/devbox.scope",
+		4<<30, 400000, 100000, 8192)
+
+	rc := DefaultRuntimeConfig()
+	rc.Lifecycle.WatchdogMaxRestarts = 1
+	rc.Lifecycle.WatchdogWindow = "5m"
+
+	tracker := newDaemonServerTracker(t)
+	var mu sync.Mutex
+	alivePIDs := map[int]bool{4401: true}
+	var spawnCount atomic.Int32
+	nextPID := 21000
+
+	p := &Plugin{
+		HostOptDir:     filepath.Join(dir, "opt"),
+		RuntimeRoot:    filepath.Join(dir, "run"),
+		DataRoot:       filepath.Join(dir, "data"),
+		ProcRoot:       procRoot,
+		CgroupRoot:     cgRoot,
+		LXCFSRoot:      "-",
+		Config:         rc,
+		PrepareGuestFn: func(_, _ string) error { return nil },
+		ProcessAliveFn: func(pid int) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return alivePIDs[pid]
+		},
+		SpawnDaemonFn: func(_, _, _, _, daemonSock string) (int, error) {
+			spawnCount.Add(1)
+			if _, err := tracker.Start(daemonSock); err != nil {
+				return 0, err
+			}
+			mu.Lock()
+			nextPID++
+			pid := nextPID
+			alivePIDs[pid] = true
+			mu.Unlock()
+			return pid, nil
+		},
+	}
+	t.Cleanup(p.CloseListenersGracefully)
+
+	pod := &api.PodSandbox{
+		Id:        "sbx-wdw",
+		Uid:       "uid-wdw-1",
+		Namespace: "default",
+		Name:      "wdw-pod",
+		Annotations: map[string]string{
+			AnnotationMountPrefix + "devbox": "/run/devbox-docker",
+		},
+	}
+	ctr := &api.Container{Id: "ctr-wdw", Name: "devbox", Pid: 4401}
+	adj, _, err := p.CreateContainer(context.Background(), pod, ctr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestDir := adj.Mounts[0].Source
+	guestSock := filepath.Join(guestDir, "docker.sock")
+	if err := p.PostCreateContainer(context.Background(), pod, ctr); err != nil {
+		t.Fatal(err)
+	}
+
+	p.mu.Lock()
+	entry := p.podsByKey["uid-wdw-1"]
+	p.mu.Unlock()
+	waitUntil(t, 2*time.Second, func() bool {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return entry.started && !entry.spawning && entry.state.DockerdPID == 21001
+	}, "initial dockerd did not start")
+
+	t0 := time.Now()
+	// Crash #1 -> watchdog restarts to 21002.
+	mu.Lock()
+	delete(alivePIDs, 21001)
+	mu.Unlock()
+	p.RunMaintenanceOnce(t0)
+	waitUntil(t, 2*time.Second, func() bool {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return spawnCount.Load() == 2 && !entry.spawning && entry.state.DockerdPID == 21002
+	}, "watchdog restart #1 did not complete")
+
+	// Crash #2 -> throttled at WatchdogMaxRestarts=1.
+	mu.Lock()
+	delete(alivePIDs, 21002)
+	mu.Unlock()
+	p.RunMaintenanceOnce(t0.Add(time.Second))
+
+	// Client retry on guest socket MUST fail with 503 and NOT bypass crash-loop backoff or clear lastError.
+	client, closeIdle := newUnixHTTPClient(guestSock)
+	t.Cleanup(closeIdle)
+	resp, err := client.Get("http://docker/_ping")
+	if err != nil {
+		t.Fatalf("client GET /_ping error = %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("crash-loop client retry status = %d, want 503", resp.StatusCode)
+	}
+	if spawnCount.Load() != 2 {
+		t.Fatalf("client retry bypassed WatchdogMaxRestarts: spawnCount=%d, want 2", spawnCount.Load())
+	}
+	st, ok := readDaemonStatusFile(t, guestDir)
+	if !ok || st.State != "failed" || st.LastError == "" {
+		t.Fatalf("status.json cleared or not failed after client wake retry: (%+v, ok=%t)", st, ok)
+	}
+}
+
+func TestLifecycleStopContainerDiskFallbackAndConcurrentCreate(t *testing.T) {
+	dir := newShortTempDir(t, "dnri-lc-conc-")
+	procRoot, cgRoot := setupSyntheticProcAndCgroup(t, dir, 5101,
+		"/kubepods.slice/pod-conc.slice", "/kubepods.slice/pod-conc.slice/devbox.scope",
+		8<<30, 800000, 100000, 8192)
+	if err := os.MkdirAll(filepath.Join(procRoot, "5102", "root", "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(procRoot, "5102", "cgroup"), []byte("0::/kubepods.slice/pod-conc.slice/devbox.scope\n"), 0o644)
+
+	alivePIDs := map[int]bool{5101: true, 5102: true}
+	p1 := &Plugin{
+		HostOptDir:     filepath.Join(dir, "opt"),
+		RuntimeRoot:    filepath.Join(dir, "run"),
+		DataRoot:       filepath.Join(dir, "data"),
+		ProcRoot:       procRoot,
+		CgroupRoot:     cgRoot,
+		LXCFSRoot:      "-",
+		PrepareGuestFn: func(_, _ string) error { return nil },
+		ProcessAliveFn: func(pid int) bool { return alivePIDs[pid] },
+	}
+	t.Cleanup(p1.CloseListenersGracefully)
+
+	pod := &api.PodSandbox{
+		Id:        "sbx-conc",
+		Uid:       "uid-conc-1",
+		Namespace: "default",
+		Name:      "conc-pod",
+		Annotations: map[string]string{
+			AnnotationMountPrefix + "devbox":      "/run/devbox-docker",
+			AnnotationLazyStartPrefix + "devbox":  "true",
+			AnnotationMountPrefix + "sidecar":     "/run/sidecar-docker",
+			AnnotationLazyStartPrefix + "sidecar": "true",
+		},
+	}
+	ctr1 := &api.Container{Id: "cid-conc-1", Name: "devbox", Pid: 5101}
+	ctr2 := &api.Container{Id: "cid-conc-2", Name: "sidecar", Pid: 5102}
+
+	var wg sync.WaitGroup
+	var err1, err2 error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _, err1 = p1.CreateContainer(context.Background(), pod, ctr1)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _, err2 = p1.CreateContainer(context.Background(), pod, ctr2)
+	}()
+	wg.Wait()
+	if err1 != nil || err2 != nil {
+		t.Fatalf("concurrent CreateContainer failed: err1=%v err2=%v", err1, err2)
+	}
+
+	p1.mu.Lock()
+	entry := p1.podsByKey["uid-conc-1"]
+	p1.mu.Unlock()
+	if entry == nil {
+		t.Fatal("missing pod entry after concurrent CreateContainer")
+	}
+
+	entry.mu.Lock()
+	attCount := len(entry.attachments)
+	primaryName := entry.state.Policy.ContainerName
+	entry.mu.Unlock()
+	if attCount != 2 {
+		t.Fatalf("attachment count = %d, want 2 (concurrent CreateContainer raced)", attCount)
+	}
+
+	primaryCtr, secondaryCtr := ctr1, ctr2
+	if primaryName == "sidecar" {
+		primaryCtr, secondaryCtr = ctr2, ctr1
+	}
+
+	// Simulate fresh Plugin without in-memory entry calling StopContainer disk-fallback on primary.
+	p1.CloseListenersGracefully()
+	delete(alivePIDs, int(primaryCtr.GetPid()))
+	p2 := &Plugin{
+		HostOptDir:     filepath.Join(dir, "opt"),
+		RuntimeRoot:    filepath.Join(dir, "run"),
+		DataRoot:       filepath.Join(dir, "data"),
+		ProcRoot:       procRoot,
+		CgroupRoot:     cgRoot,
+		LXCFSRoot:      "-",
+		ProcessAliveFn: func(pid int) bool { return alivePIDs[pid] },
+	}
+	t.Cleanup(p2.CloseListenersGracefully)
+
+	if _, err := p2.StopContainer(context.Background(), pod, primaryCtr); err != nil {
+		t.Fatalf("StopContainer(disk fallback) error = %v", err)
+	}
+
+	rawState, err := os.ReadFile(filepath.Join(dir, "run", "uid-conc-1", "private", "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st PodState
+	if err := json.Unmarshal(rawState, &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Attachments) != 1 || st.Policy.ContainerName != secondaryCtr.GetName() ||
+		st.Policy.DevboxPID != int(secondaryCtr.GetPid()) {
+		t.Fatalf("disk fallback StopContainer did not promote remaining container %q: %+v",
+			secondaryCtr.GetName(), st)
+	}
+
+	// Recover via Synchronize: promoted secondary container must retain its BindKeyPrefix.
+	if _, err := p2.Synchronize(context.Background(), []*api.PodSandbox{pod}, []*api.Container{secondaryCtr}); err != nil {
+		t.Fatalf("Synchronize() error = %v", err)
+	}
+	p2.mu.Lock()
+	recEntry := p2.podsByKey["uid-conc-1"]
+	p2.mu.Unlock()
+	if recEntry == nil {
+		t.Fatal("recoverFromDisk did not restore remaining attachment")
+	}
+	recProxy := getAttachmentProxy(recEntry, secondaryCtr.GetName())
+	if recProxy == nil || recProxy.BindKeyPrefix != secondaryCtr.GetName()+"\x00" {
+		t.Fatalf("recovered promoted secondary BindKeyPrefix = %v, want %q",
+			recProxy, secondaryCtr.GetName()+"\x00")
+	}
+}

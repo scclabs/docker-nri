@@ -19,6 +19,7 @@ package nri
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -385,6 +386,98 @@ func TestStageRegistryCertsAndSecurityChecks(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(travDir, "evil.io", "hosts.toml"), []byte("ca = \"../../outside.crt\"\n"), 0o644)
 	if err := StageRegistryCerts([]string{travDir}, etcUpper); err == nil {
 		t.Fatal("expected .. traversal in hosts.toml ca to be rejected")
+	}
+}
+
+func TestStageRegistryCertsBestEffortAndMultilineHostsToml(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "host-certs")
+	etcUpper := filepath.Join(tmp, "etc-upper")
+
+	// Valid registry with multiline ca = [ ... ] in hosts.toml (with comments and trailing comma).
+	regDir := filepath.Join(srcDir, "reg.internal:5000")
+	if err := os.MkdirAll(regDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(regDir, "ca1.pem"), []byte("CA-ONE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(regDir, "ca2.pem"), []byte("CA-TWO\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hostsToml := `
+server = "https://reg.internal:5000"
+[host."https://mirror.internal:5000"]
+  ca = [
+    "ca1.pem", # primary root
+    'ca2.pem', # secondary root
+  ]
+`
+	if err := os.WriteFile(filepath.Join(regDir, "hosts.toml"), []byte(hostsToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dangling symlink and external symlink inside srcDir must be skipped with warnings instead of aborting.
+	badDir := filepath.Join(srcDir, "broken.local")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(tmp, "nonexistent.crt"), filepath.Join(badDir, "dangling.crt")); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(tmp, "outside.crt")
+	if err := os.WriteFile(outsideFile, []byte("OUTSIDE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(badDir, "external.crt")); err != nil {
+		t.Fatal(err)
+	}
+
+	var warns []string
+	err := StageRegistryCertsBestEffort(
+		[]string{filepath.Join(tmp, "missing-dir"), srcDir},
+		etcUpper,
+		func(format string, args ...any) {
+			warns = append(warns, fmt.Sprintf(format, args...))
+		},
+	)
+	if err != nil {
+		t.Fatalf("StageRegistryCertsBestEffort() error = %v", err)
+	}
+	if len(warns) < 2 {
+		t.Fatalf("expected warnings for dangling and external symlinks, got %v", warns)
+	}
+	gotCA, err := os.ReadFile(filepath.Join(etcUpper, "docker", "certs.d", "reg.internal:5000", "ca.crt"))
+	if err != nil || string(gotCA) != "CA-ONE\nCA-TWO\n" {
+		t.Fatalf("staged multiline hosts.toml ca.crt = (%q, %v), want %q", string(gotCA), err, "CA-ONE\\nCA-TWO\\n")
+	}
+
+	// Path traversal in hosts.toml ca must STILL be rejected even in best-effort mode.
+	travDir := filepath.Join(tmp, "trav-best-effort")
+	_ = os.MkdirAll(filepath.Join(travDir, "evil.io"), 0o755)
+	_ = os.WriteFile(filepath.Join(travDir, "evil.io", "hosts.toml"), []byte("ca = [\n  \"../../outside.crt\"\n]\n"), 0o644)
+	if err := StageRegistryCertsBestEffort([]string{travDir}, etcUpper, nil); err == nil {
+		t.Fatal("expected .. traversal in hosts.toml ca to be rejected in best-effort mode")
+	}
+
+	// Verify procRootPrefix & exact containerd namespace matching.
+	if got := extractProcRootPrefix("/proc/1/root/etc/containerd/certs.d"); got != "/proc/1/root" {
+		t.Fatalf("extractProcRootPrefix() = %q, want /proc/1/root", got)
+	}
+	if got := extractProcRootPrefix("/etc/containerd/certs.d"); got != "" {
+		t.Fatalf("extractProcRootPrefix(/etc/...) = %q, want empty", got)
+	}
+	base := ContainerdNamespace("pod-a")
+	if !matchesPodContainerdNamespace(base, base) ||
+		!matchesPodContainerdNamespace(base+"-p", base) ||
+		!matchesPodContainerdNamespace(base+"_history", base) {
+		t.Fatal("expected exact base, -p, and _history namespaces to match")
+	}
+	if matchesPodContainerdNamespace(ContainerdNamespace("pod-a-2"), base) ||
+		matchesPodContainerdNamespace(ContainerdNamespace("pod-a_extra"), base) {
+		t.Fatal("prefix-colliding pod namespace must not match")
 	}
 }
 

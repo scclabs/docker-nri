@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -697,12 +698,18 @@ func TestProxyAllowedDevicesCDIGPUsAndPodExtraHosts(t *testing.T) {
 		t.Fatalf("combined Devices = %+v, want 4 (tun, uverbs0->uverbs2, nvidia1->nvidia5, nvidiactl)", devs)
 	}
 	gotByCtr := map[string]string{}
+	gotPerms := map[string]any{}
 	for _, item := range devs {
 		m, _ := item.(map[string]any)
-		if m["CgroupPermissions"] != "rwm" {
-			t.Fatalf("device %+v missing CgroupPermissions=rwm", m)
-		}
-		gotByCtr[m["PathInContainer"].(string)] = m["PathOnHost"].(string)
+		ctrPath := m["PathInContainer"].(string)
+		gotByCtr[ctrPath] = m["PathOnHost"].(string)
+		gotPerms[ctrPath] = m["CgroupPermissions"]
+	}
+	if gotPerms["/dev/net/tun"] != "r" ||
+		gotPerms["/dev/infiniband/uverbs0"] != "rwm" ||
+		gotPerms["/dev/nvidia1"] != "rwm" ||
+		gotPerms["/dev/nvidiactl"] != "rwm" {
+		t.Fatalf("unexpected device CgroupPermissions: %+v", gotPerms)
 	}
 	if gotByCtr["/dev/net/tun"] != "/dev/net/tun" ||
 		gotByCtr["/dev/infiniband/uverbs0"] != "/dev/infiniband/uverbs2" ||
@@ -858,5 +865,256 @@ func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
 	p1Restage.RestagePersistedBinds(pol1)
 	if p1Restage.StagedBindCount() != 1 {
 		t.Fatalf("RestagePersistedBinds count = %d, want 1", p1Restage.StagedBindCount())
+	}
+}
+
+func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	polPrimary := Policy{
+		PodKey:         "pod-mc-prim",
+		DevboxPID:      1111,
+		MountPath:      "/run/devbox-docker",
+		PersistentData: true,
+		BindsDir:       filepath.Join(tmp, "binds"),
+		DataDir:        dataDir,
+	}
+	polSidecar := Policy{
+		PodKey:         "pod-mc-prim",
+		DevboxPID:      2222,
+		MountPath:      "/run/sidecar-docker",
+		PersistentData: true,
+		BindsDir:       filepath.Join(tmp, "binds"),
+		DataDir:        dataDir,
+	}
+
+	pPrimary := NewPodProxy(polPrimary, filepath.Join(tmp, "g1.sock"), filepath.Join(tmp, "d.sock"))
+	// Primary proxy uses empty BindKeyPrefix "".
+	pSidecar := NewPodProxy(polSidecar, filepath.Join(tmp, "g2.sock"), filepath.Join(tmp, "d.sock"))
+	pSidecar.BindKeyPrefix = "sidecar\x00"
+
+	stageFn := func(pid int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+		k := CanonicalBindKey(rawSrc)
+		return k, filepath.Join(bindsDir, k), true, nil
+	}
+	pPrimary.StageBindFn = stageFn
+	pSidecar.StageBindFn = stageFn
+	pPrimary.UnmountBindFn = func(string) error { return nil }
+	pSidecar.UnmountBindFn = func(string) error { return nil }
+
+	_, keysP1, _, err := pPrimary.rewriteContainerCreate(polPrimary, map[string]any{
+		"Image":      "alpine",
+		"HostConfig": map[string]any{"Binds": []any{"/workspace/primary:/w"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, keysS1, _, err := pSidecar.rewriteContainerCreate(polSidecar, map[string]any{
+		"Image":      "alpine",
+		"HostConfig": map[string]any{"Binds": []any{"/workspace/sidecar:/w"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Saving again from primary (BindKeyPrefix == "") MUST NOT clobber sidecar's entry!
+	_, keysP2, _, err := pPrimary.rewriteContainerCreate(polPrimary, map[string]any{
+		"Image":      "alpine",
+		"HostConfig": map[string]any{"Binds": []any{"/workspace/primary2:/w2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pPrimary.releasePendingBinds(keysP1, "cid-p1")
+	pPrimary.releasePendingBinds(keysP2, "cid-p2")
+	pSidecar.releasePendingBinds(keysS1, "cid-s1")
+
+	rawManifest, err := os.ReadFile(filepath.Join(dataDir, PersistedBindsFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]string
+	if err := json.Unmarshal(rawManifest, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 3 || saved[keysP1[0]] != "/workspace/primary" || saved[keysP2[0]] != "/workspace/primary2" || saved[keysS1[0]] != "/workspace/sidecar" {
+		t.Fatalf("manifest lost entries across primary/secondary saves: %+v", saved)
+	}
+
+	// Restage on primary restages ONLY primary's 2 paths.
+	var primaryRestaged []string
+	pPrimRestage := NewPodProxy(polPrimary, filepath.Join(tmp, "g1b.sock"), filepath.Join(tmp, "d.sock"))
+	pPrimRestage.StageBindFn = func(_ int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+		primaryRestaged = append(primaryRestaged, rawSrc)
+		k := CanonicalBindKey(rawSrc)
+		return k, filepath.Join(bindsDir, k), true, nil
+	}
+	pPrimRestage.RestagePersistedBinds(polPrimary)
+	slices.Sort(primaryRestaged)
+	if !slices.Equal(primaryRestaged, []string{"/workspace/primary", "/workspace/primary2"}) {
+		t.Fatalf("primary RestagePersistedBinds = %v, want [/workspace/primary /workspace/primary2]", primaryRestaged)
+	}
+
+	// Restage on sidecar restages ONLY sidecar's 1 path.
+	var sidecarRestaged []string
+	pSideRestage := NewPodProxy(polSidecar, filepath.Join(tmp, "g2b.sock"), filepath.Join(tmp, "d.sock"))
+	pSideRestage.BindKeyPrefix = "sidecar\x00"
+	pSideRestage.StageBindFn = func(_ int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+		sidecarRestaged = append(sidecarRestaged, rawSrc)
+		k := CanonicalBindKey(rawSrc)
+		return k, filepath.Join(bindsDir, k), true, nil
+	}
+	pSideRestage.RestagePersistedBinds(polSidecar)
+	if !slices.Equal(sidecarRestaged, []string{"/workspace/sidecar"}) {
+		t.Fatalf("sidecar RestagePersistedBinds = %v, want [/workspace/sidecar]", sidecarRestaged)
+	}
+}
+
+func TestProxyExtraAllowedCapabilitiesTmpfsOptionsAndFailClosedMaxContainers(t *testing.T) {
+	shortDir, err := os.MkdirTemp("/tmp", "dnri-cap-tmpfs-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+
+	daemonSock := filepath.Join(shortDir, "d.sock")
+	guestSock := filepath.Join(shortDir, "g.sock")
+
+	var mu sync.Mutex
+	var lastCreate map[string]any
+	var failContainerCount atomic.Bool
+
+	ln, err := net.Listen("unix", daemonSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/_ping":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			if failContainerCount.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("[]"))
+		case strings.HasSuffix(r.URL.Path, "/containers/create"):
+			raw, _ := io.ReadAll(r.Body)
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			mu.Lock()
+			lastCreate = m
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"Id":"cid-1"}`))
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	pol := Policy{
+		PodKey:                   "pod-cap-tmpfs",
+		DevboxPID:                os.Getpid(),
+		MemoryLimitBytes:         1 << 30, // 1 GiB
+		ExtraAllowedCapabilities: []string{"CAP_NET_RAW", "ipc_lock"},
+		MaxContainersPerPod:      5,
+		AllowedDevices: []AllowedDevice{
+			{HostPath: "/dev/net/tun", Path: "/dev/net/tun", Major: 10, Minor: 200},
+		},
+	}
+	proxy := NewPodProxy(pol, guestSock, daemonSock)
+	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.CloseListener)
+	proxy.WaitUntilDaemonReady()
+
+	client, closeIdle := newUnixHTTPClient(guestSock)
+	t.Cleanup(closeIdle)
+
+	// 1. ExtraAllowedCapabilities preserved (without CAP_ prefix) & TmpfsOptions.Options sanitized.
+	reqBody := map[string]any{
+		"Image": "alpine",
+		"HostConfig": map[string]any{
+			"CapAdd": []string{"net_raw", "CAP_IPC_LOCK", "CAP_SYS_ADMIN", "CHOWN"},
+			"Mounts": []map[string]any{
+				{
+					"Type":   "tmpfs",
+					"Target": "/scratch",
+					"TmpfsOptions": map[string]any{
+						"SizeBytes": 8 << 30,
+						"Options":   []string{"rw", "suid", "dev", "size=4Gi"},
+					},
+				},
+			},
+		},
+	}
+	rawBody, _ := json.Marshal(reqBody)
+	resp, err := client.Post("http://docker/v1.47/containers/create", "application/json", bytes.NewReader(rawBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /containers/create status = %d, want 201", resp.StatusCode)
+	}
+
+	mu.Lock()
+	hc, _ := lastCreate["HostConfig"].(map[string]any)
+	mu.Unlock()
+
+	rawCaps, _ := hc["CapAdd"].([]any)
+	var gotCaps []string
+	for _, c := range rawCaps {
+		gotCaps = append(gotCaps, c.(string))
+	}
+	if !slices.Equal(gotCaps, []string{"NET_RAW", "IPC_LOCK", "CHOWN"}) {
+		t.Fatalf("CapAdd = %v, want [NET_RAW IPC_LOCK CHOWN]", gotCaps)
+	}
+
+	mounts, _ := hc["Mounts"].([]any)
+	m0, _ := mounts[0].(map[string]any)
+	tOpts, _ := m0["TmpfsOptions"].(map[string]any)
+	if sz, ok := toInt64(tOpts["SizeBytes"]); !ok || sz != 1<<30 {
+		t.Fatalf("TmpfsOptions.SizeBytes = %v, want 1GiB (%d)", tOpts["SizeBytes"], int64(1<<30))
+	}
+	rawTmpfsOpts, _ := tOpts["Options"].([]any)
+	var gotTmpfsOpts []string
+	for _, o := range rawTmpfsOpts {
+		gotTmpfsOpts = append(gotTmpfsOpts, o.(string))
+	}
+	if slices.Contains(gotTmpfsOpts, "suid") || slices.Contains(gotTmpfsOpts, "dev") ||
+		!slices.Contains(gotTmpfsOpts, "nosuid") || !slices.Contains(gotTmpfsOpts, "nodev") ||
+		!slices.Contains(gotTmpfsOpts, "size=1073741824") {
+		t.Fatalf("TmpfsOptions.Options = %v, want nosuid,nodev and clamped size=1073741824 without suid/dev", gotTmpfsOpts)
+	}
+
+	// 2. Invalid device CgroupPermissions rejected with 400.
+	badPermBody := `{"Image":"alpine","HostConfig":{"Devices":[{"PathOnHost":"/dev/net/tun","PathInContainer":"/dev/net/tun","CgroupPermissions":"rwmx"}]}}`
+	respPerm, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(badPermBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respPerm.Body.Close()
+	if respPerm.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid CgroupPermissions status = %d, want 400", respPerm.StatusCode)
+	}
+
+	// 3. MaxContainersPerPod fails closed with 503 when container count query fails.
+	failContainerCount.Store(true)
+	resp503, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(`{"Image":"alpine"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp503.Body.Close()
+	if resp503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("countPodContainers failure with MaxContainersPerPod>0 status = %d, want 503", resp503.StatusCode)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -102,7 +103,7 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		return fmt.Errorf("invalid devbox PID %d in policy", policy.DevboxPID)
 	}
 
-	// Snapshot the Pod's /etc/resolv.conf, /etc/hosts, and host Docker Hub mirrors before switching namespaces.
+	// Snapshot the Pod's /etc/resolv.conf and /etc/hosts before switching namespaces.
 	resolvBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/resolv.conf", policy.DevboxPID))
 	if err != nil || len(bytes.TrimSpace(resolvBytes)) == 0 {
 		resolvBytes = []byte("nameserver 8.8.8.8\n")
@@ -110,8 +111,10 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	hostsBytes, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/hosts", policy.DevboxPID))
 	mergedHosts := buildDaemonHostsFile(hostsBytes, policy.PodExtraHosts)
 
-	mirrors := discoverHostDockerMirrors("/proc/1/root/etc/containerd/certs.d/docker.io/hosts.toml")
 	etcOvlDir := filepath.Join(policy.PrivateDir, "etc-ovl")
+	_ = os.RemoveAll(etcOvlDir)
+	cleanupDeadEtcOvlDirs(policy.PrivateDir)
+
 	etcUpper := filepath.Join(etcOvlDir, "upper")
 	etcWork := filepath.Join(etcOvlDir, "work")
 	if err := os.MkdirAll(etcUpper, 0o755); err != nil {
@@ -127,35 +130,54 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		return fmt.Errorf("stage hosts: %w", err)
 	}
 
-	certSrcDirs := []string{
-		"/proc/1/root/etc/docker/certs.d",
-		"/proc/1/root/etc/containerd/certs.d",
-	}
+	// Stage explicit user RegistryCertsDir BEFORE setns("/proc/1/ns/mnt") so paths
+	// inside the DaemonSet container (e.g. /etc/docker-nri/certs.d) resolve cleanly;
+	// defer host-only paths (missing in container or prefixed with /proc/1/root) to
+	// run after setns("/proc/1/ns/mnt") without /proc/1/root EvalSymlinks collapse.
+	userCertsStage := filepath.Join(policy.PrivateDir, "user-certs-stage")
+	_ = os.RemoveAll(userCertsStage)
+	hasUserCertsStage := false
+	var pendingHostCertDir string
 	if policy.DaemonTemplate != nil && strings.TrimSpace(policy.DaemonTemplate.RegistryCertsDir) != "" {
 		dir := strings.TrimSpace(policy.DaemonTemplate.RegistryCertsDir)
-		certSrcDirs = append(certSrcDirs, dir)
-		if !strings.HasPrefix(dir, "/proc/1/root/") {
-			if _, sErr := os.Stat(dir); os.IsNotExist(sErr) {
-				certSrcDirs = append(certSrcDirs, filepath.Join("/proc/1/root", strings.TrimPrefix(dir, "/")))
+		if dir == "/proc/1/root" || strings.HasPrefix(dir, "/proc/1/root/") {
+			trimmed := strings.TrimPrefix(dir, "/proc/1/root")
+			if trimmed == "" {
+				trimmed = "/"
 			}
+			pendingHostCertDir = trimmed
+		} else if info, sErr := os.Stat(dir); sErr == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("registryCertsDir %q is not a directory", dir)
+			}
+			if err := StageRegistryCerts([]string{dir}, userCertsStage); err != nil {
+				_ = os.RemoveAll(userCertsStage)
+				return fmt.Errorf("stage registry certs: %w", err)
+			}
+			hasUserCertsStage = true
+		} else if os.IsNotExist(sErr) {
+			pendingHostCertDir = dir
+		} else {
+			return fmt.Errorf("stat registryCertsDir %q: %w", dir, sErr)
 		}
-	}
-	if err := StageRegistryCerts(certSrcDirs, etcUpper); err != nil {
-		return fmt.Errorf("stage registry certs: %w", err)
 	}
 
 	daemonCgDir, err := PreparePodCgroupsWithLimit("/sys/fs/cgroup", policy.PodCgroup, policy.ContainerCgroup, policy.DefaultInnerPidsLimit)
 	if err != nil {
+		_ = os.RemoveAll(userCertsStage)
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(daemonCgDir, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
+		_ = os.RemoveAll(userCertsStage)
 		return fmt.Errorf("join cgroup %s: %w", daemonCgDir, err)
 	}
 
 	if err := setnsByPath("/proc/1/ns/cgroup", unix.CLONE_NEWCGROUP); err != nil {
+		_ = os.RemoveAll(userCertsStage)
 		return fmt.Errorf("join host cgroupns: %w", err)
 	}
 	if err := setnsByPath(fmt.Sprintf("/proc/%d/ns/net", policy.DevboxPID), unix.CLONE_NEWNET); err != nil {
+		_ = os.RemoveAll(userCertsStage)
 		return fmt.Errorf("join pod netns: %w", err)
 	}
 	_ = setnsByPath(fmt.Sprintf("/proc/%d/ns/uts", policy.DevboxPID), unix.CLONE_NEWUTS)
@@ -163,8 +185,49 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	mtu := detectPrimaryMTU()
 
 	if err := setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS); err != nil {
+		_ = os.RemoveAll(userCertsStage)
 		return fmt.Errorf("join host mntns: %w", err)
 	}
+
+	// Now "/" IS the host rootfs: discover host mirrors and best-effort stage
+	// host /etc/docker/certs.d and /etc/containerd/certs.d without /proc/1/root collapse.
+	mirrors := discoverHostDockerMirrors("/etc/containerd/certs.d/docker.io/hosts.toml")
+	if err := StageRegistryCertsBestEffort(
+		[]string{"/etc/docker/certs.d", "/etc/containerd/certs.d"},
+		etcUpper,
+		func(format string, args ...any) {
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri --spawn-daemon warning: "+format+"\n", args...)
+		},
+	); err != nil {
+		_ = os.RemoveAll(userCertsStage)
+		return fmt.Errorf("stage host registry certs: %w", err)
+	}
+	if pendingHostCertDir != "" {
+		if info, sErr := os.Stat(pendingHostCertDir); sErr == nil {
+			if !info.IsDir() {
+				_ = os.RemoveAll(userCertsStage)
+				return fmt.Errorf("registryCertsDir %q is not a directory", pendingHostCertDir)
+			}
+			if err := StageRegistryCerts([]string{pendingHostCertDir}, etcUpper); err != nil {
+				_ = os.RemoveAll(userCertsStage)
+				return fmt.Errorf("stage registry certs: %w", err)
+			}
+		} else if !os.IsNotExist(sErr) {
+			_ = os.RemoveAll(userCertsStage)
+			return fmt.Errorf("stat registryCertsDir %q: %w", pendingHostCertDir, sErr)
+		}
+	}
+	if hasUserCertsStage {
+		stagedDockerDir := filepath.Join(userCertsStage, "docker")
+		if _, sErr := os.Stat(stagedDockerDir); sErr == nil {
+			if cpErr := copyDirTree(stagedDockerDir, filepath.Join(etcUpper, "docker")); cpErr != nil {
+				_ = os.RemoveAll(userCertsStage)
+				return fmt.Errorf("merge user registry certs: %w", cpErr)
+			}
+		}
+		_ = os.RemoveAll(userCertsStage)
+	}
+
 	// Ensure both the runtime root (/run/docker-nri) and data root
 	// (/var/lib/docker-nri) are genuine MS_SHARED mount points in host
 	// /proc/1/ns/mnt before cloning our private MountNS, so dockerd's container
@@ -205,7 +268,23 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	}
 	ovlOpts := fmt.Sprintf("lowerdir=/etc,upperdir=%s,workdir=%s", etcUpper, etcWork)
 	if err := unix.Mount("overlay", "/etc", "overlay", 0, ovlOpts); err != nil {
-		return fmt.Errorf("overlay /etc for resolv.conf: %w", err)
+		if !errors.Is(err, unix.EBUSY) {
+			return fmt.Errorf("overlay /etc for resolv.conf: %w", err)
+		}
+		altOvlDir := filepath.Join(policy.PrivateDir, fmt.Sprintf("etc-ovl-%d", os.Getpid()))
+		_ = os.RemoveAll(altOvlDir)
+		altUpper := filepath.Join(altOvlDir, "upper")
+		altWork := filepath.Join(altOvlDir, "work")
+		if cpErr := copyDirTree(etcUpper, altUpper); cpErr != nil {
+			return fmt.Errorf("overlay /etc EBUSY fallback copy upper: %w", cpErr)
+		}
+		if mkErr := os.MkdirAll(altWork, 0o755); mkErr != nil {
+			return fmt.Errorf("overlay /etc EBUSY fallback mkdir work: %w", mkErr)
+		}
+		altOpts := fmt.Sprintf("lowerdir=/etc,upperdir=%s,workdir=%s", altUpper, altWork)
+		if err2 := unix.Mount("overlay", "/etc", "overlay", 0, altOpts); err2 != nil {
+			return fmt.Errorf("overlay /etc for resolv.conf (retry %s): %w", altOvlDir, err2)
+		}
 	}
 
 	execRoot := filepath.Join(policy.PrivateDir, "exec")
@@ -248,6 +327,79 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		}
 	}
 	return unix.Exec(dockerdBin, []string{"dockerd", "--config-file=" + cfgPath}, env)
+}
+
+func cleanupDeadEtcOvlDirs(privateDir string) {
+	entries, err := os.ReadDir(privateDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "etc-ovl-") {
+			continue
+		}
+		pidStr := strings.TrimPrefix(e.Name(), "etc-ovl-")
+		pid, pErr := strconv.Atoi(pidStr)
+		if pErr == nil && !ProcessAlive(pid) {
+			_ = os.RemoveAll(filepath.Join(privateDir, e.Name()))
+		}
+	}
+}
+
+func copyDirTree(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(srcPath string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, srcPath)
+		if err != nil {
+			return err
+		}
+		dstPath := dstDir
+		if rel != "." {
+			dstPath = filepath.Join(dstDir, rel)
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return iErr
+		}
+		if d.IsDir() {
+			perm := info.Mode().Perm()
+			if perm == 0 {
+				perm = 0o755
+			}
+			return os.MkdirAll(dstPath, perm)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		return copyFileWithMode(srcPath, dstPath, info.Mode().Perm())
+	})
+}
+
+func copyFileWithMode(srcPath, dstPath string, perm fs.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if err := dst.Chmod(perm); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	return dst.Close()
 }
 
 func buildDaemonHostsFile(hostsBytes []byte, extraHosts []string) []byte {
@@ -495,7 +647,7 @@ func PurgeContainerdNamespace(hostOptDir, containerdSock, ns string) {
 	if err == nil {
 		for cand := range strings.SplitSeq(string(out), "\n") {
 			cand = strings.TrimSpace(cand)
-			if cand == ns || strings.HasPrefix(cand, ns+"-") || strings.HasPrefix(cand, ns+"_") {
+			if matchesPodContainerdNamespace(cand, ns) {
 				if !slices.Contains(targets, cand) {
 					targets = append(targets, cand)
 				}
@@ -535,7 +687,7 @@ func SweepOrphanContainerdNamespacesCount(hostOptDir, containerdSock string, liv
 		isLive := false
 		for key := range liveKeys {
 			base := ContainerdNamespace(key)
-			if ns == base || strings.HasPrefix(ns, base+"-") || strings.HasPrefix(ns, base+"_") {
+			if matchesPodContainerdNamespace(ns, base) {
 				isLive = true
 				break
 			}

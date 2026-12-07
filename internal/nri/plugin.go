@@ -53,6 +53,7 @@ type podEntry struct {
 	state        PodState
 	attachments  map[string]*containerAttachment
 	spawning     bool
+	stopping     bool
 	started      bool
 	idleStopped  bool
 	restartTimes []time.Time
@@ -92,6 +93,7 @@ type Plugin struct {
 	podsByKey    map[string]*podEntry
 	keyBySandbox map[string]string
 	tearingDown  map[string]chan struct{}
+	creating     map[string]chan struct{}
 
 	lxcfsCacheMu    sync.Mutex
 	lxcfsCachedAt   time.Time
@@ -109,6 +111,9 @@ func (p *Plugin) initMapsLocked() {
 	}
 	if p.tearingDown == nil {
 		p.tearingDown = map[string]chan struct{}{}
+	}
+	if p.creating == nil {
+		p.creating = map[string]chan struct{}{}
 	}
 }
 
@@ -229,6 +234,13 @@ func (p *Plugin) teardownWaitMax() time.Duration {
 		return p.TeardownWaitMax
 	}
 	return 1500 * time.Millisecond
+}
+
+func (p *Plugin) createTeardownWaitMax() time.Duration {
+	if p.TeardownWaitMax > 0 {
+		return p.TeardownWaitMax
+	}
+	return 5 * time.Second
 }
 
 func (p *Plugin) logf(format string, args ...any) {
@@ -559,7 +571,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			entry.idleStopped = true
 		}
 
-		primaryGuestDir := filepath.Join(p.runtimeRoot(), st.Policy.PodKey, "guest")
+		primaryGuestDir := filepath.Join(p.runtimeRoot(), podKey, "guest")
 		attNames := make([]string, 0, len(st.Attachments))
 		for name := range st.Attachments {
 			attNames = append(attNames, name)
@@ -584,7 +596,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			att.GuestSock = guestSock
 			st.Attachments[name] = att
 
-			isPrimary := guestSock == st.GuestSock || filepath.Clean(att.GuestDir) == filepath.Clean(primaryGuestDir)
+			isPrimary := filepath.Clean(att.GuestDir) == filepath.Clean(primaryGuestDir)
 			attPol := attachmentPolicy(st.Policy, att)
 			proxy := p.newConfiguredProxy(attPol, guestSock, st.DaemonSock)
 			if !isPrimary {
@@ -667,14 +679,35 @@ func (p *Plugin) CreateContainer(
 		return nil, nil, err
 	}
 
-	// Wait if an earlier teardown for the same deterministic podKey is finishing.
-	p.mu.Lock()
-	p.initMapsLocked()
-	prevWait := p.tearingDown[podKey]
-	p.mu.Unlock()
-	if prevWait != nil {
-		waitBounded(prevWait, p.teardownWaitMax())
+	// Serialize CreateContainer per podKey and wait for any in-flight teardown
+	// so concurrent multi-container creation never races on existingEntry == nil.
+	var createDoneCh chan struct{}
+	for {
+		p.mu.Lock()
+		p.initMapsLocked()
+		if prevWait := p.tearingDown[podKey]; prevWait != nil {
+			p.mu.Unlock()
+			waitBounded(prevWait, p.createTeardownWaitMax())
+			continue
+		}
+		if prevCreate := p.creating[podKey]; prevCreate != nil {
+			p.mu.Unlock()
+			<-prevCreate
+			continue
+		}
+		createDoneCh = make(chan struct{})
+		p.creating[podKey] = createDoneCh
+		p.mu.Unlock()
+		break
 	}
+	defer func() {
+		p.mu.Lock()
+		if p.creating != nil && p.creating[podKey] == createDoneCh {
+			delete(p.creating, podKey)
+		}
+		p.mu.Unlock()
+		close(createDoneCh)
+	}()
 
 	podDir := filepath.Join(p.runtimeRoot(), podKey)
 	privateDir := filepath.Join(podDir, "private")
@@ -723,8 +756,7 @@ func (p *Plugin) CreateContainer(
 			if prevAtt.state.GuestDir != "" {
 				guestDir = prevAtt.state.GuestDir
 			}
-			isPrimary = filepath.Join(guestDir, "docker.sock") == existingEntry.state.GuestSock ||
-				filepath.Clean(guestDir) == filepath.Clean(filepath.Join(podDir, "guest"))
+			isPrimary = filepath.Clean(guestDir) == filepath.Clean(filepath.Join(podDir, "guest"))
 			replacedOldAttProxy = prevAtt.proxy
 		} else if len(existingEntry.attachments) > 0 {
 			guestDir = uniqueSubGuestDir(podDir, ctr.GetName(), existingEntry.attachments)
@@ -1352,9 +1384,20 @@ func (p *Plugin) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.
 		if raw, rErr := os.ReadFile(stateFile); rErr == nil {
 			var st PodState
 			if json.Unmarshal(raw, &st) == nil && len(st.Attachments) > 1 {
+				if pod.GetId() != "" && st.Policy.SandboxID != "" && st.Policy.SandboxID != pod.GetId() {
+					return nil, nil
+				}
 				if _, ok := st.Attachments[ctr.GetName()]; ok {
 					delete(st.Attachments, ctr.GetName())
-					_ = writeStateFiles(st.Policy.PrivateDir, st)
+					if st.Policy.ContainerName == ctr.GetName() ||
+						(ctr.GetId() != "" && st.Policy.ContainerID == ctr.GetId()) {
+						p.promoteRemainingAttachmentOnState(&st)
+					}
+					privDir := st.Policy.PrivateDir
+					if privDir == "" {
+						privDir = filepath.Join(p.runtimeRoot(), podKey, "private")
+					}
+					_ = writeStateFiles(privDir, st)
 					return nil, nil
 				}
 			}
@@ -1419,38 +1462,62 @@ func (p *Plugin) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.
 
 func (p *Plugin) promoteRemainingAttachmentLocked(entry *podEntry) {
 	if len(entry.attachments) == 0 {
+		p.promoteRemainingAttachmentOnState(&entry.state)
 		return
 	}
-	names := make([]string, 0, len(entry.attachments))
-	for name := range entry.attachments {
+	if entry.state.Attachments == nil {
+		entry.state.Attachments = make(map[string]ContainerAttachmentState, len(entry.attachments))
+	}
+	for name, att := range entry.attachments {
+		if _, exists := entry.state.Attachments[name]; !exists {
+			entry.state.Attachments[name] = att.state
+		}
+	}
+	p.promoteRemainingAttachmentOnState(&entry.state)
+}
+
+func (p *Plugin) promoteRemainingAttachmentOnState(st *PodState) {
+	if st == nil || len(st.Attachments) == 0 {
+		return
+	}
+	names := make([]string, 0, len(st.Attachments))
+	for name := range st.Attachments {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 
-	var chosen *containerAttachment
+	var chosen ContainerAttachmentState
+	foundAlive := false
 	for _, name := range names {
-		att := entry.attachments[name]
-		if att.state.PID > 1 && p.isProcessAlive(att.state.PID) {
+		att := st.Attachments[name]
+		if att.PID > 1 && p.isProcessAlive(att.PID) {
 			chosen = att
+			foundAlive = true
 			break
 		}
 	}
-	if chosen == nil {
-		chosen = entry.attachments[names[0]]
+	if !foundAlive {
+		chosen = st.Attachments[names[0]]
 	}
-	entry.state.Policy.ContainerID = chosen.state.ContainerID
-	entry.state.Policy.ContainerName = chosen.state.ContainerName
-	if chosen.state.PID > 1 {
-		entry.state.Policy.DevboxPID = chosen.state.PID
+	if chosen.ContainerID != "" {
+		st.Policy.ContainerID = chosen.ContainerID
 	}
-	if chosen.state.GuestDir != "" {
-		entry.state.Policy.GuestDir = chosen.state.GuestDir
+	if chosen.ContainerName != "" {
+		st.Policy.ContainerName = chosen.ContainerName
+	} else {
+		st.Policy.ContainerName = names[0]
 	}
-	if chosen.state.GuestSock != "" {
-		entry.state.GuestSock = chosen.state.GuestSock
+	if chosen.PID > 1 {
+		st.Policy.DevboxPID = chosen.PID
 	}
-	if chosen.state.MountPath != "" {
-		entry.state.Policy.MountPath = chosen.state.MountPath
+	if chosen.GuestDir != "" {
+		st.Policy.GuestDir = chosen.GuestDir
+	}
+	if chosen.GuestSock != "" {
+		st.GuestSock = chosen.GuestSock
+	}
+	if chosen.MountPath != "" {
+		st.Policy.MountPath = chosen.MountPath
 	}
 }
 
@@ -1537,7 +1604,15 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 	var attProxy *PodProxy
 	var attPol Policy
 
-	entry.mu.Lock()
+	stopWaitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		entry.mu.Lock()
+		if !entry.stopping || !time.Now().Before(stopWaitDeadline) {
+			break
+		}
+		entry.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
 	att := entry.attachments[ctr.GetName()]
 	if att != nil {
 		att.state.PID = pid
@@ -1554,7 +1629,7 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 		attPol = attachmentPolicy(entry.state.Policy, att.state)
 	}
 	alreadyRunning := entry.started && entry.state.DockerdPID > 1 && p.isProcessAlive(entry.state.DockerdPID)
-	alreadySpawning := entry.spawning
+	alreadySpawning := entry.spawning || entry.stopping
 	if alreadyRunning || alreadySpawning {
 		_ = writeStateFiles(entry.state.Policy.PrivateDir, entry.state)
 		entry.mu.Unlock()
@@ -1599,7 +1674,19 @@ func (p *Plugin) wakePodDaemon(entry *podEntry, defaultTrigger string) error {
 	if entry == nil {
 		return errors.New("missing pod entry")
 	}
-	entry.mu.Lock()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entry.mu.Lock()
+		if !entry.stopping {
+			break
+		}
+		entry.mu.Unlock()
+		if !time.Now().Before(deadline) {
+			return errors.New("per-Pod dockerd is still stopping")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	if entry.started && entry.state.DockerdPID > 1 && p.isProcessAlive(entry.state.DockerdPID) {
 		proxies := make([]*PodProxy, 0, len(entry.attachments))
 		for _, att := range entry.attachments {
@@ -1639,14 +1726,46 @@ func (p *Plugin) wakePodDaemon(entry *podEntry, defaultTrigger string) error {
 	if trigger == "" {
 		trigger = "lazy"
 	}
+	now := time.Now()
+	rc := p.runtimeConfig()
+	watchdogWindow := rc.EffectiveWatchdogWindow()
+	maxRestarts := rc.EffectiveWatchdogMaxRestarts()
+	if defaultTrigger != "nri" {
+		kept := entry.restartTimes[:0]
+		for _, ts := range entry.restartTimes {
+			if now.Sub(ts) <= watchdogWindow {
+				kept = append(kept, ts)
+			}
+		}
+		entry.restartTimes = kept
+		if !entry.idleStopped && len(entry.restartTimes) >= maxRestarts {
+			entry.started = false
+			if entry.lastError == "" {
+				entry.lastError = fmt.Sprintf("dockerd crash-looping: exceeded %d restarts in %s", maxRestarts, watchdogWindow)
+			}
+			if entry.state.Policy.PrivateDir != "" {
+				_ = writeStateFiles(entry.state.Policy.PrivateDir, entry.state)
+			}
+			entry.mu.Unlock()
+			p.writePodStatusFiles(entry)
+			return fmt.Errorf("dockerd crash-looping: exceeded %d restarts in %s", maxRestarts, watchdogWindow)
+		}
+	}
+
+	isWatchdogRestart := false
 	if entry.started && !entry.idleStopped {
 		trigger = "watchdog"
+		isWatchdogRestart = true
+		entry.restartTimes = append(entry.restartTimes, now)
 	}
 	entry.idleStopped = false
 	entry.spawning = true
 	entry.lastError = ""
 	entry.mu.Unlock()
 
+	if isWatchdogRestart {
+		p.Metrics.IncDaemonRestart()
+	}
 	go p.spawnForEntryWithTrigger(entry, trigger)
 	return nil
 }
@@ -1661,16 +1780,15 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 	}
 
 	rc := p.runtimeConfig()
+	var (
+		podCg, ctrCg      string
+		memB, cpuQ, pidsM int64
+		cpuPer            uint64
+	)
 	podCg, ctrCg, cgErr := ResolvePodCgroupsWithProc(pol.DevboxPID, p.procRoot(), p.cgroupRoot())
 	if cgErr == nil {
 		_, _ = PreparePodCgroupsWithLimit(p.cgroupRoot(), podCg, ctrCg, rc.Policy.DefaultInnerPidsLimit)
-		pol.PodCgroup = podCg
-		pol.ContainerCgroup = ctrCg
-		memB, cpuQ, cpuPer, pidsM := ReadEffectivePodLimits(p.cgroupRoot(), podCg, ctrCg)
-		pol.MemoryLimitBytes = memB
-		pol.CPUQuota = cpuQ
-		pol.CPUPeriod = cpuPer
-		pol.PidsLimit = pidsM
+		memB, cpuQ, cpuPer, pidsM = ReadEffectivePodLimits(p.cgroupRoot(), podCg, ctrCg)
 	}
 
 	gpus, driverMounts := DiscoverPodGPU(p.procRoot(), p.hostRoot(), pol.DevboxPID)
@@ -1679,12 +1797,9 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 	hostsBytes, _ := os.ReadFile(filepath.Join(p.procRoot(), strconv.Itoa(pol.DevboxPID), "root", "etc", "hosts"))
 	extraHosts := ParsePodExtraHosts(hostsBytes, podName)
 
-	pol.GPUDevices = gpus
-	pol.DriverMounts = driverMounts
-	pol.AllowedDevices = extraDevs
-	pol.PodExtraHosts = extraHosts
+	var lxcfsProcDir string
 	if pol.LXCFSProcDir == "" {
-		pol.LXCFSProcDir = p.activeLXCFSProcDir()
+		lxcfsProcDir = p.activeLXCFSProcDir()
 	}
 
 	type proxyUpdate struct {
@@ -1694,13 +1809,28 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 	var updates []proxyUpdate
 
 	entry.mu.Lock()
-	entry.state.Policy = pol
-	writeErr := writeStateFiles(pol.PrivateDir, entry.state)
+	if cgErr == nil {
+		entry.state.Policy.PodCgroup = podCg
+		entry.state.Policy.ContainerCgroup = ctrCg
+		entry.state.Policy.MemoryLimitBytes = memB
+		entry.state.Policy.CPUQuota = cpuQ
+		entry.state.Policy.CPUPeriod = cpuPer
+		entry.state.Policy.PidsLimit = pidsM
+	}
+	entry.state.Policy.GPUDevices = gpus
+	entry.state.Policy.DriverMounts = driverMounts
+	entry.state.Policy.AllowedDevices = extraDevs
+	entry.state.Policy.PodExtraHosts = extraHosts
+	if entry.state.Policy.LXCFSProcDir == "" && lxcfsProcDir != "" {
+		entry.state.Policy.LXCFSProcDir = lxcfsProcDir
+	}
+	latestPol := entry.state.Policy
+	writeErr := writeStateFiles(latestPol.PrivateDir, entry.state)
 	for _, att := range entry.attachments {
 		if att.proxy != nil {
 			updates = append(updates, proxyUpdate{
 				proxy: att.proxy,
-				pol:   attachmentPolicy(pol, att.state),
+				pol:   attachmentPolicy(latestPol, att.state),
 			})
 		}
 	}
@@ -1709,14 +1839,14 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 	for _, u := range updates {
 		u.proxy.UpdatePolicy(u.pol)
 		u.proxy.RefreshQuotaSync()
-		if pol.PersistentData {
+		if latestPol.PersistentData {
 			u.proxy.RestagePersistedBinds(u.pol)
 		}
 	}
 	if writeErr != nil {
-		return pol, writeErr
+		return latestPol, writeErr
 	}
-	return pol, cgErr
+	return latestPol, cgErr
 }
 
 func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
@@ -1740,6 +1870,7 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 			p.Audit.Log("daemon_spawn", "error", prepErr.Error(),
 				"pod", pol.PodNamespace+"/"+pol.PodName, "trigger", trigger)
 			entry.mu.Lock()
+			entry.spawning = false
 			entry.started = false
 			entry.lastError = prepErr.Error()
 			_ = writeStateFiles(pol.PrivateDir, entry.state)
@@ -1764,12 +1895,16 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 		dockerdPID, err = SpawnPodDockerdWithLogLimit(p.selfBin(), p.hostOptDir(), p.containerdSock(), policyFile, daemonSock,
 			rc.Logging.DockerdLogMaxBytes, rc.Logging.DockerdLogTailBytes)
 	}
+	if err == nil && dockerdPID <= 1 {
+		err = fmt.Errorf("spawn returned invalid dockerd PID %d", dockerdPID)
+	}
 	if err != nil {
 		p.logf("Failed to spawn per-Pod dockerd pod=%s/%s trigger=%s: %v", pol.PodNamespace, pol.PodName, trigger, err)
 		p.Metrics.IncDaemonSpawn(trigger, "error")
 		p.Audit.Log("daemon_spawn", "error", err.Error(),
 			"pod", pol.PodNamespace+"/"+pol.PodName, "trigger", trigger)
 		entry.mu.Lock()
+		entry.spawning = false
 		entry.started = false
 		entry.lastError = err.Error()
 		_ = writeStateFiles(pol.PrivateDir, entry.state)
@@ -1785,6 +1920,7 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 	var proxies []*PodProxy
 	entry.mu.Lock()
 	entry.state.DockerdPID = dockerdPID
+	entry.spawning = false
 	entry.started = true
 	entry.idleStopped = false
 	entry.lastError = ""
@@ -1895,6 +2031,8 @@ func podLifecycleStateLocked(entry *podEntry, alive bool) string {
 	switch {
 	case entry.idleStopped:
 		return "idle"
+	case entry.stopping:
+		return "stopping"
 	case entry.lastError != "" && !entry.started:
 		return "failed"
 	case entry.spawning:
@@ -1964,7 +2102,7 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 
 	// Watchdog check for unexpectedly dead dockerd while Pod container is alive.
 	entry.mu.Lock()
-	if entry.started && !entry.spawning && !entry.idleStopped && entry.state.DockerdPID > 1 && !p.isProcessAlive(entry.state.DockerdPID) {
+	if entry.started && !entry.spawning && !entry.stopping && !entry.idleStopped && entry.state.DockerdPID > 1 && !p.isProcessAlive(entry.state.DockerdPID) {
 		hasAliveContainer := entry.state.Policy.DevboxPID > 1 && p.isProcessAlive(entry.state.Policy.DevboxPID)
 		if !hasAliveContainer {
 			for _, att := range entry.attachments {
@@ -2031,9 +2169,9 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 
 	// Idle Auto-Stop check.
 	idleTimeout := effectivePodIdleTimeoutLocked(entry)
-	if entry.started && !entry.spawning && !entry.idleStopped && idleTimeout > 0 {
+	if entry.started && !entry.spawning && !entry.stopping && !entry.idleStopped && idleTimeout > 0 {
 		lastAct := maxAttachmentActivityLocked(entry)
-		if !lastAct.IsZero() && now.Sub(lastAct) >= idleTimeout {
+		if !hasActiveRequestsLocked(entry) && !lastAct.IsZero() && now.Sub(lastAct) >= idleTimeout {
 			daemonSock := entry.state.DaemonSock
 			dockerdPID := entry.state.DockerdPID
 			podLabel := entry.state.Policy.PodNamespace + "/" + entry.state.Policy.PodName
@@ -2045,7 +2183,11 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 			}
 
 			entry.mu.Lock()
-			if !entry.started || entry.spawning || entry.idleStopped || entry.state.DockerdPID != dockerdPID {
+			if !entry.started || entry.spawning || entry.stopping || entry.idleStopped || entry.state.DockerdPID != dockerdPID {
+				entry.mu.Unlock()
+				return
+			}
+			if hasActiveRequestsLocked(entry) {
 				entry.mu.Unlock()
 				return
 			}
@@ -2061,13 +2203,22 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 					att.proxy.ResetReady()
 				}
 			}
+			entry.stopping = true
 			entry.started = false
-			entry.idleStopped = true
 			entry.state.DockerdPID = 0
 			_ = writeStateFiles(entry.state.Policy.PrivateDir, entry.state)
 			entry.mu.Unlock()
 
 			p.terminateProcess(dockerdPID, 5*time.Second)
+			if daemonSock != "" {
+				_ = os.Remove(daemonSock)
+			}
+
+			entry.mu.Lock()
+			entry.stopping = false
+			entry.idleStopped = true
+			entry.mu.Unlock()
+
 			p.writePodStatusFiles(entry)
 			p.Metrics.IncDaemonIdleStop()
 			p.Audit.Log("daemon_idle", "stop", "idle_timeout",
@@ -2076,6 +2227,15 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 		}
 	}
 	entry.mu.Unlock()
+}
+
+func hasActiveRequestsLocked(entry *podEntry) bool {
+	for _, att := range entry.attachments {
+		if att.proxy != nil && att.proxy.ActiveRequests() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func maxAttachmentActivityLocked(entry *podEntry) time.Time {

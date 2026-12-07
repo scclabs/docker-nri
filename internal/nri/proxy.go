@@ -113,7 +113,8 @@ type PodProxy struct {
 	OnDemandSpawn func() error
 	BindKeyPrefix string
 
-	lastActivity atomic.Int64
+	lastActivity   atomic.Int64
+	activeRequests atomic.Int64
 
 	// Cached storage usage (non-blocking async refresh after initial sample).
 	usageKnown      bool
@@ -280,6 +281,26 @@ func (p *PodProxy) IsReady() bool {
 	return r
 }
 
+func (p *PodProxy) readySnapshot() (bool, chan struct{}) {
+	p.readyMu.Lock()
+	if p.readyCh == nil {
+		p.readyCh = make(chan struct{})
+	}
+	r := p.ready
+	ch := p.readyCh
+	p.readyMu.Unlock()
+	return r, ch
+}
+
+func (p *PodProxy) isClosed() bool {
+	select {
+	case <-p.closedCh:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *PodProxy) currentReadyCh() chan struct{} {
 	p.readyMu.Lock()
 	if p.readyCh == nil {
@@ -292,6 +313,14 @@ func (p *PodProxy) currentReadyCh() chan struct{} {
 
 func (p *PodProxy) touchActivity() {
 	p.lastActivity.Store(time.Now().UnixNano())
+}
+
+// ActiveRequests returns the number of HTTP requests currently in flight through this proxy.
+func (p *PodProxy) ActiveRequests() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.activeRequests.Load()
 }
 
 // LastActivity returns the timestamp of the most recent proxy activity.
@@ -389,10 +418,12 @@ func (p *PodProxy) logf(format string, args ...any) {
 // ServeHTTP enforces endpoint restrictions, storage quotas, and container
 // creation rewrites before streaming to per-Pod dockerd.
 func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p.activeRequests.Add(1)
 	p.touchActivity()
 	sw := &proxyStatusWriter{ResponseWriter: w}
 	defer func() {
 		p.touchActivity()
+		p.activeRequests.Add(-1)
 		status := sw.status
 		if status == 0 {
 			status = http.StatusOK
@@ -410,18 +441,28 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !p.IsReady() && p.OnDemandSpawn != nil {
-		if err := p.OnDemandSpawn(); err != nil {
+	for attempt := range 2 {
+		ready, readyCh := p.readySnapshot()
+		if !ready && p.OnDemandSpawn != nil {
+			if err := p.OnDemandSpawn(); err != nil {
+				writeDockerError(sw, http.StatusServiceUnavailable,
+					fmt.Sprintf("docker-nri: failed to start per-Pod dockerd: %v", err))
+				return
+			}
+			ready, readyCh = p.readySnapshot()
+		}
+		if !ready && !p.waitReadyCh(r.Context(), readyCh) {
+			if attempt == 0 && r.Context().Err() == nil && !p.isClosed() && p.OnDemandSpawn != nil && p.currentReadyCh() != readyCh {
+				continue
+			}
 			writeDockerError(sw, http.StatusServiceUnavailable,
-				fmt.Sprintf("docker-nri: failed to start per-Pod dockerd: %v", err))
+				"docker-nri: per-Pod dockerd is still starting or unavailable")
 			return
 		}
-	}
-
-	if !p.waitReady(r.Context()) {
-		writeDockerError(sw, http.StatusServiceUnavailable,
-			"docker-nri: per-Pod dockerd is still starting or unavailable")
-		return
+		if !p.IsReady() && p.OnDemandSpawn != nil && attempt == 0 && r.Context().Err() == nil && !p.isClosed() {
+			continue
+		}
+		break
 	}
 
 	if isStorageWriteEndpoint(r.Method, normPath) {
@@ -472,7 +513,10 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *PodProxy) waitReady(ctx context.Context) bool {
-	readyCh := p.currentReadyCh()
+	return p.waitReadyCh(ctx, p.currentReadyCh())
+}
+
+func (p *PodProxy) waitReadyCh(ctx context.Context, readyCh chan struct{}) bool {
 	select {
 	case <-readyCh:
 		return true
@@ -1130,7 +1174,15 @@ func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request)
 
 	pol := p.PolicySnapshot()
 	if pol.MaxContainersPerPod > 0 {
-		if count, ok := p.countPodContainers(r.Context()); ok && count >= pol.MaxContainersPerPod {
+		count, ok := p.countPodContainers(r.Context())
+		if !ok {
+			p.Metrics.IncPolicyDenial("max_containers")
+			p.Audit.Log("container_create", "deny", "max_containers_unavailable", "limit", pol.MaxContainersPerPod)
+			writeDockerError(w, http.StatusServiceUnavailable,
+				"docker-nri: unable to verify Pod container count against maxContainersPerPod")
+			return
+		}
+		if count >= pol.MaxContainersPerPod {
 			p.Metrics.IncPolicyDenial("max_containers")
 			p.Audit.Log("container_create", "deny", "max_containers_exceeded", "count", count, "limit", pol.MaxContainersPerPod)
 			writeDockerError(w, http.StatusTooManyRequests, fmt.Sprintf(
@@ -1316,7 +1368,7 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 	hc["Privileged"] = false
 	hc["CgroupnsMode"] = "private"
 	hc["Runtime"] = "docker-nri-runc"
-	if err := sanitizeCapAdd(hc); err != nil {
+	if err := sanitizeCapAdd(pol, hc); err != nil {
 		return nil, nil, http.StatusBadRequest, newPolicyError(http.StatusBadRequest, "cap_add", err)
 	}
 	if err := sanitizeSysctls(hc); err != nil {
@@ -1550,13 +1602,55 @@ func sanitizeAllowedDevices(allowed []AllowedDevice, rawDevsVal any) ([]map[stri
 		if hostPath == "" {
 			hostPath = matched.Path
 		}
+		perms, pErr := sanitizeDeviceCgroupPerms(devMap["CgroupPermissions"])
+		if pErr != nil {
+			return nil, http.StatusBadRequest, newPolicyError(http.StatusBadRequest, "device", pErr)
+		}
 		out = appendDeviceUnique(out, map[string]any{
 			"PathOnHost":        hostPath,
 			"PathInContainer":   matched.Path,
-			"CgroupPermissions": "rwm",
+			"CgroupPermissions": perms,
 		})
 	}
 	return out, http.StatusOK, nil
+}
+
+func sanitizeDeviceCgroupPerms(raw any) (string, error) {
+	if raw == nil {
+		return "rwm", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", errors.New("docker-nri: HostConfig.Devices CgroupPermissions must be a string")
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(s))
+	if trimmed == "" {
+		return "rwm", nil
+	}
+	var hasR, hasW, hasM bool
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case 'r':
+			hasR = true
+		case 'w':
+			hasW = true
+		case 'm':
+			hasM = true
+		default:
+			return "", fmt.Errorf("docker-nri: invalid HostConfig.Devices CgroupPermissions %q", s)
+		}
+	}
+	var b strings.Builder
+	if hasR {
+		b.WriteByte('r')
+	}
+	if hasW {
+		b.WriteByte('w')
+	}
+	if hasM {
+		b.WriteByte('m')
+	}
+	return b.String(), nil
 }
 
 func matchAllowedDevice(allowed []AllowedDevice, rawHost, rawCtr string) (AllowedDevice, bool) {
@@ -1711,7 +1805,9 @@ func validateTmpfsDestination(pol Policy, dst string) error {
 
 func sanitizeTmpfsOptions(pol Policy, opts map[string]any) error {
 	for k, v := range opts {
-		if strings.EqualFold(strings.TrimSpace(k), "sizebytes") && v != nil {
+		trimmedKey := strings.TrimSpace(k)
+		switch {
+		case strings.EqualFold(trimmedKey, "sizebytes") && v != nil:
 			sz, ok := toInt64(v)
 			if !ok || sz < 0 {
 				return errors.New("docker-nri: invalid TmpfsOptions.SizeBytes")
@@ -1719,9 +1815,95 @@ func sanitizeTmpfsOptions(pol Policy, opts map[string]any) error {
 			if pol.MemoryLimitBytes > 0 && sz > pol.MemoryLimitBytes {
 				opts[k] = pol.MemoryLimitBytes
 			}
+		case strings.EqualFold(trimmedKey, "options") && v != nil:
+			sanitized, err := sanitizeTmpfsOptionsField(pol, v)
+			if err != nil {
+				return err
+			}
+			opts[k] = sanitized
 		}
 	}
 	return nil
+}
+
+func sanitizeTmpfsOptionsField(pol Policy, raw any) (any, error) {
+	switch v := raw.(type) {
+	case []string:
+		cleaned := sanitizeTmpfsMountOpts(pol, strings.Join(v, ","))
+		return strings.Split(cleaned, ","), nil
+	case [][]string:
+		return sanitizeNestedTmpfsOptions(pol, v)
+	case []any:
+		if len(v) == 0 {
+			cleaned := sanitizeTmpfsMountOpts(pol, "")
+			return strings.Split(cleaned, ","), nil
+		}
+		switch v[0].(type) {
+		case string:
+			parts := make([]string, 0, len(v))
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return nil, errors.New("docker-nri: invalid TmpfsOptions.Options entry")
+				}
+				parts = append(parts, s)
+			}
+			cleaned := sanitizeTmpfsMountOpts(pol, strings.Join(parts, ","))
+			return strings.Split(cleaned, ","), nil
+		case []any, []string:
+			nested := make([][]string, 0, len(v))
+			for _, item := range v {
+				switch pair := item.(type) {
+				case []string:
+					nested = append(nested, pair)
+				case []any:
+					strs := make([]string, 0, len(pair))
+					for _, sub := range pair {
+						s, ok := sub.(string)
+						if !ok {
+							return nil, errors.New("docker-nri: invalid TmpfsOptions.Options nested entry")
+						}
+						strs = append(strs, s)
+					}
+					nested = append(nested, strs)
+				default:
+					return nil, errors.New("docker-nri: invalid TmpfsOptions.Options entry")
+				}
+			}
+			return sanitizeNestedTmpfsOptions(pol, nested)
+		default:
+			return nil, errors.New("docker-nri: invalid TmpfsOptions.Options entry")
+		}
+	default:
+		return nil, errors.New("docker-nri: TmpfsOptions.Options must be an array")
+	}
+}
+
+func sanitizeNestedTmpfsOptions(pol Policy, nested [][]string) ([][]string, error) {
+	parts := make([]string, 0, len(nested))
+	for _, pair := range nested {
+		switch len(pair) {
+		case 0:
+			continue
+		case 1:
+			parts = append(parts, pair[0])
+		case 2:
+			parts = append(parts, pair[0]+"="+pair[1])
+		default:
+			return nil, errors.New("docker-nri: invalid TmpfsOptions.Options tuple")
+		}
+	}
+	cleaned := sanitizeTmpfsMountOpts(pol, strings.Join(parts, ","))
+	toks := strings.Split(cleaned, ",")
+	out := make([][]string, 0, len(toks))
+	for _, tok := range toks {
+		if k, val, ok := strings.Cut(tok, "="); ok {
+			out = append(out, []string{k, val})
+		} else {
+			out = append(out, []string{tok})
+		}
+	}
+	return out, nil
 }
 
 func sanitizeTmpfsMap(pol Policy, hc map[string]any) error {
@@ -1872,14 +2054,24 @@ func injectDefaultEnvIfUnset(payload map[string]any, key, val string) {
 	payload["Env"] = envList
 }
 
-func sanitizeCapAdd(hc map[string]any) error {
+func sanitizeCapAdd(pol Policy, hc map[string]any) error {
 	rawVal, ok := hc["CapAdd"]
 	if !ok || rawVal == nil {
 		delete(hc, "CapAdd")
 		return nil
 	}
-	rawCaps, ok := rawVal.([]any)
-	if !ok {
+	var rawCaps []string
+	switch v := rawVal.(type) {
+	case []any:
+		rawCaps = make([]string, 0, len(v))
+		for _, item := range v {
+			if c, ok := item.(string); ok {
+				rawCaps = append(rawCaps, c)
+			}
+		}
+	case []string:
+		rawCaps = v
+	default:
 		return errors.New("docker-nri: HostConfig.CapAdd must be an array")
 	}
 	if len(rawCaps) == 0 {
@@ -1887,13 +2079,9 @@ func sanitizeCapAdd(hc map[string]any) error {
 		return nil
 	}
 	var kept []string
-	for _, item := range rawCaps {
-		c, ok := item.(string)
-		if !ok {
-			continue
-		}
+	for _, c := range rawCaps {
 		norm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(c)), "CAP_")
-		if slices.Contains(BaselineAllowedCapNames, norm) {
+		if isCapAllowedByPolicy(pol, norm) && !slices.Contains(kept, norm) {
 			kept = append(kept, norm)
 		}
 	}
@@ -1902,6 +2090,22 @@ func sanitizeCapAdd(hc map[string]any) error {
 		hc["CapAdd"] = kept
 	}
 	return nil
+}
+
+func isCapAllowedByPolicy(pol Policy, normCap string) bool {
+	if normCap == "" {
+		return false
+	}
+	if slices.Contains(BaselineAllowedCapNames, normCap) {
+		return true
+	}
+	for _, extra := range pol.ExtraAllowedCapabilities {
+		extraNorm := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(extra)), "CAP_")
+		if extraNorm != "" && extraNorm == normCap {
+			return true
+		}
+	}
+	return false
 }
 
 var allowedLogConfigKeys = map[string]bool{
@@ -2470,6 +2674,13 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 	return key, stagePath, nil
 }
 
+func matchesBindKeyPrefix(prefix, key string) bool {
+	if prefix == "" {
+		return !strings.Contains(key, "\x00")
+	}
+	return strings.HasPrefix(key, prefix)
+}
+
 // RestagePersistedBinds reads <DataDir>/.docker-nri-binds.json and re-stages
 // every recorded container bind path against the new Pod's DevboxPID before
 // dockerd starts so stopped or restart=unless-stopped containers resume cleanly.
@@ -2494,7 +2705,7 @@ func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 
 	staged := make(map[string][2]string, len(saved))
 	for savedKey, ctrPath := range saved {
-		if prefix != "" && strings.Contains(savedKey, "\x00") && !strings.HasPrefix(savedKey, prefix) {
+		if !matchesBindKeyPrefix(prefix, savedKey) {
 			continue
 		}
 		ctrPath = strings.TrimSpace(ctrPath)
@@ -2528,14 +2739,12 @@ func (p *PodProxy) savePersistedBindsLocked(dataDir string) {
 	defer persistedBindsMu.Unlock()
 
 	toSave := make(map[string]string, len(p.persistedSources))
-	if p.BindKeyPrefix != "" {
-		if raw, err := os.ReadFile(dst); err == nil {
-			var existing map[string]string
-			if json.Unmarshal(raw, &existing) == nil {
-				for k, v := range existing {
-					if !strings.HasPrefix(k, p.BindKeyPrefix) {
-						toSave[k] = v
-					}
+	if raw, err := os.ReadFile(dst); err == nil {
+		var existing map[string]string
+		if json.Unmarshal(raw, &existing) == nil {
+			for k, v := range existing {
+				if !matchesBindKeyPrefix(p.BindKeyPrefix, k) {
+					toSave[k] = v
 				}
 			}
 		}
