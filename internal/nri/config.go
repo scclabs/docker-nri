@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -47,6 +48,18 @@ const (
 	// processes in ps/nvidia-smi while inner containers run as isolated PID 1);
 	// "isolated" creates sibling PID namespaces invisible even from the workload container.
 	AnnotationPIDModePrefix = "docker.nri.scclabs.dev/pid-mode."
+	// AnnotationLazyStartPrefix defers per-Pod dockerd startup until the first
+	// request arrives on the guest docker.sock ("true" or "false").
+	AnnotationLazyStartPrefix = "docker.nri.scclabs.dev/lazy-start."
+	// AnnotationIdleTimeoutPrefix stops an idle per-Pod dockerd after the specified
+	// duration with no running containers ("0" or "off" disables idle-stop).
+	AnnotationIdleTimeoutPrefix = "docker.nri.scclabs.dev/idle-timeout."
+	// AnnotationSocketUIDPrefix overrides the ownership UID of guest docker.sock.
+	AnnotationSocketUIDPrefix = "docker.nri.scclabs.dev/socket-uid."
+	// AnnotationSocketGIDPrefix overrides the ownership GID of guest docker.sock.
+	AnnotationSocketGIDPrefix = "docker.nri.scclabs.dev/socket-gid."
+	// AnnotationSocketModePrefix overrides the file permissions of guest docker.sock ("0600" or "0660").
+	AnnotationSocketModePrefix = "docker.nri.scclabs.dev/socket-mode."
 
 	// DefaultMountPath is the standard container mount path for docker-nri.
 	DefaultMountPath = "/run/devbox-docker"
@@ -71,6 +84,8 @@ const (
 	PersistedBindsFilename = ".docker-nri-binds.json"
 	// QuotaFilename is written inside GuestDir to expose live Docker storage quota metrics.
 	QuotaFilename = "quota.json"
+	// StatusFilename is written inside GuestDir to expose live daemon lifecycle status.
+	StatusFilename = "status.json"
 
 	// DefaultInnerPidsLimit bounds per-container tasks when --pids-limit is unset,
 	// preventing inner fork bombs from starving the Pod or node PID space.
@@ -103,6 +118,22 @@ type ContainerConfig struct {
 	DataMountPath     string
 	StorageLimitBytes int64
 	IsolatePID        bool
+	LazyStart         bool
+	LazyStartSet      bool
+	IdleTimeout       time.Duration
+	IdleTimeoutSet    bool
+	SocketUID         *int
+	SocketGID         *int
+	SocketMode        os.FileMode
+}
+
+// ParseConfigOptions supplies cluster-level defaults and caps when parsing
+// container annotations.
+type ParseConfigOptions struct {
+	DefaultStorageLimitBytes int64
+	MaxStorageLimitBytes     int64
+	DefaultLazyStart         bool
+	DefaultIdleTimeout       time.Duration
 }
 
 var forbiddenContainerMounts = map[string]struct{}{
@@ -124,6 +155,13 @@ var forbiddenContainerMounts = map[string]struct{}{
 // ParseContainerConfig extracts docker.nri.scclabs.dev/* annotations for containerName.
 // Returns (nil, nil) when the container has not opted in.
 func ParseContainerConfig(annotations map[string]string, containerName string) (*ContainerConfig, error) {
+	return ParseContainerConfigWithOptions(annotations, containerName, ParseConfigOptions{})
+}
+
+// ParseContainerConfigWithOptions extracts docker.nri.scclabs.dev/* annotations
+// for containerName, applying cluster defaults and limits from opts.
+// Returns (nil, nil) when the container has not opted in.
+func ParseContainerConfigWithOptions(annotations map[string]string, containerName string, opts ParseConfigOptions) (*ContainerConfig, error) {
 	if len(annotations) == 0 || containerName == "" {
 		return nil, nil
 	}
@@ -149,7 +187,10 @@ func ParseContainerConfig(annotations map[string]string, containerName string) (
 		}
 	}
 
-	limitBytes := DefaultStorageLimitBytes
+	limitBytes := opts.DefaultStorageLimitBytes
+	if limitBytes <= 0 {
+		limitBytes = DefaultStorageLimitBytes
+	}
 	if cleanedDataMount != "" {
 		// Persistent block volume enforces a kernel-level filesystem quota directly.
 		limitBytes = 0
@@ -158,8 +199,14 @@ func ParseContainerConfig(annotations map[string]string, containerName string) (
 		if pErr != nil {
 			return nil, fmt.Errorf("docker-nri: invalid storage-limit %q: %w", rawLimit, pErr)
 		}
+		if opts.MaxStorageLimitBytes > 0 && parsed > opts.MaxStorageLimitBytes {
+			return nil, fmt.Errorf("docker-nri: storage-limit %q (%d bytes) exceeds maximum allowed limit %d bytes", rawLimit, parsed, opts.MaxStorageLimitBytes)
+		}
 		limitBytes = parsed
+	} else if opts.MaxStorageLimitBytes > 0 && limitBytes > opts.MaxStorageLimitBytes {
+		limitBytes = opts.MaxStorageLimitBytes
 	}
+
 	isolatePID := false
 	if rawPIDMode, hasPIDMode := annotations[AnnotationPIDModePrefix+containerName]; hasPIDMode {
 		switch strings.ToLower(strings.TrimSpace(rawPIDMode)) {
@@ -172,12 +219,87 @@ func ParseContainerConfig(annotations map[string]string, containerName string) (
 		}
 	}
 
+	lazyStart := opts.DefaultLazyStart
+	lazyStartSet := false
+	if rawLazy, hasLazy := annotations[AnnotationLazyStartPrefix+containerName]; hasLazy && strings.TrimSpace(rawLazy) != "" {
+		switch strings.ToLower(strings.TrimSpace(rawLazy)) {
+		case "true":
+			lazyStart = true
+			lazyStartSet = true
+		case "false":
+			lazyStart = false
+			lazyStartSet = true
+		default:
+			return nil, fmt.Errorf("docker-nri: invalid lazy-start %q (expected \"true\" or \"false\")", rawLazy)
+		}
+	}
+
+	idleTimeout := opts.DefaultIdleTimeout
+	idleTimeoutSet := false
+	if rawIdle, hasIdle := annotations[AnnotationIdleTimeoutPrefix+containerName]; hasIdle && strings.TrimSpace(rawIdle) != "" {
+		trimmedIdle := strings.TrimSpace(rawIdle)
+		idleTimeoutSet = true
+		if trimmedIdle == "0" || strings.EqualFold(trimmedIdle, "off") {
+			idleTimeout = 0
+		} else {
+			d, dErr := time.ParseDuration(trimmedIdle)
+			if dErr != nil {
+				return nil, fmt.Errorf("docker-nri: invalid idle-timeout %q: %w", rawIdle, dErr)
+			}
+			if d < 0 {
+				return nil, fmt.Errorf("docker-nri: invalid idle-timeout %q: must be non-negative", rawIdle)
+			}
+			idleTimeout = d
+		}
+	}
+
+	socketUID, err := parseNonNegIntAnnotation(annotations[AnnotationSocketUIDPrefix+containerName], "socket-uid")
+	if err != nil {
+		return nil, err
+	}
+	socketGID, err := parseNonNegIntAnnotation(annotations[AnnotationSocketGIDPrefix+containerName], "socket-gid")
+	if err != nil {
+		return nil, err
+	}
+
+	var socketMode os.FileMode
+	if rawMode := strings.TrimSpace(annotations[AnnotationSocketModePrefix+containerName]); rawMode != "" {
+		parsedMode, mErr := strconv.ParseUint(rawMode, 8, 32)
+		if mErr != nil {
+			return nil, fmt.Errorf("docker-nri: invalid socket-mode %q (expected 0600 or 0660)", rawMode)
+		}
+		mode := os.FileMode(parsedMode)
+		if mode != 0o600 && mode != 0o660 {
+			return nil, fmt.Errorf("docker-nri: invalid socket-mode %q (expected 0600 or 0660)", rawMode)
+		}
+		socketMode = mode
+	}
+
 	return &ContainerConfig{
 		MountPath:         cleanedMount,
 		DataMountPath:     cleanedDataMount,
 		StorageLimitBytes: limitBytes,
 		IsolatePID:        isolatePID,
+		LazyStart:         lazyStart,
+		LazyStartSet:      lazyStartSet,
+		IdleTimeout:       idleTimeout,
+		IdleTimeoutSet:    idleTimeoutSet,
+		SocketUID:         socketUID,
+		SocketGID:         socketGID,
+		SocketMode:        socketMode,
 	}, nil
+}
+
+func parseNonNegIntAnnotation(raw, field string) (*int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	val, err := strconv.Atoi(trimmed)
+	if err != nil || val < 0 {
+		return nil, fmt.Errorf("docker-nri: invalid %s %q (expected non-negative integer)", field, raw)
+	}
+	return &val, nil
 }
 
 var forbiddenAnnotationPrefixes = []string{
@@ -417,6 +539,22 @@ type GPUDevice struct {
 	GID      uint32 `json:"gid"`
 	// IsPrimaryCard is true for /dev/nvidia[0-9]+ (counted by --gpus N).
 	IsPrimaryCard bool `json:"isPrimaryCard,omitempty"`
+	// UUID is the NVIDIA GPU or MIG instance UUID read from /proc/driver/nvidia/gpus/*/information.
+	UUID string `json:"uuid,omitempty"`
+	// IsMIGCap is true for /dev/nvidia-caps/* MIG capability device nodes.
+	IsMIGCap bool `json:"isMigCap,omitempty"`
+}
+
+// AllowedDevice describes a non-GPU character device node already present in the
+// outer Pod (e.g. RDMA, AMD/Intel GPU, NPU, or admin-allowlisted host devices).
+type AllowedDevice struct {
+	HostPath string `json:"hostPath"`
+	Path     string `json:"path"`
+	Major    int64  `json:"major"`
+	Minor    int64  `json:"minor"`
+	FileMode uint32 `json:"fileMode"`
+	UID      uint32 `json:"uid"`
+	GID      uint32 `json:"gid"`
 }
 
 // DriverMount describes a read-only host NVIDIA driver file/directory mounted
@@ -429,31 +567,47 @@ type DriverMount struct {
 // Policy is persisted at /run/docker-nri/<podKey>/private/policy.json and
 // read by both the HTTP ReverseProxy and docker-nri-runc.
 type Policy struct {
-	PodKey            string        `json:"podKey"`
-	PodNamespace      string        `json:"podNamespace"`
-	PodName           string        `json:"podName"`
-	SandboxID         string        `json:"sandboxId"`
-	ContainerID       string        `json:"containerId"`
-	ContainerName     string        `json:"containerName"`
-	DevboxPID         int           `json:"devboxPid"`
-	PodCgroup         string        `json:"podCgroup"`
-	ContainerCgroup   string        `json:"containerCgroup"`
-	MountPath         string        `json:"mountPath"`
-	DataMountPath     string        `json:"dataMountPath,omitempty"`
-	PersistentData    bool          `json:"persistentData,omitempty"`
-	IsolatePID        bool          `json:"isolatePid,omitempty"`
-	StorageLimitBytes int64         `json:"storageLimitBytes"`
-	MemoryLimitBytes  int64         `json:"memoryLimitBytes,omitempty"`
-	CPUQuota          int64         `json:"cpuQuota,omitempty"`
-	CPUPeriod         uint64        `json:"cpuPeriod,omitempty"`
-	PidsLimit         int64         `json:"pidsLimit,omitempty"`
-	GuestDir          string        `json:"guestDir,omitempty"`
-	PrivateDir        string        `json:"privateDir"`
-	BindsDir          string        `json:"bindsDir"`
-	DataDir           string        `json:"dataDir"`
-	LXCFSProcDir      string        `json:"lxcfsProcDir,omitempty"`
-	GPUDevices        []GPUDevice   `json:"gpuDevices,omitempty"`
-	DriverMounts      []DriverMount `json:"driverMounts,omitempty"`
+	PodKey                   string                `json:"podKey"`
+	PodNamespace             string                `json:"podNamespace"`
+	PodName                  string                `json:"podName"`
+	SandboxID                string                `json:"sandboxId"`
+	ContainerID              string                `json:"containerId"`
+	ContainerName            string                `json:"containerName"`
+	DevboxPID                int                   `json:"devboxPid"`
+	PodCgroup                string                `json:"podCgroup"`
+	ContainerCgroup          string                `json:"containerCgroup"`
+	MountPath                string                `json:"mountPath"`
+	DataMountPath            string                `json:"dataMountPath,omitempty"`
+	PersistentData           bool                  `json:"persistentData,omitempty"`
+	IsolatePID               bool                  `json:"isolatePid,omitempty"`
+	StorageLimitBytes        int64                 `json:"storageLimitBytes"`
+	MemoryLimitBytes         int64                 `json:"memoryLimitBytes,omitempty"`
+	CPUQuota                 int64                 `json:"cpuQuota,omitempty"`
+	CPUPeriod                uint64                `json:"cpuPeriod,omitempty"`
+	PidsLimit                int64                 `json:"pidsLimit,omitempty"`
+	GuestDir                 string                `json:"guestDir,omitempty"`
+	PrivateDir               string                `json:"privateDir"`
+	BindsDir                 string                `json:"bindsDir"`
+	DataDir                  string                `json:"dataDir"`
+	LXCFSProcDir             string                `json:"lxcfsProcDir,omitempty"`
+	GPUDevices               []GPUDevice           `json:"gpuDevices,omitempty"`
+	DriverMounts             []DriverMount         `json:"driverMounts,omitempty"`
+	AllowedDevices           []AllowedDevice       `json:"allowedDevices,omitempty"`
+	LazyStart                bool                  `json:"lazyStart,omitempty"`
+	IdleTimeoutSeconds       int64                 `json:"idleTimeoutSeconds,omitempty"`
+	SocketUID                *int                  `json:"socketUid,omitempty"`
+	SocketGID                *int                  `json:"socketGid,omitempty"`
+	SocketMode               os.FileMode           `json:"socketMode,omitempty"`
+	AllowedRegistries        []string              `json:"allowedRegistries,omitempty"`
+	BlockedRegistries        []string              `json:"blockedRegistries,omitempty"`
+	MaxContainersPerPod      int                   `json:"maxContainersPerPod,omitempty"`
+	AllowHostNetwork         *bool                 `json:"allowHostNetwork,omitempty"`
+	AllowHostPID             *bool                 `json:"allowHostPid,omitempty"`
+	DefaultInnerPidsLimit    int64                 `json:"defaultInnerPidsLimit,omitempty"`
+	DefaultMaxNofile         uint64                `json:"defaultMaxNofile,omitempty"`
+	ExtraAllowedCapabilities []string              `json:"extraAllowedCapabilities,omitempty"`
+	BuildKitGCKeepBytes      int64                 `json:"buildkitGCKeepBytes,omitempty"`
+	DaemonTemplate           *DaemonTemplatePolicy `json:"daemonTemplate,omitempty"`
 }
 
 // QuotaStatus exposes live storage usage and limits at <GuestDir>/quota.json
@@ -466,13 +620,45 @@ type QuotaStatus struct {
 	UpdatedAt      string `json:"updatedAt"`
 }
 
+// DaemonStatus exposes live per-Pod daemon lifecycle status at <GuestDir>/status.json.
+type DaemonStatus struct {
+	State        string `json:"state"`
+	Mode         string `json:"mode,omitempty"`
+	LazyStart    bool   `json:"lazyStart,omitempty"`
+	DockerdAlive bool   `json:"dockerdAlive"`
+	DockerdPID   int    `json:"dockerdPid,omitempty"`
+	Restarts     int    `json:"restarts,omitempty"`
+	LastError    string `json:"lastError,omitempty"`
+	LastLogTail  string `json:"lastLogTail,omitempty"`
+	UpdatedAt    string `json:"updatedAt"`
+}
+
+// ContainerAttachmentState records an individual opted-in container sharing a
+// Pod's sandboxed Docker instance.
+type ContainerAttachmentState struct {
+	ContainerID       string      `json:"containerId"`
+	ContainerName     string      `json:"containerName"`
+	MountPath         string      `json:"mountPath"`
+	DataMountPath     string      `json:"dataMountPath,omitempty"`
+	StorageLimitBytes int64       `json:"storageLimitBytes,omitempty"`
+	IsolatePID        bool        `json:"isolatePid,omitempty"`
+	PID               int         `json:"pid,omitempty"`
+	SocketUID         *int        `json:"socketUid,omitempty"`
+	SocketGID         *int        `json:"socketGid,omitempty"`
+	SocketMode        os.FileMode `json:"socketMode,omitempty"`
+	GuestDir          string      `json:"guestDir,omitempty"`
+	GuestSock         string      `json:"guestSock,omitempty"`
+	AttachedAt        string      `json:"attachedAt,omitempty"`
+}
+
 // PodState is persisted at /run/docker-nri/<podKey>/private/state.json so
 // docker-nri can seamlessly recover active Pod proxies across DaemonSet restarts.
 type PodState struct {
-	Policy     Policy `json:"policy"`
-	DockerdPID int    `json:"dockerdPid"`
-	DaemonSock string `json:"daemonSock"`
-	GuestSock  string `json:"guestSock"`
+	Policy      Policy                              `json:"policy"`
+	DockerdPID  int                                 `json:"dockerdPid"`
+	DaemonSock  string                              `json:"daemonSock"`
+	GuestSock   string                              `json:"guestSock"`
+	Attachments map[string]ContainerAttachmentState `json:"attachments,omitempty"`
 }
 
 // ReadEffectivePodLimits inspects both the Pod slice cgroup and the DevBox

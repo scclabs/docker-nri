@@ -55,6 +55,16 @@ func DiscoverPodGPU(procRoot, hostRoot string, pid int) ([]GPUDevice, []DriverMo
 	devRoot := filepath.Join(procRoot, pidStr, "root", "dev")
 	hostDevRoot := filepath.Join(hostRoot, "dev")
 	devices := scanGPUDevices(devRoot, hostDevRoot)
+	if len(devices) > 0 {
+		minorToUUID := readNvidiaMinorUUIDMap(procRoot)
+		for i := range devices {
+			if devices[i].IsPrimaryCard {
+				if uuid, ok := minorToUUID[devices[i].Minor]; ok {
+					devices[i].UUID = uuid
+				}
+			}
+		}
+	}
 
 	mountInfoPath := filepath.Join(procRoot, pidStr, "mountinfo")
 	f, err := os.Open(mountInfoPath)
@@ -104,6 +114,7 @@ func scanGPUDevices(devRoot, hostDevRoot string) []GPUDevice {
 			UID:           st.Uid,
 			GID:           st.Gid,
 			IsPrimaryCard: primaryNvidiaCardRe.MatchString(containerDevPath),
+			IsMIGCap:      strings.HasPrefix(containerDevPath, "/dev/nvidia-caps/"),
 		})
 	}
 
@@ -342,61 +353,372 @@ func sameInode(a, b fs.FileInfo) bool {
 	return false
 }
 
+func readNvidiaMinorUUIDMap(procRoot string) map[int64]string {
+	pattern := filepath.Join(procRoot, "driver", "nvidia", "gpus", "*", "information")
+	files, err := filepath.Glob(pattern)
+	if err != nil || len(files) == 0 {
+		return nil
+	}
+	out := make(map[int64]string, len(files))
+	for _, fpath := range files {
+		raw, rErr := os.ReadFile(fpath)
+		if rErr != nil {
+			continue
+		}
+		var uuid string
+		var minor int64
+		var hasMinor bool
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			key := strings.TrimSpace(k)
+			val := strings.TrimSpace(v)
+			switch {
+			case strings.EqualFold(key, "GPU UUID"):
+				uuid = val
+			case strings.EqualFold(key, "Device Minor"):
+				if m, pErr := strconv.ParseInt(val, 10, 64); pErr == nil && m >= 0 {
+					minor = m
+					hasMinor = true
+				}
+			}
+		}
+		if uuid != "" && hasMinor {
+			out[minor] = uuid
+		}
+	}
+	return out
+}
+
 // SelectGPUDevices resolves a Docker DeviceRequest (Count == -1 for "all",
-// Count > 0, or explicit DeviceIDs like ["0"]) against the Pod's GPU snapshot.
+// Count > 0, or explicit DeviceIDs like ["0"], GPU UUIDs, or MIG IDs) against
+// the Pod's GPU snapshot.
 func SelectGPUDevices(all []GPUDevice, count int, deviceIDs []string) ([]GPUDevice, error) {
-	var cards, control []GPUDevice
+	var cards, migCaps, control []GPUDevice
 	for _, d := range all {
-		if d.IsPrimaryCard {
+		switch {
+		case d.IsPrimaryCard:
 			cards = append(cards, d)
-		} else {
+		case d.IsMIGCap:
+			migCaps = append(migCaps, d)
+		default:
 			control = append(control, d)
 		}
 	}
-	if len(cards) == 0 {
+	if len(cards) == 0 && len(migCaps) == 0 {
 		return nil, os.ErrNotExist
 	}
+
 	var chosen []GPUDevice
+	includeAllMIGCaps := false
+	explicitMIGSelected := false
+	primarySelected := false
+
 	switch {
 	case len(deviceIDs) > 0:
-		for _, id := range deviceIDs {
-			id = strings.TrimSpace(id)
-			if id == "all" {
-				chosen = cards
+		for _, rawID := range deviceIDs {
+			id := strings.TrimSpace(rawID)
+			if len(id) >= len("nvidia.com/gpu=") && strings.EqualFold(id[:len("nvidia.com/gpu=")], "nvidia.com/gpu=") {
+				id = strings.TrimSpace(id[len("nvidia.com/gpu="):])
+			}
+			if id == "" {
+				return nil, os.ErrInvalid
+			}
+			if strings.EqualFold(id, "all") {
+				chosen = append(chosen, cards...)
+				includeAllMIGCaps = true
+				primarySelected = len(cards) > 0
 				break
 			}
-			idx, err := strconv.Atoi(id)
-			if err != nil || idx < 0 || idx >= len(cards) {
-				// Also allow matching by exact /dev/nvidiaN suffix if the user passed device=/dev/nvidia2
-				matched := false
-				for _, c := range cards {
-					if c.Path == id || strings.TrimPrefix(c.Path, "/dev/nvidia") == id {
-						chosen = append(chosen, c)
+			if idx, err := strconv.Atoi(id); err == nil && idx >= 0 && idx < len(cards) {
+				chosen = append(chosen, cards[idx])
+				primarySelected = true
+				continue
+			}
+
+			matched := false
+			for _, c := range cards {
+				if (c.UUID != "" && strings.EqualFold(c.UUID, id)) ||
+					c.Path == id ||
+					strings.TrimPrefix(c.Path, "/dev/nvidia") == id {
+					chosen = append(chosen, c)
+					primarySelected = true
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				for _, m := range migCaps {
+					if (m.UUID != "" && strings.EqualFold(m.UUID, id)) ||
+						m.Path == id ||
+						strings.TrimPrefix(m.Path, "/dev/nvidia-caps/") == id {
+						chosen = append(chosen, m)
+						explicitMIGSelected = true
 						matched = true
 						break
 					}
 				}
-				if !matched {
-					return nil, os.ErrInvalid
-				}
-				continue
 			}
-			chosen = append(chosen, cards[idx])
+			if !matched {
+				return nil, os.ErrInvalid
+			}
 		}
 	case count == -1:
-		chosen = cards
+		chosen = append(chosen, cards...)
+		includeAllMIGCaps = true
 	case count < -1:
 		return nil, os.ErrInvalid
 	case count > 0:
 		if count > len(cards) {
 			return nil, os.ErrInvalid
 		}
-		chosen = cards[:count]
+		chosen = append(chosen, cards[:count]...)
+		primarySelected = true
 	default:
 		return nil, nil
 	}
+
+	if (includeAllMIGCaps || (primarySelected && !explicitMIGSelected)) && len(migCaps) > 0 {
+		chosen = append(chosen, migCaps...)
+	}
+
 	out := make([]GPUDevice, 0, len(chosen)+len(control))
-	out = append(out, chosen...)
-	out = append(out, control...)
+	seenPaths := make(map[string]struct{}, len(chosen)+len(control))
+	appendUnique := func(d GPUDevice) {
+		if _, dup := seenPaths[d.Path]; dup {
+			return
+		}
+		seenPaths[d.Path] = struct{}{}
+		out = append(out, d)
+	}
+	for _, d := range chosen {
+		appendUnique(d)
+	}
+	for _, d := range control {
+		appendUnique(d)
+	}
 	return out, nil
+}
+
+var builtinExtraDevicePatterns = []string{
+	"/dev/infiniband/uverbs*",
+	"/dev/infiniband/rdma_cm",
+	"/dev/kfd",
+	"/dev/dri/renderD*",
+	"/dev/davinci*",
+	"/dev/davinci_manager",
+	"/dev/devmm_svm",
+	"/dev/hisi_hdc",
+}
+
+type devNodeMeta struct {
+	Major    int64
+	Minor    int64
+	FileMode uint32
+	UID      uint32
+	GID      uint32
+}
+
+type devStatFunc func(fullPath string) (devNodeMeta, bool)
+
+func defaultDevStat(fullPath string) (devNodeMeta, bool) {
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return devNodeMeta{}, false
+	}
+	if info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice == 0 {
+		return devNodeMeta{}, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return devNodeMeta{}, false
+	}
+	major, minor := splitRdev(uint64(st.Rdev)) //nolint:unconvert
+	return devNodeMeta{
+		Major:    major,
+		Minor:    minor,
+		FileMode: uint32(info.Mode().Perm()),
+		UID:      st.Uid,
+		GID:      st.Gid,
+	}, true
+}
+
+// DiscoverPodExtraDevices scans <procRoot>/<pid>/root/dev (including dri,
+// infiniband, net, and any subdirectories referenced by adminAllowedPatterns)
+// for non-NVIDIA character devices matching known accelerators (InfiniBand/RDMA,
+// AMD ROCm /dev/kfd, Intel/AMD /dev/dri/renderD*, Huawei Ascend /dev/davinci*)
+// or adminAllowedPatterns. Devices are strictly resolved from nodes already
+// present inside the outer Pod's /dev.
+func DiscoverPodExtraDevices(procRoot, hostRoot string, pid int, adminAllowedPatterns []string) []AllowedDevice {
+	if pid <= 0 {
+		return nil
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	if hostRoot == "" {
+		hostRoot = "/proc/1/root"
+	}
+	devRoot := filepath.Join(procRoot, strconv.Itoa(pid), "root", "dev")
+	hostDevRoot := filepath.Join(hostRoot, "dev")
+	return discoverPodExtraDevices(devRoot, hostDevRoot, adminAllowedPatterns, defaultDevStat)
+}
+
+func discoverPodExtraDevices(devRoot, hostDevRoot string, adminAllowedPatterns []string, statFn devStatFunc) []AllowedDevice {
+	cleanAdminPats, extraSubdirs := normalizeAllowedDevicePatterns(adminAllowedPatterns)
+	subdirs := []string{"", "dri", "infiniband", "net"}
+	for _, sub := range extraSubdirs {
+		if !slices.Contains(subdirs, sub) {
+			subdirs = append(subdirs, sub)
+		}
+	}
+
+	var hostByDevNum map[[2]int64]string
+	var out []AllowedDevice
+	seen := make(map[string]struct{})
+
+	for _, sub := range subdirs {
+		scanDir := devRoot
+		devPrefix := "/dev/"
+		if sub != "" {
+			scanDir = filepath.Join(devRoot, sub)
+			devPrefix = "/dev/" + sub + "/"
+		}
+		entries, err := os.ReadDir(scanDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+				continue
+			}
+			containerDevPath := devPrefix + name
+			if isBlockedKernelDevPath(containerDevPath) {
+				continue
+			}
+			if !matchesExtraDevicePattern(containerDevPath, cleanAdminPats) {
+				continue
+			}
+			if _, dup := seen[containerDevPath]; dup {
+				continue
+			}
+			meta, ok := statFn(filepath.Join(scanDir, name))
+			if !ok {
+				continue
+			}
+			if hostByDevNum == nil {
+				hostByDevNum = indexHostExtraDevs(hostDevRoot, subdirs, statFn)
+			}
+			hostPath := hostByDevNum[[2]int64{meta.Major, meta.Minor}]
+			if hostPath == "" {
+				hostPath = containerDevPath
+			}
+			seen[containerDevPath] = struct{}{}
+			out = append(out, AllowedDevice{
+				HostPath: hostPath,
+				Path:     containerDevPath,
+				Major:    meta.Major,
+				Minor:    meta.Minor,
+				FileMode: meta.FileMode,
+				UID:      meta.UID,
+				GID:      meta.GID,
+			})
+		}
+	}
+
+	slices.SortFunc(out, func(a, b AllowedDevice) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
+}
+
+func normalizeAllowedDevicePatterns(raw []string) (patterns []string, subdirs []string) {
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || !strings.HasPrefix(trimmed, "/dev/") || hasDotDotSegment(trimmed) {
+			continue
+		}
+		cleaned := path.Clean(trimmed)
+		if !strings.HasPrefix(cleaned, "/dev/") {
+			continue
+		}
+		if _, err := path.Match(cleaned, "/dev/x"); err != nil {
+			continue
+		}
+		patterns = append(patterns, cleaned)
+
+		rel := strings.TrimPrefix(cleaned, "/dev/")
+		if sub, _, hasSlash := strings.Cut(rel, "/"); hasSlash {
+			if sub != "" && sub != "." && sub != ".." && !strings.ContainsAny(sub, "*?[") && !isSkippedDevSubdir(sub) {
+				subdirs = append(subdirs, sub)
+			}
+		}
+	}
+	return patterns, subdirs
+}
+
+func isSkippedDevSubdir(sub string) bool {
+	switch sub {
+	case "fd", "pts", "shm", "mqueue", "hugepages", "char", "block", "disk", "mapper":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBlockedKernelDevPath(devPath string) bool {
+	switch devPath {
+	case "/dev/mem", "/dev/kmem", "/dev/port", "/dev/nvram":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchesExtraDevicePattern(devPath string, adminPatterns []string) bool {
+	for _, pat := range builtinExtraDevicePatterns {
+		if ok, err := path.Match(pat, devPath); err == nil && ok {
+			return true
+		}
+	}
+	for _, pat := range adminPatterns {
+		if ok, err := path.Match(pat, devPath); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+func indexHostExtraDevs(hostDevRoot string, subdirs []string, statFn devStatFunc) map[[2]int64]string {
+	idx := map[[2]int64]string{}
+	for _, sub := range subdirs {
+		scanDir := hostDevRoot
+		devPrefix := "/dev/"
+		if sub != "" {
+			scanDir = filepath.Join(hostDevRoot, sub)
+			devPrefix = "/dev/" + sub + "/"
+		}
+		entries, err := os.ReadDir(scanDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == "" || name == "." || name == ".." {
+				continue
+			}
+			meta, ok := statFn(filepath.Join(scanDir, name))
+			if !ok {
+				continue
+			}
+			key := [2]int64{meta.Major, meta.Minor}
+			if _, exists := idx[key]; !exists {
+				idx[key] = devPrefix + name
+			}
+		}
+	}
+	return idx
 }
