@@ -34,7 +34,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -60,12 +62,110 @@ const (
 	defaultBundleSrc  = "/bundle"
 )
 
+type cliOptions struct {
+	spawnDaemon         bool
+	healthCheck         bool
+	showVersion         bool
+	socketPath          string
+	readyFile           string
+	pluginName          string
+	pluginIdx           string
+	optDir              string
+	bundleSrc           string
+	runtimeRoot         string
+	dataRoot            string
+	containerdSock      string
+	lxcfsRoot           string
+	policyFile          string
+	daemonSock          string
+	configFile          string
+	metricsAddr         string
+	logLevel            string
+	logFormat           string
+	auditLog            bool
+	maxStorageLimit     string
+	defaultStorageLimit string
+	registryCertsDir    string
+}
+
 func main() {
 	// Pin main() to M0 (the TGID leader thread) so disposable goroutines that
 	// call runtime.LockOSThread() + setns(CLONE_NEWNS) never run on M0 and
 	// never mutate /proc/<tgid>/ns/mnt used by kubelet exec probes.
 	runtime.LockOSThread()
 	os.Exit(run(os.Args[0], os.Args[1:]))
+}
+
+func parseCLIOptions(args []string) (cliOptions, map[string]bool, error) {
+	fsFlags := flag.NewFlagSet("docker-nri", flag.ContinueOnError)
+	var opts cliOptions
+
+	fsFlags.BoolVar(&opts.spawnDaemon, "spawn-daemon", false, "Internal helper: enter Pod namespaces/cgroup and exec dockerd.")
+	fsFlags.BoolVar(&opts.healthCheck, "health-check", false, "Check daemon readiness and exit 0 when healthy.")
+	fsFlags.BoolVar(&opts.showVersion, "version", false, "Print version and exit.")
+	fsFlags.StringVar(&opts.socketPath, "socket-path", defaultSocketPath, "Path to containerd NRI socket.")
+	fsFlags.StringVar(&opts.readyFile, "ready-file", defaultReadyFile, "Local readiness file written while connected to NRI.")
+	fsFlags.StringVar(&opts.pluginName, "plugin-name", defaultPluginName, "NRI plugin name.")
+	fsFlags.StringVar(&opts.pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits, after 10-overlay-nri).")
+	fsFlags.StringVar(&opts.optDir, "opt-dir", nri.DefaultHostOptDir, "Host directory where dockerd, docker-nri-runc, and static clients are installed.")
+	fsFlags.StringVar(&opts.bundleSrc, "bundle-src", defaultBundleSrc, "In-image bundle directory copied into --opt-dir at startup.")
+	fsFlags.StringVar(&opts.runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for per-Pod sockets and staged mounts.")
+	fsFlags.StringVar(&opts.dataRoot, "data-root", nri.DefaultDataRoot, "Host directory for per-Pod dockerd data-root.")
+	fsFlags.StringVar(&opts.containerdSock, "containerd-sock", nri.DefaultContainerdSock, "Host containerd gRPC socket.")
+	fsFlags.StringVar(&opts.lxcfsRoot, "lxcfs-root", nri.DefaultLXCFSRoot, "Host LXCFS FUSE mountpoint auto-injected when active (\"-\" to disable).")
+	fsFlags.StringVar(&opts.policyFile, "policy-file", "", "Path to policy.json (--spawn-daemon mode).")
+	fsFlags.StringVar(&opts.daemonSock, "daemon-sock", "", "Path to daemon.sock (--spawn-daemon mode).")
+	fsFlags.StringVar(&opts.configFile, "config-file", "", "Path to RuntimeConfig JSON file.")
+	fsFlags.StringVar(&opts.metricsAddr, "metrics-addr", "", "HTTP listen address for /metrics, /healthz, and /readyz (overrides config.json).")
+	fsFlags.StringVar(&opts.logLevel, "log-level", "", "Structured log level: debug, info, warn, error (overrides config.json).")
+	fsFlags.StringVar(&opts.logFormat, "log-format", "", "Structured log format: text or json (overrides config.json).")
+	fsFlags.BoolVar(&opts.auditLog, "audit-log", false, "Enable structured security and lifecycle audit log events.")
+	fsFlags.StringVar(&opts.maxStorageLimit, "max-storage-limit", "", "Maximum allowed ephemeral storage-limit annotation (overrides config.json).")
+	fsFlags.StringVar(&opts.defaultStorageLimit, "default-storage-limit", "", "Default ephemeral storage-limit when annotation is unset (overrides config.json).")
+	fsFlags.StringVar(&opts.registryCertsDir, "registry-certs-dir", "", "Directory containing per-registry TLS certs (overrides config.json).")
+
+	if err := fsFlags.Parse(args); err != nil {
+		return opts, nil, err
+	}
+	visited := make(map[string]bool)
+	fsFlags.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	return opts, visited, nil
+}
+
+func resolveRuntimeConfig(opts cliOptions, visited map[string]bool) (*nri.RuntimeConfig, error) {
+	rc, err := nri.LoadRuntimeConfig(opts.configFile)
+	if err != nil {
+		return nil, err
+	}
+	if visited["metrics-addr"] || opts.metricsAddr != "" {
+		rc.Metrics.Addr = opts.metricsAddr
+	}
+	if visited["log-level"] || opts.logLevel != "" {
+		rc.Logging.Level = opts.logLevel
+	}
+	if visited["log-format"] || opts.logFormat != "" {
+		rc.Logging.Format = opts.logFormat
+	}
+	if visited["audit-log"] {
+		rc.Audit.Enabled = opts.auditLog
+	} else if opts.auditLog {
+		rc.Audit.Enabled = true
+	}
+	if visited["max-storage-limit"] || opts.maxStorageLimit != "" {
+		rc.Storage.MaxLimit = opts.maxStorageLimit
+	}
+	if visited["default-storage-limit"] || opts.defaultStorageLimit != "" {
+		rc.Storage.DefaultLimit = opts.defaultStorageLimit
+	}
+	if visited["registry-certs-dir"] || opts.registryCertsDir != "" {
+		rc.Daemon.RegistryCertsDir = opts.registryCertsDir
+	}
+	if err := rc.Validate(); err != nil {
+		return nil, err
+	}
+	return rc, nil
 }
 
 func run(argv0 string, args []string) int {
@@ -77,58 +177,30 @@ func run(argv0 string, args []string) int {
 		return runcwrap.Run(args[1:])
 	}
 
-	fsFlags := flag.NewFlagSet("docker-nri", flag.ContinueOnError)
-	var (
-		spawnDaemon    bool
-		healthCheck    bool
-		showVersion    bool
-		socketPath     string
-		readyFile      string
-		pluginName     string
-		pluginIdx      string
-		optDir         string
-		bundleSrc      string
-		runtimeRoot    string
-		dataRoot       string
-		containerdSock string
-		lxcfsRoot      string
-		policyFile     string
-		daemonSock     string
-	)
-	fsFlags.BoolVar(&spawnDaemon, "spawn-daemon", false, "Internal helper: enter Pod namespaces/cgroup and exec dockerd.")
-	fsFlags.BoolVar(&healthCheck, "health-check", false, "Check daemon readiness and exit 0 when healthy.")
-	fsFlags.BoolVar(&showVersion, "version", false, "Print version and exit.")
-	fsFlags.StringVar(&socketPath, "socket-path", defaultSocketPath, "Path to containerd NRI socket.")
-	fsFlags.StringVar(&readyFile, "ready-file", defaultReadyFile, "Local readiness file written while connected to NRI.")
-	fsFlags.StringVar(&pluginName, "plugin-name", defaultPluginName, "NRI plugin name.")
-	fsFlags.StringVar(&pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits, after 10-overlay-nri).")
-	fsFlags.StringVar(&optDir, "opt-dir", nri.DefaultHostOptDir, "Host directory where dockerd, docker-nri-runc, and static clients are installed.")
-	fsFlags.StringVar(&bundleSrc, "bundle-src", defaultBundleSrc, "In-image bundle directory copied into --opt-dir at startup.")
-	fsFlags.StringVar(&runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for per-Pod sockets and staged mounts.")
-	fsFlags.StringVar(&dataRoot, "data-root", nri.DefaultDataRoot, "Host directory for per-Pod dockerd data-root.")
-	fsFlags.StringVar(&containerdSock, "containerd-sock", nri.DefaultContainerdSock, "Host containerd gRPC socket.")
-	fsFlags.StringVar(&lxcfsRoot, "lxcfs-root", nri.DefaultLXCFSRoot, "Host LXCFS FUSE mountpoint auto-injected when active (\"-\" to disable).")
-	fsFlags.StringVar(&policyFile, "policy-file", "", "Path to policy.json (--spawn-daemon mode).")
-	fsFlags.StringVar(&daemonSock, "daemon-sock", "", "Path to daemon.sock (--spawn-daemon mode).")
-
-	if err := fsFlags.Parse(args); err != nil {
+	opts, visited, err := parseCLIOptions(args)
+	if err != nil {
 		return 2
 	}
-	if showVersion {
+	if opts.showVersion {
 		fmt.Println(version)
 		return 0
 	}
-	if healthCheck {
-		return runHealthCheck(socketPath, readyFile)
+	if opts.healthCheck {
+		return runHealthCheck(opts.socketPath, opts.readyFile)
 	}
-	if spawnDaemon {
-		if err := nri.RunSpawnDaemon(optDir, containerdSock, policyFile, daemonSock); err != nil {
+	if opts.spawnDaemon {
+		if err := nri.RunSpawnDaemon(opts.optDir, opts.containerdSock, opts.policyFile, opts.daemonSock); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "docker-nri --spawn-daemon: %v\n", err)
 			return 1
 		}
 		return 0
 	}
-	return runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, runtimeRoot, dataRoot, containerdSock, lxcfsRoot)
+	rc, err := resolveRuntimeConfig(opts, visited)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "docker-nri config: %v\n", err)
+		return 1
+	}
+	return runDaemon(opts, rc)
 }
 
 func runHealthCheck(socketPath, readyFile string) int {
@@ -148,8 +220,26 @@ func runHealthCheck(socketPath, readyFile string) int {
 	return 0
 }
 
-func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, runtimeRoot, dataRoot, containerdSock, lxcfsRoot string) int {
-	log.SetFlags(log.LstdFlags | log.LUTC)
+func startMetricsServer(addr string, m *nri.Metrics, logger *slog.Logger) (*http.Server, net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	srv := &http.Server{
+		Handler:           m.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if logger != nil {
+				logger.Error("Metrics HTTP server exited", "addr", addr, "error", err)
+			}
+		}
+	}()
+	return srv, ln, nil
+}
+
+func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(64 << 20)
 	}
@@ -157,55 +247,91 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 		debug.SetGCPercent(50)
 	}
 
-	if err := installHostBundle(bundleSrc, optDir); err != nil {
-		log.Printf("Failed to install host bundle into %s: %v", optDir, err)
+	logger := nri.NewLogger(rc.Logging.Level, rc.Logging.Format, os.Stderr)
+	logf := func(format string, args ...any) {
+		logger.Info(fmt.Sprintf(format, args...))
+	}
+
+	if err := installHostBundle(opts.bundleSrc, opts.optDir); err != nil {
+		logger.Error("Failed to install host bundle", "optDir", opts.optDir, "error", err)
 		return 1
 	}
-	if err := nri.EnsureSharedRuntimeRoot(runtimeRoot); err != nil {
-		log.Printf("Failed to prepare shared runtime root %s: %v", runtimeRoot, err)
+	if err := nri.EnsureSharedRuntimeRoot(opts.runtimeRoot); err != nil {
+		logger.Error("Failed to prepare shared runtime root", "runtimeRoot", opts.runtimeRoot, "error", err)
 		return 1
 	}
-	emptyDir := filepath.Join(runtimeRoot, "empty")
+	emptyDir := filepath.Join(opts.runtimeRoot, "empty")
 	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
-		log.Printf("Failed to prepare empty reaper jail dir %s: %v", emptyDir, err)
+		logger.Error("Failed to prepare empty reaper jail dir", "dir", emptyDir, "error", err)
 		return 1
 	}
 	_ = os.Chmod(emptyDir, 0o555)
-	if err := nri.EnsureSharedRuntimeRoot(dataRoot); err != nil {
-		log.Printf("Failed to prepare shared data root %s: %v", dataRoot, err)
+	if err := nri.EnsureSharedRuntimeRoot(opts.dataRoot); err != nil {
+		logger.Error("Failed to prepare shared data root", "dataRoot", opts.dataRoot, "error", err)
 		return 1
 	}
-	log.Printf("Installed docker-nri bundle optDir=%s runtimeRoot=%s version=%s", optDir, runtimeRoot, version)
+	logger.Info("Installed docker-nri bundle", "optDir", opts.optDir, "runtimeRoot", opts.runtimeRoot, "version", version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	defer func() { _ = os.Remove(readyFile) }()
+	defer func() { _ = os.Remove(opts.readyFile) }()
 
-	p := &nri.Plugin{
-		HostOptDir:     optDir,
-		RuntimeRoot:    runtimeRoot,
-		DataRoot:       dataRoot,
-		ContainerdSock: containerdSock,
-		LXCFSRoot:      lxcfsRoot,
-		SelfBin:        filepath.Join(optDir, "bin", "docker-nri"),
-		Logf:           log.Printf,
+	auditLogger := &nri.AuditLogger{
+		Logger:  logger,
+		Enabled: rc.Audit.Enabled,
+	}
+	metrics := nri.NewMetrics(version)
+	metrics.ReadyFn = func() bool {
+		_, err := os.Stat(opts.readyFile)
+		return err == nil
 	}
 
+	p := &nri.Plugin{
+		HostOptDir:     opts.optDir,
+		RuntimeRoot:    opts.runtimeRoot,
+		DataRoot:       opts.dataRoot,
+		ContainerdSock: opts.containerdSock,
+		LXCFSRoot:      opts.lxcfsRoot,
+		SelfBin:        filepath.Join(opts.optDir, "bin", "docker-nri"),
+		Logf:           logf,
+		Config:         rc,
+		Metrics:        metrics,
+		Audit:          auditLogger,
+		Logger:         logger,
+	}
+	metrics.SnapshotFn = p.MetricsSnapshot
+
+	if rc.Metrics.Addr != "" {
+		metricsSrv, ln, err := startMetricsServer(rc.Metrics.Addr, metrics, logger)
+		if err != nil {
+			logger.Error("Failed to start metrics HTTP server", "addr", rc.Metrics.Addr, "error", err)
+			return 1
+		}
+		logger.Info("Listening for Prometheus metrics and health probes", "addr", ln.Addr().String())
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = metricsSrv.Shutdown(shutCtx)
+			cancel()
+		}()
+	}
+
+	go p.RunMaintenanceLoop(ctx)
+
 	for {
-		_ = os.Remove(readyFile)
+		_ = os.Remove(opts.readyFile)
 		closed := make(chan struct{})
 		var closeOnce sync.Once
 		s, err := stub.New(p,
-			stub.WithPluginName(pluginName),
-			stub.WithPluginIdx(pluginIdx),
-			stub.WithSocketPath(socketPath),
+			stub.WithPluginName(opts.pluginName),
+			stub.WithPluginIdx(opts.pluginIdx),
+			stub.WithSocketPath(opts.socketPath),
 			stub.WithOnClose(func() {
-				log.Printf("NRI connection closed; will reconnect")
+				logger.Warn("NRI connection closed; will reconnect")
 				closeOnce.Do(func() { close(closed) })
 			}),
 		)
 		if err != nil {
-			log.Printf("Failed to create NRI stub: %v", err)
+			logger.Error("Failed to create NRI stub", "error", err)
 			if !sleepOrDone(ctx, 2*time.Second) {
 				p.CloseListenersGracefully()
 				return 0
@@ -214,7 +340,7 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 		}
 
 		if err := s.Start(ctx); err != nil {
-			log.Printf("Failed to connect to NRI socket %s: %v", socketPath, err)
+			logger.Error("Failed to connect to NRI socket", "socket", opts.socketPath, "error", err)
 			if !sleepOrDone(ctx, 2*time.Second) {
 				p.CloseListenersGracefully()
 				return 0
@@ -222,21 +348,21 @@ func runDaemon(socketPath, readyFile, pluginName, pluginIdx, bundleSrc, optDir, 
 			continue
 		}
 
-		if err := os.WriteFile(readyFile, []byte(version+"\n"), 0o644); err != nil {
-			log.Printf("Warning: could not write readiness file %s: %v", readyFile, err)
+		if err := os.WriteFile(opts.readyFile, []byte(version+"\n"), 0o644); err != nil {
+			logger.Warn("Could not write readiness file", "readyFile", opts.readyFile, "error", err)
 		}
-		log.Printf("Connected to containerd NRI socket=%s plugin=%s-%s", socketPath, pluginIdx, pluginName)
+		logger.Info("Connected to containerd NRI", "socket", opts.socketPath, "plugin", opts.pluginIdx+"-"+opts.pluginName)
 
 		select {
 		case <-ctx.Done():
-			_ = os.Remove(readyFile)
+			_ = os.Remove(opts.readyFile)
 			s.Stop()
 			s.Wait()
 			p.CloseListenersGracefully()
-			log.Printf("Shut down docker-nri cleanly (live Pod daemons preserved)")
+			logger.Info("Shut down docker-nri cleanly (live Pod daemons preserved)")
 			return 0
 		case <-closed:
-			_ = os.Remove(readyFile)
+			_ = os.Remove(opts.readyFile)
 			s.Wait()
 			if !sleepOrDone(ctx, time.Second) {
 				p.CloseListenersGracefully()
