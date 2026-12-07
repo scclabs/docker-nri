@@ -335,6 +335,9 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			p.logf("Recovered live Pod Docker proxy pod=%s/%s key=%s dockerdPid=%d persistent=%t",
 				st.Policy.PodNamespace, st.Policy.PodName, st.Policy.PodKey, st.DockerdPID, st.Policy.PersistentData)
 		} else if st.Policy.DevboxPID > 1 && ProcessAlive(st.Policy.DevboxPID) {
+			entry.mu.Lock()
+			entry.spawning = true
+			entry.mu.Unlock()
 			go p.spawnForEntry(entry)
 		}
 	}

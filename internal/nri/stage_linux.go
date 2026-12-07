@@ -429,11 +429,17 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 	}
 	unix.CloseOnExec(curFD)
 
+	var built string
 	for _, part := range parts {
 		if part == "" || part == "." {
 			continue
 		}
-		nextFD, stepErr := unix.Openat2(curFD, part, how)
+		if built == "" {
+			built = part
+		} else {
+			built += "/" + part
+		}
+		nextFD, stepErr := unix.Openat2(rootFD, built, how)
 		if errors.Is(stepErr, unix.ENOENT) {
 			dirFD, openDirErr := unix.Openat2(curFD, ".", &unix.OpenHow{
 				Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
@@ -449,7 +455,7 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 				_ = unix.Close(curFD)
 				return -1, fmt.Errorf("mkdir %q in container root: %w", cleanedAbsPath, mkErr)
 			}
-			nextFD, stepErr = unix.Openat2(curFD, part, how)
+			nextFD, stepErr = unix.Openat2(rootFD, built, how)
 		}
 		_ = unix.Close(curFD)
 		if stepErr != nil {
