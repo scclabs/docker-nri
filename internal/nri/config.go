@@ -608,6 +608,8 @@ type Policy struct {
 	ExtraAllowedCapabilities []string              `json:"extraAllowedCapabilities,omitempty"`
 	BuildKitGCKeepBytes      int64                 `json:"buildkitGCKeepBytes,omitempty"`
 	DaemonTemplate           *DaemonTemplatePolicy `json:"daemonTemplate,omitempty"`
+	ProxyEnv                 []string              `json:"proxyEnv,omitempty"`
+	PodExtraHosts            []string              `json:"podExtraHosts,omitempty"`
 }
 
 // QuotaStatus exposes live storage usage and limits at <GuestDir>/quota.json
