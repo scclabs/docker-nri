@@ -1249,3 +1249,43 @@ func measureDirDiskBytes(root string) int64 {
 	}
 	return total
 }
+
+// BoundaryCapBnd returns the outer workload's capability bounding set, using
+// the immutable snapshot captured at environment preparation when present.
+func (p *Policy) BoundaryCapBnd(procRoot string) (uint64, bool) {
+	if p.OuterCapBnd != nil {
+		return *p.OuterCapBnd, true
+	}
+	return ReadProcessCapBnd(procRoot, p.WorkloadPID)
+}
+
+// BoundaryMinOomScoreAdj returns the inner-container oom_score_adj floor.
+func (p *Policy) BoundaryMinOomScoreAdj(procRoot string) int {
+	if p.MinInnerOomScoreAdj != nil {
+		return *p.MinInnerOomScoreAdj
+	}
+	return MinInnerOomScoreAdj(procRoot, p.WorkloadPID)
+}
+
+// BoundaryRlimits returns the outer workload's hard rlimits (read-only map).
+func (p *Policy) BoundaryRlimits(procRoot string) map[string]uint64 {
+	if len(p.OuterRlimits) > 0 {
+		return p.OuterRlimits
+	}
+	return ReadProcessRlimits(procRoot, p.WorkloadPID)
+}
+
+// SnapshotProcessBoundary captures the immutable process boundary invariants
+// (CapBnd, oom_score_adj floor, hard rlimits) of p.WorkloadPID into p.
+func (p *Policy) SnapshotProcessBoundary(procRoot string) {
+	p.OuterCapBnd, p.MinInnerOomScoreAdj, p.OuterRlimits = nil, nil, nil
+	if p.WorkloadPID <= 1 {
+		return
+	}
+	if mask, ok := ReadProcessCapBnd(procRoot, p.WorkloadPID); ok {
+		p.OuterCapBnd = &mask
+	}
+	minOom := MinInnerOomScoreAdj(procRoot, p.WorkloadPID)
+	p.MinInnerOomScoreAdj = &minOom
+	p.OuterRlimits = ReadProcessRlimits(procRoot, p.WorkloadPID)
+}

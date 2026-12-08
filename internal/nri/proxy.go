@@ -2211,7 +2211,7 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 
 	// N-3: Clamp OomScoreAdj >= MinInnerOomScoreAdj(pol.WorkloadPID) so inner containers
 	// never outrank the outer workload init or Guaranteed Pods on the node.
-	minOom := MinInnerOomScoreAdj("/proc", pol.WorkloadPID)
+	minOom := pol.BoundaryMinOomScoreAdj("/proc")
 	if rawOom, exists := hc["OomScoreAdj"]; exists && rawOom != nil {
 		if oomVal, ok := toInt64(rawOom); ok {
 			clamped := min(max(int(oomVal), minOom), 1000)
@@ -2244,7 +2244,7 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 			delete(hc, "Ulimits")
 			return nil
 		}
-		outerLimits := ReadProcessRlimits("/proc", pol.WorkloadPID)
+		outerLimits := pol.BoundaryRlimits("/proc")
 		sanitized := make([]map[string]any, 0, len(uList))
 		for _, item := range uList {
 			uMap, ok := item.(map[string]any)

@@ -1133,6 +1133,10 @@ func attachmentPolicy(podPol Policy, att ContainerAttachmentState) Policy {
 	// Never borrow a sibling container's PID: an attachment whose process has
 	// not started yet stages nothing until StartContainer records its own PID.
 	if att.PID > 1 || podPol.ContainerName != att.ContainerName {
+		if att.PID != podPol.WorkloadPID {
+			// The boundary snapshot belongs to the pod's primary process.
+			pol.OuterCapBnd, pol.MinInnerOomScoreAdj, pol.OuterRlimits = nil, nil, nil
+		}
 		pol.WorkloadPID = att.PID
 		pol.WorkloadStartTicks = att.StartTicks
 		pol.ContainerUID, pol.ContainerGID = att.UID, att.GID
@@ -1857,6 +1861,9 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 		entry.state.Policy.CPUQuota = cpuQ
 		entry.state.Policy.CPUPeriod = cpuPer
 		entry.state.Policy.PidsLimit = pidsM
+	}
+	if entry.state.Policy.WorkloadPID == pol.WorkloadPID {
+		entry.state.Policy.SnapshotProcessBoundary(p.procRoot())
 	}
 	entry.state.Policy.GPUDevices = gpus
 	entry.state.Policy.DriverMounts = driverMounts
