@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -199,6 +200,17 @@ func SyncPodCgroupLimits(cgroupRoot, podCgroup, containerCgroup string, res *api
 // SyncPodCgroupLimitsWithCap behaves like SyncPodCgroupLimits while respecting a
 // configured defaultInnerPidsLimit cap when higher than DefaultInnerPidsLimit.
 func SyncPodCgroupLimitsWithCap(cgroupRoot, podCgroup, containerCgroup string, res *api.LinuxResources, defaultInnerPidsLimit int64) error {
+	return SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup, nil, res, defaultInnerPidsLimit)
+}
+
+// SyncPodCgroupLimitsManaged behaves like SyncPodCgroupLimitsWithCap and, when
+// the Pod dockerd serves several managed (attached) containers, sizes
+// <podCgroup>/docker memory.max and cpu.max as the SUM of the managed
+// containers' limits ("max" if any is unlimited), capped at the Pod cgroup's
+// own limits. containerCgroup is the container whose limits res describes;
+// managedCgroups lists every managed container cgroup (containerCgroup may or
+// may not be included; duplicates and unmanaged siblings are ignored).
+func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, managedCgroups []string, res *api.LinuxResources, defaultInnerPidsLimit int64) error {
 	if strings.TrimSpace(podCgroup) == "" || podCgroup == "/" {
 		return nil
 	}
@@ -264,7 +276,138 @@ func SyncPodCgroupLimitsWithCap(cgroupRoot, podCgroup, containerCgroup string, r
 		hasSiblingPositiveLimit(podDir, ctrBase, "pids.max"),
 		resPids, hasResPids, unlimitResPids, effectiveMaxDockerSubtreePids(defaultInnerPidsLimit))
 
+	if dirs := managedContainerDirs(cgroupRoot, podDir, ctrDir, managedCgroups); len(dirs) > 1 {
+		aggregateDockerMemoryMax(podDir, dockerDir, ctrDir, dirs, resMem, hasResMem, unlimitResMem)
+		aggregateDockerCPUMax(podDir, dockerDir, ctrDir, dirs, resCPU)
+	}
 	return nil
+}
+
+// managedContainerDirs returns the deduplicated absolute cgroup dirs of the
+// managed containers (always including ctrDir when set) that are direct or
+// nested children of podDir, excluding the docker subtrees.
+func managedContainerDirs(cgroupRoot, podDir, ctrDir string, managed []string) []string {
+	var out []string
+	add := func(d string) {
+		if d == "" || slices.Contains(out, d) {
+			return
+		}
+		if !strings.HasPrefix(d, podDir+string(filepath.Separator)) {
+			return
+		}
+		rel := strings.TrimPrefix(d, podDir+string(filepath.Separator))
+		if first, _, _ := strings.Cut(rel, string(filepath.Separator)); first == "docker" || first == "docker-daemon" {
+			return
+		}
+		out = append(out, d)
+	}
+	add(ctrDir)
+	for _, cg := range managed {
+		if strings.TrimSpace(cg) == "" || cg == "/" {
+			continue
+		}
+		add(filepath.Join(cgroupRoot, strings.TrimPrefix(filepath.Clean(cg), "/")))
+	}
+	return out
+}
+
+// aggregateDockerMemoryMax writes sum(managed memory.max) capped at the Pod
+// memory.max into dockerDir. The primary container (ctrDir) uses res when set.
+func aggregateDockerMemoryMax(podDir, dockerDir, ctrDir string, dirs []string, resMem int64, hasRes, unlimitRes bool) {
+	var sum int64
+	unlimited := false
+	for _, d := range dirs {
+		var v int64
+		if d == ctrDir && hasRes {
+			if unlimitRes {
+				unlimited = true
+				break
+			}
+			v = resMem
+		} else {
+			cur, exists := readCgroupScalarLimit(filepath.Join(d, "memory.max"))
+			if !exists || cur <= 0 {
+				unlimited = true
+				break
+			}
+			v = cur
+		}
+		if v <= 0 || sum > math.MaxInt64-v {
+			unlimited = true
+			break
+		}
+		sum += v
+	}
+	podVal, _ := readCgroupScalarLimit(filepath.Join(podDir, "memory.max"))
+	switch {
+	case podVal > 0 && (unlimited || sum > podVal):
+		writeCgroupScalar(dockerDir, "memory.max", podVal)
+	case unlimited:
+		writeCgroupScalar(dockerDir, "memory.max", 0)
+	default:
+		writeCgroupScalar(dockerDir, "memory.max", sum)
+	}
+}
+
+// aggregateDockerCPUMax writes sum(managed cpu.max) (normalized to a common
+// period) capped at the Pod cpu.max into dockerDir.
+func aggregateDockerCPUMax(podDir, dockerDir, ctrDir string, dirs []string, cpu *api.LinuxCPU) {
+	const defaultPeriod = uint64(100000)
+	period := defaultPeriod
+	var resQ int64
+	var resPer uint64
+	hasResQ := false
+	if cpu != nil && cpu.GetQuota() != nil {
+		resQ = cpu.GetQuota().GetValue()
+		hasResQ = resQ != 0
+		resPer = defaultPeriod
+		if cpu.GetPeriod() != nil && cpu.GetPeriod().GetValue() > 0 {
+			resPer = cpu.GetPeriod().GetValue()
+		}
+	}
+	podQ, podPer, podUnlimited, podExists := readCgroupCPUMax(filepath.Join(podDir, "cpu.max"))
+	if podExists && podPer > 0 {
+		period = podPer
+	}
+	// Sum CPU as a ratio (cores) to tolerate heterogeneous periods.
+	var cores float64
+	unlimited := false
+	for _, d := range dirs {
+		var q int64
+		var per uint64
+		if d == ctrDir && hasResQ {
+			if resQ < 0 {
+				unlimited = true
+				break
+			}
+			q, per = resQ, resPer
+		} else {
+			cq, cper, cUnl, exists := readCgroupCPUMax(filepath.Join(d, "cpu.max"))
+			if !exists || cUnl || cq <= 0 || cper == 0 {
+				unlimited = true
+				break
+			}
+			q, per = cq, cper
+		}
+		cores += float64(q) / float64(per)
+	}
+	podLimited := podExists && !podUnlimited && podQ > 0 && podPer > 0
+	podCores := 0.0
+	if podLimited {
+		podCores = float64(podQ) / float64(podPer)
+	}
+	switch {
+	case podLimited && (unlimited || cores > podCores):
+		writeCgroupCPUMax(dockerDir, podQ, podPer)
+	case unlimited:
+		writeCgroupCPUMax(dockerDir, 0, period)
+	default:
+		q := int64(math.Ceil(cores * float64(period)))
+		if q < 1000 {
+			q = 1000
+		}
+		writeCgroupCPUMax(dockerDir, q, period)
+	}
 }
 
 func extractNRIResPidsLimit(res *api.LinuxResources) (int64, bool) {

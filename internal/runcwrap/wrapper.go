@@ -292,10 +292,51 @@ const (
 	envEmptyDir    = "DOCKER_NRI_EMPTY_DIR"
 )
 
+// loadPolicyStrict resolves, reads, and parses policy.json and verifies the
+// workload process identity (PID liveness + /proc/<pid>/stat starttime when
+// recorded). Any failure is fatal: callers must fail closed.
+func loadPolicyStrict(runtimeRoot, procRoot string, env []string, inv ParsedInvocation) (nri.Policy, error) {
+	var pol nri.Policy
+	policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv)
+	if err != nil {
+		return pol, err
+	}
+	rawPol, err := os.ReadFile(policyPath)
+	if err != nil {
+		return pol, fmt.Errorf("docker-nri-runc: read policy %s: %w", policyPath, err)
+	}
+	if err := json.Unmarshal(rawPol, &pol); err != nil {
+		return pol, fmt.Errorf("docker-nri-runc: parse policy %s: %w", policyPath, err)
+	}
+	if err := verifyWorkloadIdentity(procRoot, pol); err != nil {
+		return pol, fmt.Errorf("docker-nri-runc: %w", err)
+	}
+	return pol, nil
+}
+
+// verifyWorkloadIdentity rejects a policy whose WorkloadPID is not running or
+// was recycled (starttime mismatch), so /proc/<pid> is never consulted for a
+// foreign process.
+func verifyWorkloadIdentity(procRoot string, pol nri.Policy) error {
+	if pol.WorkloadPID <= 1 {
+		return fmt.Errorf("invalid WorkloadPID %d in policy", pol.WorkloadPID)
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	if !nri.ProcessMatches(procRoot, pol.WorkloadPID, pol.WorkloadStartTicks) {
+		return fmt.Errorf("workload container process %d is not running or was recycled", pol.WorkloadPID)
+	}
+	return nil
+}
+
 // Run executes the docker-nri-runc wrapper and execs the real host runc binary.
 func Run(args []string) int {
 	inv := ParseRuncArgs(args)
-	env := stripNestedPIDNSEnv(os.Environ())
+	env := os.Environ()
+	if needsNestedPIDNSStrip(env) {
+		env = stripNestedPIDNSEnv(env)
+	}
 
 	runtimeRoot := nri.DefaultRuntimeRoot
 	if rr := strings.TrimSpace(os.Getenv("DOCKER_NRI_RUNTIME_ROOT")); rr != "" && filepath.IsAbs(rr) {
@@ -308,19 +349,9 @@ func Run(args []string) int {
 
 	switch inv.Subcommand {
 	case "create", "run":
-		policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv)
+		pol, err := loadPolicyStrict(runtimeRoot, "/proc", env, inv)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		rawPol, err := os.ReadFile(policyPath)
-		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: read policy %s: %v\n", policyPath, err)
-			return 1
-		}
-		var pol nri.Policy
-		if err := json.Unmarshal(rawPol, &pol); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: parse policy %s: %v\n", policyPath, err)
 			return 1
 		}
 		useNestedPIDNS, err := SanitizeBundleWithNestedPIDNS(inv.BundleDir, pol, inv.ContainerID)
@@ -332,27 +363,12 @@ func Run(args []string) int {
 			env = appendNestedPIDNSEnv(env, pol, optDir, runtimeRoot)
 		}
 	case "exec":
-		allowedCaps := AllowedOCICapabilities
-		minOom := 0
-		outerRlimits := nri.ReadProcessRlimits("", 0)
-		var pol nri.Policy
-		if policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv); err == nil {
-			if rawPol, rErr := os.ReadFile(policyPath); rErr == nil {
-				var loadedPol nri.Policy
-				if json.Unmarshal(rawPol, &loadedPol) == nil {
-					pol = loadedPol
-					allowedCaps = effectiveAllowedCapabilities("/proc", pol.WorkloadPID, pol.ExtraAllowedCapabilities)
-					minOom = nri.MinInnerOomScoreAdj("/proc", pol.WorkloadPID)
-					outerRlimits = nri.ReadProcessRlimits("/proc", pol.WorkloadPID)
-				}
-			}
-		}
-		args = sanitizeExecCLIArgsWithAllowed(args, allowedCaps)
-		if inv.ProcessFile != "" {
-			if err := sanitizeProcessFileFull(inv.ProcessFile, allowedCaps, minOom, outerRlimits, pol); err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
-				return 1
-			}
+		// S4: strictly fail closed — never fall back to baseline capabilities.
+		var err error
+		args, err = prepareExec(runtimeRoot, "/proc", env, inv, args)
+		if err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			return 1
 		}
 	case "update":
 		policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv)
@@ -390,6 +406,38 @@ func Run(args []string) int {
 	return 0
 }
 
+// prepareExec loads the policy strictly and sanitizes the runc exec argv and
+// --process file against the workload's capability/OOM/rlimit boundary.
+func prepareExec(runtimeRoot, procRoot string, env []string, inv ParsedInvocation, args []string) ([]string, error) {
+	pol, err := loadPolicyStrict(runtimeRoot, procRoot, env, inv)
+	if err != nil {
+		return nil, err
+	}
+	allowedCaps := effectivePolicyCapabilities(procRoot, &pol)
+	minOom := pol.BoundaryMinOomScoreAdj(procRoot)
+	outerRlimits := pol.BoundaryRlimits(procRoot)
+	args = sanitizeExecCLIArgsWithAllowed(args, allowedCaps)
+	if inv.ProcessFile != "" {
+		if err := sanitizeProcessFileFull(inv.ProcessFile, allowedCaps, minOom, outerRlimits, pol); err != nil {
+			return nil, fmt.Errorf("docker-nri-runc: %w", err)
+		}
+	}
+	return args, nil
+}
+
+// needsNestedPIDNSStrip reports whether env carries any internal nested-PIDNS
+// variable, letting the hot path reuse os.Environ() without copying.
+func needsNestedPIDNSStrip(env []string) bool {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, envParentPIDNS+"=") ||
+			strings.HasPrefix(kv, envReaperBin+"=") ||
+			strings.HasPrefix(kv, envEmptyDir+"=") {
+			return true
+		}
+	}
+	return false
+}
+
 func locateHostRunc() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("DOCKER_NRI_HOST_RUNC")); override != "" {
 		if _, err := os.Stat(override); err == nil {
@@ -399,6 +447,11 @@ func locateHostRunc() (string, error) {
 	optDir := nri.DefaultHostOptDir
 	if od := strings.TrimSpace(os.Getenv("DOCKER_NRI_OPT_DIR")); od != "" && filepath.IsAbs(od) {
 		optDir = filepath.Clean(od)
+	}
+	// Fast path: the DaemonSet-installed runc-real is a distinct binary, so a
+	// single access(2) avoids stat'ing /proc/self/exe and every candidate.
+	if fast := filepath.Join(optDir, "bin", "runc-real"); unix.Access(fast, unix.X_OK) == nil {
+		return fast, nil
 	}
 	selfInfo, _ := os.Stat("/proc/self/exe")
 	candidates := []string{
@@ -459,7 +512,7 @@ func SanitizeBundleWithNestedPIDNS(bundleDir string, pol nri.Policy, containerID
 		}
 		ensureDriverSonameSymlinks(rootfs, spec.Mounts)
 	}
-	out, err := json.MarshalIndent(&spec, "", "  ")
+	out, err := json.Marshal(&spec)
 	if err != nil {
 		return false, fmt.Errorf("marshal sanitized config.json: %w", err)
 	}
@@ -819,10 +872,13 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	if _, err := os.Stat(workloadProcDir); err != nil {
 		return fmt.Errorf("workload container process %d is not running: %w", pol.WorkloadPID, err)
 	}
+	if pol.WorkloadStartTicks != 0 && !nri.ProcessMatches(procRoot, pol.WorkloadPID, pol.WorkloadStartTicks) {
+		return fmt.Errorf("workload container process %d was recycled (starttime mismatch)", pol.WorkloadPID)
+	}
 
-	allowedCaps := effectiveAllowedCapabilities(procRoot, pol.WorkloadPID, pol.ExtraAllowedCapabilities)
-	minOom := nri.MinInnerOomScoreAdj(procRoot, pol.WorkloadPID)
-	outerRlimits := nri.ReadProcessRlimits(procRoot, pol.WorkloadPID)
+	allowedCaps := effectivePolicyCapabilities(procRoot, &pol)
+	minOom := pol.BoundaryMinOomScoreAdj(procRoot)
+	outerRlimits := pol.BoundaryRlimits(procRoot)
 	if spec.Process == nil {
 		spec.Process = &specs.Process{}
 	}
@@ -878,7 +934,19 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	return nil
 }
 
+// effectivePolicyCapabilities intersects baseline + extra capabilities with the
+// workload CapBnd snapshot recorded in pol (falling back to /proc).
+func effectivePolicyCapabilities(procRoot string, pol *nri.Policy) []string {
+	mask, ok := pol.BoundaryCapBnd(procRoot)
+	return intersectCapabilities(pol.ExtraAllowedCapabilities, mask, ok)
+}
+
 func effectiveAllowedCapabilities(procRoot string, workloadPID int, extraCaps []string) []string {
+	mask, ok := nri.ReadProcessCapBnd(procRoot, workloadPID)
+	return intersectCapabilities(extraCaps, mask, ok)
+}
+
+func intersectCapabilities(extraCaps []string, mask uint64, ok bool) []string {
 	candidates := slices.Clone(AllowedOCICapabilities)
 	for _, raw := range extraCaps {
 		norm := normalizeCapName(raw)
@@ -892,7 +960,6 @@ func effectiveAllowedCapabilities(procRoot string, workloadPID int, extraCaps []
 			candidates = append(candidates, norm)
 		}
 	}
-	mask, ok := nri.ReadProcessCapBnd(procRoot, workloadPID)
 	if !ok {
 		return candidates
 	}
@@ -1412,8 +1479,11 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 	}
 
 	cleanPrivDir := filepath.Clean(pol.PrivateDir)
+	// Staged binds live in per-attachment subdirectories
+	// <privateDir>/binds/<subdir>/<key> (or legacy <privateDir>/binds/<key>);
+	// accept any depth beneath the Pod's binds root.
 	cleanBindsDir := filepath.Clean(pol.BindsDir)
-	if cleanBindsDir == "." && cleanPrivDir != "" && cleanPrivDir != "." {
+	if cleanPrivDir != "" && cleanPrivDir != "." {
 		cleanBindsDir = filepath.Join(cleanPrivDir, "binds")
 	}
 	cleanDataDir := filepath.Clean(pol.DataDir)

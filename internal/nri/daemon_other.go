@@ -39,6 +39,11 @@ func TerminateProcess(int, time.Duration) {}
 
 func ProcessAlive(int) bool { return false }
 
+// WatchProcessExit requires pidfd support and is Linux-only.
+func WatchProcessExit(int, uint64, func()) (func(), error) {
+	return nil, errLinuxOnly
+}
+
 func CleanupPodCgroups(string, string) {}
 
 func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
