@@ -131,7 +131,7 @@ The Helm chart renders `<release>-config` (`config.json` mounted at `/etc/docker
 | `daemon.inheritPodProxy` | `true` | Inherit Pod proxy environment variables |
 | `daemon.logMaxSize` / `daemon.logMaxFile` | `50m` / `"3"` | `json-file` log rotation settings for inner containers |
 | `daemon.shutdownTimeout` | `5` | Graceful `dockerd` shutdown timeout in seconds |
-| `daemon.maxConcurrentDownloads` / `Uploads` | `3` / `2` | Concurrent layer transfer limits (`0` = dockerd default) |
+| `daemon.maxConcurrentDownloads` / `daemon.maxConcurrentUploads` | `3` / `2` | Concurrent layer transfer limits (`0` = dockerd default) |
 | `registryCerts` | `{}` | Nested map `{"<host[:port]>": {"ca.crt": "..."}}` rendered into `<release>-certs` |
 
 ## Observability & Prometheus Metrics

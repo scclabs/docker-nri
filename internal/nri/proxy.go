@@ -456,6 +456,17 @@ func (p *PodProxy) CloseListener() {
 	}
 }
 
+// ReleaseIdleConnections drops pooled upstream connections (and their
+// buffers) once dockerd is stopped, so idle sandboxes hold no transport state.
+func (p *PodProxy) ReleaseIdleConnections() {
+	p.mu.Lock()
+	tr := p.transport
+	p.mu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
 func (p *PodProxy) logf(format string, args ...any) {
 	if p.Logf != nil {
 		p.Logf(format, args...)

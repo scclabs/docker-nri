@@ -2318,7 +2318,16 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 			entry.mu.Lock()
 			entry.stopping = false
 			entry.idleStopped = true
+			idleProxies := make([]*PodProxy, 0, len(entry.attachments))
+			for _, att := range entry.attachments {
+				if att.proxy != nil {
+					idleProxies = append(idleProxies, att.proxy)
+				}
+			}
 			entry.mu.Unlock()
+			for _, px := range idleProxies {
+				px.ReleaseIdleConnections()
+			}
 
 			p.writePodStatusFiles(entry)
 			p.Metrics.IncDaemonIdleStop()
