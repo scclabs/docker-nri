@@ -1,0 +1,36 @@
+{{- if .Values.metrics.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: docker-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: docker-nri
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Health probes: reachable from anywhere (kubelet probes originate from the node).
+    - ports:
+        - port: health
+          protocol: TCP
+    {{- if and .Values.metrics.enabled .Values.metrics.networkPolicy.allowedNamespaces }}
+    # Metrics: only from the allowed (Prometheus) namespaces.
+    - from:
+        {{- range .Values.metrics.networkPolicy.allowedNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      ports:
+        - port: metrics
+          protocol: TCP
+    {{- end }}
+{{- end }}

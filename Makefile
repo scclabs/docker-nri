@@ -25,6 +25,11 @@ helm-lint:
 	helm lint charts/docker-nri
 	helm template docker-nri charts/docker-nri >/dev/null
 	helm template docker-nri charts/docker-nri --set metrics.enabled=false >/dev/null
+	helm template docker-nri charts/docker-nri \
+		--set metrics.networkPolicy.enabled=true \
+		--set 'metrics.networkPolicy.allowedNamespaces={monitoring}' >/dev/null
+	helm template docker-nri charts/docker-nri \
+		--set metrics.enabled=false --set metrics.networkPolicy.enabled=true >/dev/null
 	helm lint charts/docker-nri \
 		--set metrics.serviceMonitor.enabled=true \
 		--set audit.enabled=true \

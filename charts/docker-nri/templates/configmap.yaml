@@ -1,7 +1,11 @@
 {{- $metricsAddr := "" }}
 {{- if .Values.metrics.enabled }}
-{{- $metricsAddr = printf ":%v" .Values.metrics.port }}
+{{- if eq (int .Values.metrics.port) (int .Values.health.port) }}
+{{- fail "metrics.port and health.port must differ" }}
 {{- end }}
+{{- $metricsAddr = printf "%s:%v" (default "" .Values.metrics.bindAddress) .Values.metrics.port }}
+{{- end }}
+{{- $healthAddr := printf ":%v" .Values.health.port }}
 {{- $hasCertFiles := false }}
 {{- range $host, $files := .Values.registryCerts }}
   {{- range $file, $content := $files }}
@@ -24,6 +28,7 @@
   )
   "metrics" (dict
     "addr" $metricsAddr
+    "healthAddr" $healthAddr
   )
   "storage" (dict
     "defaultLimit" .Values.storage.defaultLimit
@@ -50,6 +55,7 @@
     "defaultMaxNofile" .Values.policy.defaultMaxNofile
     "extraAllowedCapabilities" (default (list) .Values.policy.extraAllowedCapabilities)
     "allowedHostDevices" (default (list) .Values.policy.allowedHostDevices)
+    "forbiddenBindPrefixes" (default (list) .Values.policy.forbiddenBindPrefixes)
   )
   "daemon" (dict
     "bip" .Values.daemon.bip

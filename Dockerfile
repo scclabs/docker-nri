@@ -2,7 +2,7 @@ ARG GO_IMAGE=golang:1.26
 ARG DOCKER_VERSION=27.5.1
 ARG RUNC_VERSION=1.6.0
 
-# Stage 1a: Build static docker CLI with /run/devbox-docker/cli-plugins, /run/docker-nri/cli-plugins, and DOCKER_NRI_CLI_PLUGINS_DIR support.
+# Stage 1a: Build static docker CLI with /run/docker-nri/cli-plugins, /run/docker/cli-plugins, and DOCKER_NRI_CLI_PLUGINS_DIR support.
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS cli-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
@@ -11,7 +11,7 @@ ARG DOCKER_VERSION
 WORKDIR /go/src/github.com/docker/cli
 RUN curl -fsSL "https://github.com/docker/cli/archive/refs/tags/v${DOCKER_VERSION}.tar.gz" \
 	| tar -xz --strip-components=1 \
-	&& sed -i 's|"/usr/local/lib/docker/cli-plugins",|"/run/devbox-docker/cli-plugins", "/run/docker-nri/cli-plugins", "/usr/local/lib/docker/cli-plugins",|' \
+	&& sed -i 's|"/usr/local/lib/docker/cli-plugins",|"/run/docker-nri/cli-plugins", "/run/docker/cli-plugins", "/usr/local/lib/docker/cli-plugins",|' \
 		cli-plugins/manager/manager_unix.go \
 	&& printf '%s\n' \
 		'//go:build !windows' \
@@ -30,7 +30,7 @@ RUN curl -fsSL "https://github.com/docker/cli/archive/refs/tags/v${DOCKER_VERSIO
 		./scripts/build/binary \
 	&& cp -L build/docker /docker-cli
 
-# Stage 1b: Build static runc (patched for nested child PIDNS under devbox_pid_ns)
+# Stage 1b: Build static runc (patched for nested child PIDNS under the workload PID namespace)
 # and static musl docker-nri-reaper for the target Linux architecture.
 FROM --platform=linux/${TARGETARCH:-amd64} ${GO_IMAGE} AS runc-builder
 ARG RUNC_VERSION
@@ -50,13 +50,13 @@ RUN musl-gcc -static -Os -s -fno-ident -fno-asynchronous-unwind-tables \
 	&& cp /src/runc/runc /runc-real \
 	&& chmod 0755 /runc-real /docker-nri-reaper
 
-# Stage 2: Extract upstream static dockerd, docker-init, docker-proxy, ctr, runc-real, docker-nri-reaper, buildx, and compose into /bundle.
+# Stage 2: Extract upstream static dockerd, docker-init, docker-proxy, runc-real, docker-nri-reaper, buildx, and compose into /bundle.
 FROM --platform=linux/${TARGETARCH:-amd64} docker:${DOCKER_VERSION}-dind AS engine-bins
 COPY --from=cli-builder /docker-cli /tmp/docker-cli
 COPY --from=runc-builder /runc-real /tmp/runc-real
 COPY --from=runc-builder /docker-nri-reaper /tmp/docker-nri-reaper
 RUN mkdir -p /out/bundle/bin /out/bundle/client/bin /out/bundle/client/cli-plugins \
-	&& cp /usr/local/bin/dockerd /usr/local/bin/docker-init /usr/local/bin/docker-proxy /usr/local/bin/ctr /tmp/runc-real /tmp/docker-nri-reaper /out/bundle/bin/ \
+	&& cp /usr/local/bin/dockerd /usr/local/bin/docker-init /usr/local/bin/docker-proxy /tmp/runc-real /tmp/docker-nri-reaper /out/bundle/bin/ \
 	&& cp /tmp/docker-cli /out/bundle/client/bin/docker \
 	&& cp /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-compose /out/bundle/client/cli-plugins/ \
 	&& chmod 0755 /out/bundle/bin/* /out/bundle/client/bin/* /out/bundle/client/cli-plugins/*

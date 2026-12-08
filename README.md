@@ -77,9 +77,9 @@ helm upgrade --install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
 | `--data-root` | `dataRoot` | `/var/lib/docker-nri` | Host directory for per-Pod `dockerd` `data-root` |
 | `--lxcfs-root` | `lxcfsPath` | `/var/lib/lxcfs` | Host LXCFS FUSE mountpoint auto-injected read-only (`"-"` to disable) |
 | `--plugin-name` | `pluginName` | `docker-nri` | NRI plugin name |
-| `--plugin-idx` | `pluginIdx` | `20` | NRI plugin index (runs after `10-overlay-nri`) |
-| `--config-file` | — (ConfigMap `<release>-config`) | `/etc/docker-nri/config.json` | Path to `RuntimeConfig` JSON file |
-| `--metrics-addr` | `metrics.enabled` / `metrics.port` | `:9090` | HTTP listen address for `/metrics`, `/healthz`, `/readyz` (`""` disables) |
+| `--plugin-idx` | `pluginIdx` | `20` | NRI plugin index (must run after rootfs/volume NRI plugins with index < 20) |
+| `--config-file` | — (ConfigMap `<release>-config`) | `/etc/docker-nri/config.json` | Path to `RuntimeConfig` JSON file (single source for logging, audit, metrics, storage, lifecycle, policy, and daemon settings) |
+| `--version` | — | — | Print version and exit |
 
 ### `config.json` & Helm Values
 
@@ -92,7 +92,9 @@ The Helm chart renders `<release>-config` (`config.json` mounted at `/etc/docker
 | `logging.dockerdLogMaxBytes` | `10485760` | Max `dockerd.log` size in bytes before rotation (`10 MiB`) |
 | `logging.dockerdLogTailBytes` | `262144` | Trailing bytes preserved in `dockerd.log.1` on rotation (`256 KiB`) |
 | `audit.enabled` | `false` | Emit structured audit records for admission, policy denials, and container creation |
-| `metrics.enabled` / `metrics.port` | `true` / `9090` | Renders `metrics.addr: ":9090"`, container port `metrics`, and headless Service `<release>-metrics` |
+| `health.port` | `9091` | Always-on in-process `/healthz` (liveness) and `/readyz` (ready after the first NRI Synchronize) for kubelet `httpGet` probes; renders `metrics.healthAddr: ":9091"` |
+| `metrics.enabled` / `metrics.port` / `metrics.bindAddress` | `true` / `9090` / `0.0.0.0` | Renders `metrics.addr: "0.0.0.0:9090"`, container port `metrics`, and headless Service `<release>-metrics` (`metrics.addr: ""` disables) |
+| `metrics.networkPolicy.enabled` / `allowedNamespaces` | `false` / `[]` | NetworkPolicy: `metrics` port reachable only from the listed namespaces; `health` port open |
 | `metrics.serviceMonitor.enabled` | `false` | Creates a `monitoring.coreos.com/v1` `ServiceMonitor` scraping `/metrics` |
 | `metrics.serviceMonitor.interval` | `30s` | Scrape interval for `ServiceMonitor` |
 | `metrics.serviceMonitor.labels` | `{}` | Extra labels attached to `ServiceMonitor` metadata |
@@ -100,8 +102,8 @@ The Helm chart renders `<release>-config` (`config.json` mounted at `/etc/docker
 | `storage.maxLimit` | `""` | Maximum allowed `storage-limit` annotation (`""` = unlimited) |
 | `storage.buildkitGCEnabled` | `true` | Enable embedded BuildKit GC inside `dockerd` |
 | `storage.buildkitGCKeepStorage` | `""` | Explicit BuildKit GC keep-storage threshold (`""` = auto-sized from quota/mode) |
-| `lifecycle.defaultLazyStart` | `false` | Default lazy-start behavior when annotation is unset |
-| `lifecycle.defaultIdleTimeout` | `""` | Default idle-stop duration when annotation is unset (`""` = disabled) |
+| `lifecycle.defaultLazyStart` | `true` | Default lazy-start behavior when annotation is unset |
+| `lifecycle.defaultIdleTimeout` | `15m` | Default idle-stop duration when annotation is unset (`""` = disabled) |
 | `lifecycle.maintenanceInterval` | `15s` | Interval for idle-stop, log rotation, and crash watchdog checks |
 | `lifecycle.watchdogMaxRestarts` | `5` | Max `dockerd` restarts within `watchdogWindow` |
 | `lifecycle.watchdogWindow` | `5m` | Sliding window for `watchdogMaxRestarts` |
@@ -109,13 +111,14 @@ The Helm chart renders `<release>-config` (`config.json` mounted at `/etc/docker
 | `policy.deniedNamespaces` | `[]` | Namespace denylist (takes precedence over `allowedNamespaces`) |
 | `policy.allowedRegistries` | `[]` | Image registry prefix/glob allowlist (empty = allow all non-blocked) |
 | `policy.blockedRegistries` | `[]` | Image registry prefix/glob denylist (takes precedence over `allowedRegistries`) |
-| `policy.maxContainersPerPod` | `0` | Max running inner containers per Pod (`0` = unlimited) |
+| `policy.maxContainersPerPod` | `0` | Max inner containers per Pod, including exited ones (`docker container prune -f` reclaims slots; `0` = unlimited) |
 | `policy.allowHostNetwork` | `true` | Allow `--net=host` (redirected to the Pod NetNS) |
 | `policy.allowHostPID` | `true` | Allow `--pid=host` (views outer workload container PIDNS) |
 | `policy.defaultInnerPidsLimit` | `8192` | Default `pids.max` per inner container |
 | `policy.defaultMaxNofile` | `65535` | Upper `RLIMIT_NOFILE` ceiling for inner containers |
 | `policy.extraAllowedCapabilities` | `[]` | Extra capabilities permitted beyond PSA baseline (intersected with Pod `CapBnd`) |
 | `policy.allowedHostDevices` | `[]` | Extra Pod `/dev` character device glob patterns permitted for inner containers |
+| `policy.forbiddenBindPrefixes` | `[]` | Extra absolute container paths inner containers may never bind-mount |
 | `daemon.bip` | `198.18.0.1/24` | Inner `docker0` bridge IPv4 CIDR |
 | `daemon.defaultAddressPools` | `[{base: 198.19.0.0/16, size: 24}]` | Inner Docker bridge IPAM pools |
 | `daemon.ipv6` / `daemon.fixedCidrV6` | `false` / `""` | Enable IPv6 and configure IPv6 subnet CIDR |
@@ -128,7 +131,7 @@ The Helm chart renders `<release>-config` (`config.json` mounted at `/etc/docker
 | `daemon.inheritPodProxy` | `true` | Inherit Pod proxy environment variables |
 | `daemon.logMaxSize` / `daemon.logMaxFile` | `50m` / `"3"` | `json-file` log rotation settings for inner containers |
 | `daemon.shutdownTimeout` | `5` | Graceful `dockerd` shutdown timeout in seconds |
-| `daemon.maxConcurrentDownloads` / `Uploads` | `0` / `0` | Concurrent layer transfer limits (`0` = dockerd default) |
+| `daemon.maxConcurrentDownloads` / `Uploads` | `3` / `2` | Concurrent layer transfer limits (`0` = dockerd default) |
 | `registryCerts` | `{}` | Nested map `{"<host[:port]>": {"ca.crt": "..."}}` rendered into `<release>-certs` |
 
 ## Observability & Prometheus Metrics

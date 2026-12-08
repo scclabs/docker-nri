@@ -65,30 +65,36 @@ spec:
             - --plugin-name={{ .Values.pluginName }}
             - --plugin-idx={{ .Values.pluginIdx }}
             - --config-file=/etc/docker-nri/config.json
-            {{- if .Values.metrics.enabled }}
-            - --metrics-addr=:{{ .Values.metrics.port }}
-            {{- end }}
-          {{- if .Values.metrics.enabled }}
           ports:
+            - name: health
+              containerPort: {{ .Values.health.port }}
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
               protocol: TCP
-          {{- end }}
+            {{- end }}
           securityContext:
             runAsUser: 0
             privileged: true
             readOnlyRootFilesystem: true
+          # In-process probes: /healthz = process alive; /readyz = connected to
+          # containerd NRI and the initial Synchronize has completed.
           livenessProbe:
-            exec:
-              command: ["{{ .Values.optDir }}/bin/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+            httpGet:
+              path: /healthz
+              port: health
             initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 3
             failureThreshold: 3
           readinessProbe:
-            exec:
-              command: ["{{ .Values.optDir }}/bin/docker-nri", "--health-check", "--socket-path={{ .Values.nriSocketPath }}"]
+            httpGet:
+              path: /readyz
+              port: health
             initialDelaySeconds: 2
             periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 3
           volumeMounts:
             - name: nri-socket
@@ -105,8 +111,6 @@ spec:
             - name: data-root
               mountPath: {{ .Values.dataRoot }}
               mountPropagation: Bidirectional
-            - name: tmp
-              mountPath: /tmp
             - name: config
               mountPath: /etc/docker-nri/config.json
               subPath: config.json
@@ -143,9 +147,6 @@ spec:
           hostPath:
             path: {{ .Values.dataRoot }}
             type: DirectoryOrCreate
-        - name: tmp
-          emptyDir:
-            sizeLimit: 16Mi
         - name: config
           configMap:
             name: {{ .Release.Name }}-config
