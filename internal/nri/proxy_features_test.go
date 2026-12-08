@@ -374,7 +374,7 @@ func TestProxyGovernanceRegistryMaxContainersHostNSAndAuditMetrics(t *testing.T)
 	allowFalse := false
 	pol := Policy{
 		PodKey:              "pod-gov",
-		DevboxPID:           os.Getpid(),
+		WorkloadPID:         os.Getpid(),
 		MountPath:           "/run/devbox-docker",
 		AllowedRegistries:   []string{"ghcr.io/scclabs/*"},
 		BlockedRegistries:   []string{"ghcr.io/scclabs/evil"},
@@ -590,8 +590,8 @@ func TestProxyAllowedDevicesCDIGPUsAndPodExtraHosts(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	pol := Policy{
-		PodKey:    "pod-dev",
-		DevboxPID: os.Getpid(),
+		PodKey:      "pod-dev",
+		WorkloadPID: os.Getpid(),
 		GPUDevices: []GPUDevice{
 			{
 				HostPath:      "/dev/nvidia2",
@@ -786,7 +786,7 @@ func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
 	tmp := t.TempDir()
 	pol1 := Policy{
 		PodKey:         "pod-mc",
-		DevboxPID:      1111,
+		WorkloadPID:    1111,
 		MountPath:      "/run/c1-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds-c1"),
@@ -794,7 +794,7 @@ func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
 	}
 	pol2 := Policy{
 		PodKey:         "pod-mc",
-		DevboxPID:      2222,
+		WorkloadPID:    2222,
 		MountPath:      "/run/c2-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds-c2"),
@@ -878,7 +878,7 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	}
 	polPrimary := Policy{
 		PodKey:         "pod-mc-prim",
-		DevboxPID:      1111,
+		WorkloadPID:    1111,
 		MountPath:      "/run/devbox-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds"),
@@ -886,7 +886,7 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	}
 	polSidecar := Policy{
 		PodKey:         "pod-mc-prim",
-		DevboxPID:      2222,
+		WorkloadPID:    2222,
 		MountPath:      "/run/sidecar-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds"),
@@ -1021,7 +1021,7 @@ func TestProxyExtraAllowedCapabilitiesTmpfsOptionsAndFailClosedMaxContainers(t *
 
 	pol := Policy{
 		PodKey:                   "pod-cap-tmpfs",
-		DevboxPID:                os.Getpid(),
+		WorkloadPID:              os.Getpid(),
 		MemoryLimitBytes:         1 << 30, // 1 GiB
 		ExtraAllowedCapabilities: []string{"CAP_NET_RAW", "ipc_lock"},
 		MaxContainersPerPod:      5,

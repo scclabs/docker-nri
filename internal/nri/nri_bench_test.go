@@ -85,7 +85,7 @@ func benchmarkRewriteContainerCreate(b *testing.B, count int) {
 	dir := b.TempDir()
 	pol := Policy{
 		PodKey:            "pod-bench",
-		DevboxPID:         os.Getpid(),
+		WorkloadPID:       os.Getpid(),
 		MountPath:         "/run/devbox-docker",
 		StorageLimitBytes: 50 << 30,
 		MemoryLimitBytes:  32 << 30,

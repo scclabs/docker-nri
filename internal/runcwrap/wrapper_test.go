@@ -72,12 +72,12 @@ func TestSanitizeOCISpecLocksDownHostEscapes(t *testing.T) {
 	}
 
 	pol := nri.Policy{
-		PodKey:     "pod-1",
-		DevboxPID:  5678,
-		PodCgroup:  "/kubepods.slice/kubepods-pod1.slice",
-		PrivateDir: privateDir,
-		BindsDir:   filepath.Join(privateDir, "binds"),
-		DataDir:    dataDir,
+		PodKey:      "pod-1",
+		WorkloadPID: 5678,
+		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
+		PrivateDir:  privateDir,
+		BindsDir:    filepath.Join(privateDir, "binds"),
+		DataDir:     dataDir,
 		GPUDevices: []nri.GPUDevice{
 			{HostPath: "/dev/nvidia2", Path: "/dev/nvidia0", Major: 195, Minor: 2, IsPrimaryCard: true},
 		},
@@ -292,10 +292,10 @@ func TestSanitizeMountsRedirectsHostShmToPodShm(t *testing.T) {
 	}
 	privateDir := filepath.Join(dir, "run", "pod-1", "private")
 	pol := nri.Policy{
-		PodKey:     "pod-1",
-		DevboxPID:  5678,
-		PodCgroup:  "/kubepods.slice/kubepods-pod1.slice",
-		PrivateDir: privateDir,
+		PodKey:      "pod-1",
+		WorkloadPID: 5678,
+		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
+		PrivateDir:  privateDir,
 	}
 
 	// Case 1: without staged <privateDir>/shm -> converted to isolated tmpfs.
@@ -350,7 +350,7 @@ func TestSecurityRuncWrapClampsLimitsCapsAndBlocksVolumeSubmounts(t *testing.T) 
 
 	pol := nri.Policy{
 		PodKey:           "p-1",
-		DevboxPID:        5678,
+		WorkloadPID:      5678,
 		PodCgroup:        "/kubepods.slice/kubepods-pod1.slice",
 		DataDir:          dataDir,
 		MemoryLimitBytes: 4 << 30, // 4 GiB
@@ -429,7 +429,7 @@ func TestSecurityRound2RuncUpdateOomAndRlimits(t *testing.T) {
 
 	pol := nri.Policy{
 		PodKey:           "p-r2",
-		DevboxPID:        5678,
+		WorkloadPID:      5678,
 		PodCgroup:        "/kubepods.slice/pod1.slice",
 		MemoryLimitBytes: 32 << 30,
 		CPUQuota:         800000,
@@ -493,7 +493,7 @@ func TestSanitizeOCISpecInjectsAndValidatesLXCFSMounts(t *testing.T) {
 
 	pol := nri.Policy{
 		PodKey:       "pod-lxcfs",
-		DevboxPID:    5678,
+		WorkloadPID:  5678,
 		PodCgroup:    "/kubepods.slice/pod1.slice",
 		PrivateDir:   filepath.Join(dir, "priv"),
 		LXCFSProcDir: lxcfsProcDir,
@@ -543,11 +543,11 @@ func TestNestedPIDNSSelectionPidsCompensationAndEnvSanitization(t *testing.T) {
 	}
 
 	pol := nri.Policy{
-		PodKey:     "pod-nested",
-		DevboxPID:  5678,
-		PodCgroup:  "/kubepods.slice/pod1.slice",
-		PrivateDir: filepath.Join(dir, "priv"),
-		PidsLimit:  4096,
+		PodKey:      "pod-nested",
+		WorkloadPID: 5678,
+		PodCgroup:   "/kubepods.slice/pod1.slice",
+		PrivateDir:  filepath.Join(dir, "priv"),
+		PidsLimit:   4096,
 	}
 
 	// 1. Default private PIDNS -> nested mode enabled; explicit --pids-limit=1 bumped to 2 for reaper slot.
@@ -631,13 +631,13 @@ func TestSecurityAdversarialOCIHardening(t *testing.T) {
 	_ = os.MkdirAll(dataDir, 0o700)
 
 	pol := nri.Policy{
-		PodKey:     "pod-1",
-		DevboxPID:  5678,
-		PodCgroup:  "/kubepods.slice/kubepods-pod1.slice",
-		MountPath:  "/run/devbox-docker",
-		PrivateDir: privateDir,
-		BindsDir:   bindsDir,
-		DataDir:    dataDir,
+		PodKey:      "pod-1",
+		WorkloadPID: 5678,
+		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
+		MountPath:   "/run/devbox-docker",
+		PrivateDir:  privateDir,
+		BindsDir:    bindsDir,
+		DataDir:     dataDir,
 		GPUDevices: []nri.GPUDevice{
 			{HostPath: "/dev/nvidia0", Path: "/dev/nvidia0", Major: 195, Minor: 0, IsPrimaryCard: true},
 			{HostPath: "/dev/nvidia1", Path: "/dev/nvidia1", Major: 195, Minor: 1, IsPrimaryCard: true},
@@ -785,9 +785,9 @@ func TestSanitizeOCISpecAllowedDevicesAndMIGCapIsolation(t *testing.T) {
 
 	// 1. Non-NVIDIA AllowedDevices accepted with exact cgroup rules; unallocated /dev/kmsg & block devices stripped; /proc/driver/nvidia masked.
 	polExtra := nri.Policy{
-		PodKey:    "pod-dev",
-		DevboxPID: 5678,
-		PodCgroup: "/kubepods.slice/kubepods-pod1.slice",
+		PodKey:      "pod-dev",
+		WorkloadPID: 5678,
+		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
 		AllowedDevices: []nri.AllowedDevice{
 			{HostPath: "/dev/infiniband/uverbs2", Path: "/dev/infiniband/uverbs0", Major: 231, Minor: 192},
 			{HostPath: "/dev/net/tun", Path: "/dev/net/tun", Major: 10, Minor: 200},
@@ -831,9 +831,9 @@ func TestSanitizeOCISpecAllowedDevicesAndMIGCapIsolation(t *testing.T) {
 
 	// 2. MIG cap isolation: only requested MIG cap (238, 13) gets an exact rule; no wildcard major 238 rule and unrequested caps/GPUs stay denied/masked.
 	polMIG := nri.Policy{
-		PodKey:    "pod-mig",
-		DevboxPID: 5678,
-		PodCgroup: "/kubepods.slice/kubepods-pod1.slice",
+		PodKey:      "pod-mig",
+		WorkloadPID: 5678,
+		PodCgroup:   "/kubepods.slice/kubepods-pod1.slice",
 		GPUDevices: []nri.GPUDevice{
 			{HostPath: "/dev/nvidia-caps/nvidia-cap12", Path: "/dev/nvidia-caps/nvidia-cap12", Major: 238, Minor: 12, IsMIGCap: true, UUID: "MIG-1111"},
 			{HostPath: "/dev/nvidia-caps/nvidia-cap13", Path: "/dev/nvidia-caps/nvidia-cap13", Major: 238, Minor: 13, IsMIGCap: true, UUID: "MIG-2222"},
@@ -896,7 +896,7 @@ func TestSanitizeOCISpecExtraAllowedCapabilitiesAndCapBnd(t *testing.T) {
 
 	pol := nri.Policy{
 		PodKey:                   "pod-caps",
-		DevboxPID:                5678,
+		WorkloadPID:              5678,
 		PodCgroup:                "/kubepods.slice/kubepods-pod1.slice",
 		ExtraAllowedCapabilities: []string{"net_raw", "CAP_NET_RAW", "ipc_lock", "CAP_SYS_ADMIN", "cap_mknod", "CAP_CHOWN", "CAP_BOGUS"},
 	}
@@ -975,7 +975,7 @@ func TestSanitizePolicyPidsLimitAndMaxNofileOverrides(t *testing.T) {
 	// 1. DefaultInnerPidsLimit=16384 (< Pod PidsLimit 629145) & DefaultMaxNofile=32768 override defaults.
 	pol1 := nri.Policy{
 		PodKey:                "pod-lim1",
-		DevboxPID:             5678,
+		WorkloadPID:           5678,
 		PodCgroup:             "/kubepods.slice/pod1.slice",
 		PidsLimit:             629145,
 		DefaultInnerPidsLimit: 16384,
@@ -1114,7 +1114,7 @@ func TestSanitizeNamespacesDisallowHostNetworkAndPID(t *testing.T) {
 	allowFalse := false
 	pol := nri.Policy{
 		PodKey:           "pod-ns",
-		DevboxPID:        5678,
+		WorkloadPID:      5678,
 		PodCgroup:        "/kubepods.slice/kubepods-pod1.slice",
 		PrivateDir:       filepath.Join(dir, "priv"),
 		AllowHostNetwork: &allowFalse,

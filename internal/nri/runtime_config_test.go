@@ -127,7 +127,9 @@ func TestRuntimeConfigValidationErrors(t *testing.T) {
 		{"bad device path", func(c *RuntimeConfig) { c.Policy.AllowedHostDevices = []string{"/etc/passwd"} }},
 		{"traversal device path", func(c *RuntimeConfig) { c.Policy.AllowedHostDevices = []string{"/dev/../etc/shadow"} }},
 		{"bad ipv4 bip", func(c *RuntimeConfig) { c.Daemon.BIP = "fd00::1/64" }},
-		{"bad pool size", func(c *RuntimeConfig) { c.Daemon.DefaultAddressPools = []DaemonAddressPool{{Base: "198.19.0.0/16", Size: 8}} }},
+		{"bad pool size", func(c *RuntimeConfig) {
+			c.Daemon.DefaultAddressPools = []DaemonAddressPool{{Base: "198.19.0.0/16", Size: 8}}
+		}},
 		{"bad ipv6 cidr", func(c *RuntimeConfig) { c.Daemon.FixedCIDRV6 = "10.0.0.0/8" }},
 		{"bad dns ip", func(c *RuntimeConfig) { c.Daemon.DNS = []string{"not-ip"} }},
 		{"bad mirror url", func(c *RuntimeConfig) { c.Daemon.RegistryMirrors = []string{"ftp://mirror"} }},

@@ -41,7 +41,7 @@ func benchmarkSanitizeOCISpec(b *testing.B, count int) {
 	dataDir := filepath.Join(dir, "data", "pod-1")
 	pol := nri.Policy{
 		PodKey:           "pod-1",
-		DevboxPID:        5678,
+		WorkloadPID:      5678,
 		PodCgroup:        "/kubepods.slice/kubepods-pod1.slice",
 		PrivateDir:       privateDir,
 		BindsDir:         filepath.Join(privateDir, "binds"),

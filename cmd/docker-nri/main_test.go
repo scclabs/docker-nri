@@ -206,8 +206,8 @@ func TestMetricsServerStartupProbesSnapshotAndStructuredJSONLogging(t *testing.T
 		Namespace: "team-obs",
 		Name:      "obs-pod",
 		Annotations: map[string]string{
-			nri.AnnotationMountPrefix + "devbox":      "/run/devbox-docker",
-			nri.AnnotationLazyStartPrefix + "devbox":  "true",
+			nri.AnnotationMountPrefix + "devbox":        "/run/devbox-docker",
+			nri.AnnotationLazyStartPrefix + "devbox":    "true",
 			nri.AnnotationStorageLimitPrefix + "devbox": "20Gi",
 		},
 	}

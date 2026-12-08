@@ -779,7 +779,7 @@ func TestLifecycleMultiContainerSamePodSharingAndRecovery(t *testing.T) {
 	promotedPol := entry.state.Policy
 	remainingAttCount := len(entry.attachments)
 	entry.mu.Unlock()
-	if remainingAttCount != 1 || promotedPol.ContainerName != "sidecar" || promotedPol.ContainerID != "cid-2" || promotedPol.DevboxPID != 5002 {
+	if remainingAttCount != 1 || promotedPol.ContainerName != "sidecar" || promotedPol.ContainerID != "cid-2" || promotedPol.WorkloadPID != 5002 {
 		t.Fatalf("promotion failed after ctr1 stop: count=%d pol=%+v", remainingAttCount, promotedPol)
 	}
 
@@ -1196,7 +1196,7 @@ func TestLifecycleMaintenanceLogRotationOrphanCleanupAndMetricsSnapshot(t *testi
 			PodKey:       orphanKey,
 			PodNamespace: "default",
 			PodName:      "dead-pod",
-			DevboxPID:    999999,
+			WorkloadPID:  999999,
 			PrivateDir:   orphanPriv,
 		},
 	})
@@ -1654,7 +1654,7 @@ func TestLifecycleStopContainerDiskFallbackAndConcurrentCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(st.Attachments) != 1 || st.Policy.ContainerName != secondaryCtr.GetName() ||
-		st.Policy.DevboxPID != int(secondaryCtr.GetPid()) {
+		st.Policy.WorkloadPID != int(secondaryCtr.GetPid()) {
 		t.Fatalf("disk fallback StopContainer did not promote remaining container %q: %+v",
 			secondaryCtr.GetName(), st)
 	}

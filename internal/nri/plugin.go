@@ -480,7 +480,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 		}
 
 		_, podStillInCRI := liveKeys[st.Policy.PodKey]
-		anyAlive := st.Policy.DevboxPID > 1 && p.isProcessAlive(st.Policy.DevboxPID)
+		anyAlive := st.Policy.WorkloadPID > 1 && p.isProcessAlive(st.Policy.WorkloadPID)
 		if !anyAlive {
 			for _, att := range st.Attachments {
 				if att.PID > 1 && p.isProcessAlive(att.PID) {
@@ -529,7 +529,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 					DataMountPath:     st.Policy.DataMountPath,
 					StorageLimitBytes: st.Policy.StorageLimitBytes,
 					IsolatePID:        st.Policy.IsolatePID,
-					PID:               st.Policy.DevboxPID,
+					PID:               st.Policy.WorkloadPID,
 					SocketUID:         cloneIntPtr(st.Policy.SocketUID),
 					SocketGID:         cloneIntPtr(st.Policy.SocketGID),
 					SocketMode:        st.Policy.SocketMode,
@@ -539,7 +539,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			}
 		}
 
-		if st.Policy.DevboxPID > 1 && p.isProcessAlive(st.Policy.DevboxPID) {
+		if st.Policy.WorkloadPID > 1 && p.isProcessAlive(st.Policy.WorkloadPID) {
 			if st.Policy.PodCgroup != "" {
 				_, _ = PreparePodCgroupsWithLimit(p.cgroupRoot(), st.Policy.PodCgroup, st.Policy.ContainerCgroup, rc.Policy.DefaultInnerPidsLimit)
 				memB, cpuQ, cpuPer, pidsM := ReadEffectivePodLimits(p.cgroupRoot(), st.Policy.PodCgroup, st.Policy.ContainerCgroup)
@@ -551,7 +551,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			for _, att := range st.Attachments {
 				pid := att.PID
 				if pid <= 1 {
-					pid = st.Policy.DevboxPID
+					pid = st.Policy.WorkloadPID
 				}
 				mp := att.MountPath
 				if mp == "" {
@@ -631,8 +631,8 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 		p.writePodStatusFiles(entry)
 
 		if entry.started {
-			if st.Policy.DevboxPID > 1 && p.isProcessAlive(st.Policy.DevboxPID) {
-				_ = StagePodShm(st.Policy.DevboxPID, st.Policy.PrivateDir)
+			if st.Policy.WorkloadPID > 1 && p.isProcessAlive(st.Policy.WorkloadPID) {
+				_ = StagePodShm(st.Policy.WorkloadPID, st.Policy.PrivateDir)
 			}
 			proxies := make([]*PodProxy, 0, len(entry.attachments))
 			for _, att := range entry.attachments {
@@ -644,7 +644,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			go p.waitReadyForEntry(entry, proxies, time.Time{})
 			p.logf("Recovered live Pod Docker proxy pod=%s/%s key=%s dockerdPid=%d attachments=%d persistent=%t",
 				st.Policy.PodNamespace, st.Policy.PodName, st.Policy.PodKey, st.DockerdPID, len(entry.attachments), st.Policy.PersistentData)
-		} else if !st.Policy.LazyStart && st.Policy.DevboxPID > 1 && p.isProcessAlive(st.Policy.DevboxPID) {
+		} else if !st.Policy.LazyStart && st.Policy.WorkloadPID > 1 && p.isProcessAlive(st.Policy.WorkloadPID) {
 			entry.mu.Lock()
 			entry.spawning = true
 			entry.mu.Unlock()
@@ -863,7 +863,7 @@ func (p *Plugin) CreateContainer(
 	if existingEntry == nil {
 		basePol = p.buildPolicy(pod, ctr, cfg, podKey, guestDir, privateDir, bindsDir, dataDir, persistentData, earlyPodCgroup, lxcfsProcDir)
 		if ctrPID > 1 {
-			basePol.DevboxPID = ctrPID
+			basePol.WorkloadPID = ctrPID
 		}
 		entry = &podEntry{
 			state: PodState{
@@ -893,8 +893,8 @@ func (p *Plugin) CreateContainer(
 		if entry.state.Policy.LXCFSProcDir == "" && lxcfsProcDir != "" {
 			entry.state.Policy.LXCFSProcDir = lxcfsProcDir
 		}
-		if entry.state.Policy.DevboxPID <= 1 && ctrPID > 1 {
-			entry.state.Policy.DevboxPID = ctrPID
+		if entry.state.Policy.WorkloadPID <= 1 && ctrPID > 1 {
+			entry.state.Policy.WorkloadPID = ctrPID
 		}
 		if isPrimary {
 			entry.state.GuestSock = guestSock
@@ -1105,7 +1105,7 @@ func attachmentPolicy(podPol Policy, att ContainerAttachmentState) Policy {
 	}
 	pol.IsolatePID = att.IsolatePID
 	if att.PID > 1 {
-		pol.DevboxPID = att.PID
+		pol.WorkloadPID = att.PID
 	}
 	pol.SocketUID = cloneIntPtr(att.SocketUID)
 	pol.SocketGID = cloneIntPtr(att.SocketGID)
@@ -1244,7 +1244,7 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	}
 	podCg := entry.state.Policy.PodCgroup
 	ctrCg := entry.state.Policy.ContainerCgroup
-	targetPID := entry.state.Policy.DevboxPID
+	targetPID := entry.state.Policy.WorkloadPID
 	if att != nil && att.state.PID > 1 {
 		targetPID = att.state.PID
 	}
@@ -1299,7 +1299,7 @@ func (p *Plugin) PostUpdateContainer(_ context.Context, pod *api.PodSandbox, ctr
 	}
 	podCg := entry.state.Policy.PodCgroup
 	ctrCg := entry.state.Policy.ContainerCgroup
-	targetPID := entry.state.Policy.DevboxPID
+	targetPID := entry.state.Policy.WorkloadPID
 	if att != nil && att.state.PID > 1 {
 		targetPID = att.state.PID
 	}
@@ -1508,7 +1508,7 @@ func (p *Plugin) promoteRemainingAttachmentOnState(st *PodState) {
 		st.Policy.ContainerName = names[0]
 	}
 	if chosen.PID > 1 {
-		st.Policy.DevboxPID = chosen.PID
+		st.Policy.WorkloadPID = chosen.PID
 	}
 	if chosen.GuestDir != "" {
 		st.Policy.GuestDir = chosen.GuestDir
@@ -1555,7 +1555,7 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 		guestSock := filepath.Join(guestDir, "docker.sock")
 		daemonSock := filepath.Join(privateDir, "daemon.sock")
 		pol := p.buildPolicy(pod, ctr, cfg, podKey, guestDir, privateDir, bindsDir, dataDir, cfg.DataMountPath != "", "", p.activeLXCFSProcDir())
-		pol.DevboxPID = pid
+		pol.WorkloadPID = pid
 		attState := ContainerAttachmentState{
 			ContainerID:       ctr.GetId(),
 			ContainerName:     ctr.GetName(),
@@ -1620,8 +1620,8 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 		entry.state.Attachments[ctr.GetName()] = att.state
 		attProxy = att.proxy
 	}
-	if entry.state.Policy.DevboxPID <= 1 || !p.isProcessAlive(entry.state.Policy.DevboxPID) {
-		entry.state.Policy.DevboxPID = pid
+	if entry.state.Policy.WorkloadPID <= 1 || !p.isProcessAlive(entry.state.Policy.WorkloadPID) {
+		entry.state.Policy.WorkloadPID = pid
 		entry.state.Policy.ContainerID = ctr.GetId()
 		entry.state.Policy.ContainerName = ctr.GetName()
 	}
@@ -1705,18 +1705,18 @@ func (p *Plugin) wakePodDaemon(entry *podEntry, defaultTrigger string) error {
 		return nil
 	}
 
-	if entry.state.Policy.DevboxPID <= 1 || !p.isProcessAlive(entry.state.Policy.DevboxPID) {
+	if entry.state.Policy.WorkloadPID <= 1 || !p.isProcessAlive(entry.state.Policy.WorkloadPID) {
 		promoted := false
 		for _, att := range entry.attachments {
 			if att.state.PID > 1 && p.isProcessAlive(att.state.PID) {
-				entry.state.Policy.DevboxPID = att.state.PID
+				entry.state.Policy.WorkloadPID = att.state.PID
 				entry.state.Policy.ContainerID = att.state.ContainerID
 				entry.state.Policy.ContainerName = att.state.ContainerName
 				promoted = true
 				break
 			}
 		}
-		if !promoted && entry.state.Policy.DevboxPID <= 1 {
+		if !promoted && entry.state.Policy.WorkloadPID <= 1 {
 			entry.mu.Unlock()
 			return errors.New("workload container process has not started yet")
 		}
@@ -1775,8 +1775,8 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 	pol := entry.state.Policy
 	entry.mu.Unlock()
 
-	if pol.DevboxPID <= 1 {
-		return pol, fmt.Errorf("invalid devbox PID %d", pol.DevboxPID)
+	if pol.WorkloadPID <= 1 {
+		return pol, fmt.Errorf("invalid workload PID %d", pol.WorkloadPID)
 	}
 
 	rc := p.runtimeConfig()
@@ -1785,16 +1785,16 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 		memB, cpuQ, pidsM int64
 		cpuPer            uint64
 	)
-	podCg, ctrCg, cgErr := ResolvePodCgroupsWithProc(pol.DevboxPID, p.procRoot(), p.cgroupRoot())
+	podCg, ctrCg, cgErr := ResolvePodCgroupsWithProc(pol.WorkloadPID, p.procRoot(), p.cgroupRoot())
 	if cgErr == nil {
 		_, _ = PreparePodCgroupsWithLimit(p.cgroupRoot(), podCg, ctrCg, rc.Policy.DefaultInnerPidsLimit)
 		memB, cpuQ, cpuPer, pidsM = ReadEffectivePodLimits(p.cgroupRoot(), podCg, ctrCg)
 	}
 
-	gpus, driverMounts := DiscoverPodGPU(p.procRoot(), p.hostRoot(), pol.DevboxPID)
-	extraDevs := DiscoverPodExtraDevices(p.procRoot(), p.hostRoot(), pol.DevboxPID, rc.Policy.AllowedHostDevices)
-	_ = StagePodShm(pol.DevboxPID, pol.PrivateDir)
-	hostsBytes, _ := os.ReadFile(filepath.Join(p.procRoot(), strconv.Itoa(pol.DevboxPID), "root", "etc", "hosts"))
+	gpus, driverMounts := DiscoverPodGPU(p.procRoot(), p.hostRoot(), pol.WorkloadPID)
+	extraDevs := DiscoverPodExtraDevices(p.procRoot(), p.hostRoot(), pol.WorkloadPID, rc.Policy.AllowedHostDevices)
+	_ = StagePodShm(pol.WorkloadPID, pol.PrivateDir)
+	hostsBytes, _ := os.ReadFile(filepath.Join(p.procRoot(), strconv.Itoa(pol.WorkloadPID), "root", "etc", "hosts"))
 	extraHosts := ParsePodExtraHosts(hostsBytes, podName)
 
 	var lxcfsProcDir string
@@ -1865,7 +1865,7 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 	if prepErr != nil {
 		if p.SpawnDaemonFn == nil || pol.PrivateDir == "" {
 			p.logf("Failed to prepare environment for pod=%s/%s pid=%d: %v",
-				pol.PodNamespace, pol.PodName, pol.DevboxPID, prepErr)
+				pol.PodNamespace, pol.PodName, pol.WorkloadPID, prepErr)
 			p.Metrics.IncDaemonSpawn(trigger, "error")
 			p.Audit.Log("daemon_spawn", "error", prepErr.Error(),
 				"pod", pol.PodNamespace+"/"+pol.PodName, "trigger", trigger)
@@ -1879,7 +1879,7 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 			return
 		}
 		p.logf("Warning: cgroup resolution incomplete for pod=%s/%s pid=%d: %v",
-			pol.PodNamespace, pol.PodName, pol.DevboxPID, prepErr)
+			pol.PodNamespace, pol.PodName, pol.WorkloadPID, prepErr)
 	}
 
 	p.writePodStatusFiles(entry)
@@ -1933,8 +1933,8 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 	entry.mu.Unlock()
 
 	p.writePodStatusFiles(entry)
-	p.logf("Spawned per-Pod dockerd pod=%s/%s key=%s trigger=%s devboxPid=%d dockerdPid=%d podCgroup=%s gpus=%d extraDevs=%d persistent=%t",
-		pol.PodNamespace, pol.PodName, pol.PodKey, trigger, pol.DevboxPID, dockerdPID, pol.PodCgroup, countPrimaryGPUs(pol.GPUDevices), len(pol.AllowedDevices), pol.PersistentData)
+	p.logf("Spawned per-Pod dockerd pod=%s/%s key=%s trigger=%s workloadPid=%d dockerdPid=%d podCgroup=%s gpus=%d extraDevs=%d persistent=%t",
+		pol.PodNamespace, pol.PodName, pol.PodKey, trigger, pol.WorkloadPID, dockerdPID, pol.PodCgroup, countPrimaryGPUs(pol.GPUDevices), len(pol.AllowedDevices), pol.PersistentData)
 
 	if len(proxies) > 0 {
 		go p.waitReadyForEntry(entry, proxies, spawnAt)
@@ -2103,11 +2103,11 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 	// Watchdog check for unexpectedly dead dockerd while Pod container is alive.
 	entry.mu.Lock()
 	if entry.started && !entry.spawning && !entry.stopping && !entry.idleStopped && entry.state.DockerdPID > 1 && !p.isProcessAlive(entry.state.DockerdPID) {
-		hasAliveContainer := entry.state.Policy.DevboxPID > 1 && p.isProcessAlive(entry.state.Policy.DevboxPID)
+		hasAliveContainer := entry.state.Policy.WorkloadPID > 1 && p.isProcessAlive(entry.state.Policy.WorkloadPID)
 		if !hasAliveContainer {
 			for _, att := range entry.attachments {
 				if att.state.PID > 1 && p.isProcessAlive(att.state.PID) {
-					entry.state.Policy.DevboxPID = att.state.PID
+					entry.state.Policy.WorkloadPID = att.state.PID
 					entry.state.Policy.ContainerID = att.state.ContainerID
 					entry.state.Policy.ContainerName = att.state.ContainerName
 					hasAliveContainer = true

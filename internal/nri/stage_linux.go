@@ -154,8 +154,8 @@ func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 // EnforceGuestReadOnlyInContainerNS enters a live workload container's mount
 // namespace on a dedicated disposable OS thread and remounts <mountPath>/{bin,cli-plugins,cgroup,storage}
 // read-only, protecting pre-existing containers across DaemonSet rolling upgrades.
-func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
-	if devboxPID <= 1 || strings.TrimSpace(mountPath) == "" {
+func EnforceGuestReadOnlyInContainerNS(workloadPID int, mountPath string) {
+	if workloadPID <= 1 || strings.TrimSpace(mountPath) == "" {
 		return
 	}
 	done := make(chan struct{})
@@ -165,7 +165,7 @@ func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
 		if unix.Unshare(unix.CLONE_FS) != nil {
 			return
 		}
-		nsPath := fmt.Sprintf("/proc/%d/ns/mnt", devboxPID)
+		nsPath := fmt.Sprintf("/proc/%d/ns/mnt", workloadPID)
 		if setnsByPath(nsPath, unix.CLONE_NEWNS) != nil {
 			return
 		}
@@ -178,11 +178,11 @@ func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
 	<-done
 }
 
-// StageContainerBind resolves rawSrc strictly inside /proc/<devboxPID>/root via
+// StageContainerBind resolves rawSrc strictly inside /proc/<workloadPID>/root via
 // openat2(RESOLVE_IN_ROOT) (creating missing leaf directories inside the
 // container root when needed) and clones the mount across mount namespaces onto
 // a deterministic entry in bindsDir using setns + open_tree + move_mount.
-func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc string) (string, string, bool, error) {
+func StageContainerBind(workloadPID int, containerMountPath, bindsDir, rawSrc string) (string, string, bool, error) {
 	cleaned, err := ValidateBindSourcePath(containerMountPath, rawSrc)
 	if err != nil {
 		return "", "", false, err
@@ -200,7 +200,7 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 	// Go's runtime terminates the thread after CLONE_FS / temporary setns.
 	go func() {
 		runtime.LockOSThread()
-		key, sp, mounted, sErr := stageContainerBindOnLockedThread(devboxPID, containerMountPath, bindsDir, rawSrc, cleaned)
+		key, sp, mounted, sErr := stageContainerBindOnLockedThread(workloadPID, containerMountPath, bindsDir, rawSrc, cleaned)
 		resCh <- stageResult{bindKey: key, stagePath: sp, mounted: mounted, err: sErr}
 	}()
 
@@ -210,8 +210,8 @@ func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc stri
 
 // StagePodShm clones the workload container's /dev/shm mount onto <privateDir>/shm
 // so `docker run --ipc=host` shares the Pod's /dev/shm without exposing host /dev/shm.
-func StagePodShm(devboxPID int, privateDir string) error {
-	if devboxPID <= 1 || privateDir == "" {
+func StagePodShm(workloadPID int, privateDir string) error {
+	if workloadPID <= 1 || privateDir == "" {
 		return nil
 	}
 	shmStage := filepath.Join(privateDir, "shm")
@@ -221,12 +221,12 @@ func StagePodShm(devboxPID int, privateDir string) error {
 	errCh := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
-		errCh <- stagePodShmOnLockedThread(devboxPID, shmStage)
+		errCh <- stagePodShmOnLockedThread(workloadPID, shmStage)
 	}()
 	return <-errCh
 }
 
-func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
+func stagePodShmOnLockedThread(workloadPID int, shmStage string) error {
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return fmt.Errorf("unshare CLONE_FS: %w", err)
 	}
@@ -236,13 +236,13 @@ func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
 	}
 	defer func() { _ = unix.Close(origMntFD) }()
 
-	ctrMntFD, err := unix.Open(fmt.Sprintf("/proc/%d/ns/mnt", devboxPID), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	ctrMntFD, err := unix.Open(fmt.Sprintf("/proc/%d/ns/mnt", workloadPID), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open container mntns: %w", err)
 	}
 	defer func() { _ = unix.Close(ctrMntFD) }()
 
-	rootFD, err := unix.Open(fmt.Sprintf("/proc/%d/root", devboxPID), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	rootFD, err := unix.Open(fmt.Sprintf("/proc/%d/root", workloadPID), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open container root: %w", err)
 	}
@@ -281,7 +281,7 @@ func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
 	return nil
 }
 
-func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDir, rawSrc, cleaned string) (string, string, bool, error) {
+func stageContainerBindOnLockedThread(workloadPID int, containerMountPath, bindsDir, rawSrc, cleaned string) (string, string, bool, error) {
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return "", "", false, fmt.Errorf("unshare CLONE_FS: %w", err)
 	}
@@ -291,16 +291,16 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 	}
 	defer func() { _ = unix.Close(origMntFD) }()
 
-	ctrMntPath := fmt.Sprintf("/proc/%d/ns/mnt", devboxPID)
+	ctrMntPath := fmt.Sprintf("/proc/%d/ns/mnt", workloadPID)
 	ctrMntFD, err := unix.Open(ctrMntPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", "", false, fmt.Errorf("open container mntns %s: %w", ctrMntPath, err)
 	}
 	defer func() { _ = unix.Close(ctrMntFD) }()
 
-	// Open /proc/<devboxPID>/root BEFORE entering container mntns because inside
+	// Open /proc/<workloadPID>/root BEFORE entering container mntns because inside
 	// container mntns /proc is mounted for the container's child PID namespace.
-	ctrRoot := fmt.Sprintf("/proc/%d/root", devboxPID)
+	ctrRoot := fmt.Sprintf("/proc/%d/root", workloadPID)
 	ctrRootReal, rootLinkErr := os.Readlink(ctrRoot)
 	rootFD, err := unix.Open(ctrRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -308,7 +308,7 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 	}
 	defer func() { _ = unix.Close(rootFD) }()
 
-	// Enter <devboxPID>'s MountNS so check_mnt() in fs/namespace.c permits
+	// Enter <workloadPID>'s MountNS so check_mnt() in fs/namespace.c permits
 	// open_tree(OPEN_TREE_CLONE) on any mount inside the target container.
 	if err := unix.Setns(ctrMntFD, unix.CLONE_NEWNS); err != nil {
 		return "", "", false, fmt.Errorf("enter container mntns: %w", err)

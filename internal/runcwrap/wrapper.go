@@ -41,7 +41,7 @@ import (
 )
 
 // AllowedOCICapabilities lists the exact Linux capabilities permitted for inner
-// containers (matching DevBox PSA baseline: 9 capabilities, bitmask 0x404fb).
+// containers (matching the PSA baseline: 9 capabilities, bitmask 0x404fb).
 var AllowedOCICapabilities = []string{
 	"CAP_CHOWN",
 	"CAP_DAC_OVERRIDE",
@@ -341,9 +341,9 @@ func Run(args []string) int {
 				var loadedPol nri.Policy
 				if json.Unmarshal(rawPol, &loadedPol) == nil {
 					pol = loadedPol
-					allowedCaps = effectiveAllowedCapabilities("/proc", pol.DevboxPID, pol.ExtraAllowedCapabilities)
-					minOom = nri.MinInnerOomScoreAdj("/proc", pol.DevboxPID)
-					outerRlimits = nri.ReadProcessRlimits("/proc", pol.DevboxPID)
+					allowedCaps = effectiveAllowedCapabilities("/proc", pol.WorkloadPID, pol.ExtraAllowedCapabilities)
+					minOom = nri.MinInnerOomScoreAdj("/proc", pol.WorkloadPID)
+					outerRlimits = nri.ReadProcessRlimits("/proc", pol.WorkloadPID)
 				}
 			}
 		}
@@ -474,9 +474,9 @@ func SanitizeBundleWithNestedPIDNS(bundleDir string, pol nri.Policy, containerID
 }
 
 // ShouldUseNestedPIDNS reports whether an inner container spec should nest its
-// fresh PID namespace beneath pol.DevboxPID's PID namespace (one-way visibility).
+// fresh PID namespace beneath pol.WorkloadPID's PID namespace (one-way visibility).
 func ShouldUseNestedPIDNS(spec *specs.Spec, pol nri.Policy) bool {
-	if pol.IsolatePID || pol.DevboxPID <= 1 || spec == nil || spec.Linux == nil {
+	if pol.IsolatePID || pol.WorkloadPID <= 1 || spec == nil || spec.Linux == nil {
 		return false
 	}
 	for _, ns := range spec.Linux.Namespaces {
@@ -510,7 +510,7 @@ func appendNestedPIDNSEnv(env []string, pol nri.Policy, optDir, runtimeRoot stri
 		return env
 	}
 	_ = os.Chmod(emptyDir, 0o555)
-	parentNS := filepath.Join("/proc", strconv.Itoa(pol.DevboxPID), "ns", "pid")
+	parentNS := filepath.Join("/proc", strconv.Itoa(pol.WorkloadPID), "ns", "pid")
 	return append(env,
 		envParentPIDNS+"="+parentNS,
 		envReaperBin+"="+reaperBin,
@@ -806,8 +806,8 @@ func sanitizeExecCLIArgsWithAllowed(args []string, allowedCaps []string) []strin
 
 // SanitizeOCISpec enforces the Pod sandbox TCB invariants on an OCI runtime spec.
 func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cgroupRoot string) error {
-	if pol.DevboxPID <= 1 {
-		return fmt.Errorf("invalid DevboxPID %d in policy", pol.DevboxPID)
+	if pol.WorkloadPID <= 1 {
+		return fmt.Errorf("invalid WorkloadPID %d in policy", pol.WorkloadPID)
 	}
 	if strings.TrimSpace(pol.PodCgroup) == "" || pol.PodCgroup == "/" {
 		return fmt.Errorf("invalid PodCgroup %q in policy", pol.PodCgroup)
@@ -815,14 +815,14 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	if procRoot == "" {
 		procRoot = "/proc"
 	}
-	devboxProcDir := filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID))
-	if _, err := os.Stat(devboxProcDir); err != nil {
-		return fmt.Errorf("DevBox container process %d is not running: %w", pol.DevboxPID, err)
+	workloadProcDir := filepath.Join(procRoot, strconv.Itoa(pol.WorkloadPID))
+	if _, err := os.Stat(workloadProcDir); err != nil {
+		return fmt.Errorf("workload container process %d is not running: %w", pol.WorkloadPID, err)
 	}
 
-	allowedCaps := effectiveAllowedCapabilities(procRoot, pol.DevboxPID, pol.ExtraAllowedCapabilities)
-	minOom := nri.MinInnerOomScoreAdj(procRoot, pol.DevboxPID)
-	outerRlimits := nri.ReadProcessRlimits(procRoot, pol.DevboxPID)
+	allowedCaps := effectiveAllowedCapabilities(procRoot, pol.WorkloadPID, pol.ExtraAllowedCapabilities)
+	minOom := nri.MinInnerOomScoreAdj(procRoot, pol.WorkloadPID)
+	outerRlimits := nri.ReadProcessRlimits(procRoot, pol.WorkloadPID)
 	if spec.Process == nil {
 		spec.Process = &specs.Process{}
 	}
@@ -833,7 +833,7 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	}
 
 	// 1. Namespaces: redirect omitted (--net=host / --pid=host / --ipc=host /
-	// --uts=host) or non-Pod namespace paths to /proc/<devboxPid>/ns/*.
+	// --uts=host) or non-Pod namespace paths to /proc/<workloadPid>/ns/*.
 	sanitizeNamespaces(spec.Linux, pol, procRoot, cgroupRoot)
 
 	// Enable unprivileged ping inside fresh network namespaces without CAP_NET_RAW,
@@ -878,7 +878,7 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	return nil
 }
 
-func effectiveAllowedCapabilities(procRoot string, devboxPID int, extraCaps []string) []string {
+func effectiveAllowedCapabilities(procRoot string, workloadPID int, extraCaps []string) []string {
 	candidates := slices.Clone(AllowedOCICapabilities)
 	for _, raw := range extraCaps {
 		norm := normalizeCapName(raw)
@@ -892,7 +892,7 @@ func effectiveAllowedCapabilities(procRoot string, devboxPID int, extraCaps []st
 			candidates = append(candidates, norm)
 		}
 	}
-	mask, ok := nri.ReadProcessCapBnd(procRoot, devboxPID)
+	mask, ok := nri.ReadProcessCapBnd(procRoot, workloadPID)
 	if !ok {
 		return candidates
 	}
@@ -1098,7 +1098,7 @@ func sanitizeNamespaces(linuxSpec *specs.Linux, pol nri.Policy, procRoot, cgroup
 	disallowHostPID := pol.AllowHostPID != nil && !*pol.AllowHostPID
 
 	// network, ipc, pid, uts: if omitted (--*=host) or pointing outside this Pod,
-	// redirect to /proc/<devboxPid>/ns/<name>, unless AllowHostNetwork/AllowHostPID
+	// redirect to /proc/<workloadPid>/ns/<name>, unless AllowHostNetwork/AllowHostPID
 	// disables host namespace sharing (in which case force a fresh private namespace).
 	redirectTypes := []struct {
 		nsType     specs.LinuxNamespaceType
@@ -1111,7 +1111,7 @@ func sanitizeNamespaces(linuxSpec *specs.Linux, pol nri.Policy, procRoot, cgroup
 		{specs.UTSNamespace, "uts", false},
 	}
 	for _, rt := range redirectTypes {
-		fallbackPath := filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID), "ns", rt.procName)
+		fallbackPath := filepath.Join(procRoot, strconv.Itoa(pol.WorkloadPID), "ns", rt.procName)
 		if rt.forceFresh {
 			fallbackPath = ""
 		}
@@ -1151,8 +1151,8 @@ func isAllowedNamespacePath(nsPath, procName string, pol nri.Policy, procRoot, c
 		return false
 	}
 	disallowHostPID := pol.AllowHostPID != nil && !*pol.AllowHostPID
-	devboxNS := filepath.Clean(filepath.Join(procRoot, strconv.Itoa(pol.DevboxPID), "ns", procName))
-	if cleaned == devboxNS {
+	workloadNS := filepath.Clean(filepath.Join(procRoot, strconv.Itoa(pol.WorkloadPID), "ns", procName))
+	if cleaned == workloadNS {
 		return !(procName == "pid" && disallowHostPID)
 	}
 	// Allow --net=container:<sibling> / --pid=container:<sibling> ONLY when the

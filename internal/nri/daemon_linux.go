@@ -81,7 +81,7 @@ func SpawnPodDockerdWithLogLimit(selfBin, hostOptDir, containerdSock, policyFile
 }
 
 // RunSpawnDaemon executes inside the short-lived child helper: enters the host
-// root cgroup namespace, the DevBox Pod's network namespace, a private mount
+// root cgroup namespace, the workload Pod's network namespace, a private mount
 // namespace branched from /proc/1/ns/mnt with Pod /etc/resolv.conf, /etc/hosts,
 // and registry certs overlaid, moves itself into <podCgroup>/docker-daemon,
 // writes daemon.json, and execs dockerd.
@@ -99,16 +99,16 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	if err := json.Unmarshal(rawPolicy, &policy); err != nil {
 		return fmt.Errorf("parse policy %s: %w", policyFile, err)
 	}
-	if policy.DevboxPID <= 1 {
-		return fmt.Errorf("invalid devbox PID %d in policy", policy.DevboxPID)
+	if policy.WorkloadPID <= 1 {
+		return fmt.Errorf("invalid workload PID %d in policy", policy.WorkloadPID)
 	}
 
 	// Snapshot the Pod's /etc/resolv.conf and /etc/hosts before switching namespaces.
-	resolvBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/resolv.conf", policy.DevboxPID))
+	resolvBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/resolv.conf", policy.WorkloadPID))
 	if err != nil || len(bytes.TrimSpace(resolvBytes)) == 0 {
 		resolvBytes = []byte("nameserver 8.8.8.8\n")
 	}
-	hostsBytes, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/hosts", policy.DevboxPID))
+	hostsBytes, _ := os.ReadFile(fmt.Sprintf("/proc/%d/root/etc/hosts", policy.WorkloadPID))
 	mergedHosts := buildDaemonHostsFile(hostsBytes, policy.PodExtraHosts)
 
 	etcOvlDir := filepath.Join(policy.PrivateDir, "etc-ovl")
@@ -176,11 +176,11 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		_ = os.RemoveAll(userCertsStage)
 		return fmt.Errorf("join host cgroupns: %w", err)
 	}
-	if err := setnsByPath(fmt.Sprintf("/proc/%d/ns/net", policy.DevboxPID), unix.CLONE_NEWNET); err != nil {
+	if err := setnsByPath(fmt.Sprintf("/proc/%d/ns/net", policy.WorkloadPID), unix.CLONE_NEWNET); err != nil {
 		_ = os.RemoveAll(userCertsStage)
 		return fmt.Errorf("join pod netns: %w", err)
 	}
-	_ = setnsByPath(fmt.Sprintf("/proc/%d/ns/uts", policy.DevboxPID), unix.CLONE_NEWUTS)
+	_ = setnsByPath(fmt.Sprintf("/proc/%d/ns/uts", policy.WorkloadPID), unix.CLONE_NEWUTS)
 
 	mtu := detectPrimaryMTU()
 

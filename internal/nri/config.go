@@ -44,7 +44,7 @@ const (
 	AnnotationDataMountPrefix = "docker.nri.scclabs.dev/data-mount."
 	// AnnotationPIDModePrefix controls default inner-container PID namespace topology:
 	// "nested" (default, alias "pod") creates each inner container in a child PIDNS
-	// beneath the workload container's PIDNS (one-way visibility: DevBox sees inner
+	// beneath the workload container's PIDNS (one-way visibility: workload sees inner
 	// processes in ps/nvidia-smi while inner containers run as isolated PID 1);
 	// "isolated" creates sibling PID namespaces invisible even from the workload container.
 	AnnotationPIDModePrefix = "docker.nri.scclabs.dev/pid-mode."
@@ -573,7 +573,7 @@ type Policy struct {
 	SandboxID                string                `json:"sandboxId"`
 	ContainerID              string                `json:"containerId"`
 	ContainerName            string                `json:"containerName"`
-	DevboxPID                int                   `json:"devboxPid"`
+	WorkloadPID              int                   `json:"workloadPid"`
 	PodCgroup                string                `json:"podCgroup"`
 	ContainerCgroup          string                `json:"containerCgroup"`
 	MountPath                string                `json:"mountPath"`
@@ -663,7 +663,7 @@ type PodState struct {
 	Attachments map[string]ContainerAttachmentState `json:"attachments,omitempty"`
 }
 
-// ReadEffectivePodLimits inspects both the Pod slice cgroup and the DevBox
+// ReadEffectivePodLimits inspects both the Pod slice cgroup and the workload
 // container cgroup under cgroupRoot, returning the tightest positive memory,
 // CPU quota/period, and PIDs limits across the two levels.
 func ReadEffectivePodLimits(cgroupRoot, podCgroup, containerCgroup string) (memBytes int64, cpuQuota int64, cpuPeriod uint64, pidsMax int64) {
@@ -757,8 +757,8 @@ func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
 }
 
 // MinInnerOomScoreAdj returns the minimum allowed oom_score_adj for inner
-// containers: max(0, outerDevBoxOomScoreAdj). Guaranteed Pods (-997) get floor 0
-// so inner containers never outrank the DevBox sshd/init or other Guaranteed Pods;
+// containers: max(0, outerWorkloadOomScoreAdj). Guaranteed Pods (-997) get floor 0
+// so inner containers never outrank the workload init or other Guaranteed Pods;
 // Burstable/BestEffort Pods (+N) keep floor +N.
 func MinInnerOomScoreAdj(procRoot string, pid int) int {
 	if pid <= 0 {

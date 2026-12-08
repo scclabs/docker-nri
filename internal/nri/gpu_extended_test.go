@@ -160,22 +160,22 @@ func TestDiscoverPodExtraDevices(t *testing.T) {
 	}
 
 	metaMap := map[string]devNodeMeta{
-		filepath.Join(pidDev, "kfd"):                      {Major: 237, Minor: 0, FileMode: 0o660},
-		filepath.Join(pidDev, "davinci0"):                 {Major: 239, Minor: 0, FileMode: 0o660},
-		filepath.Join(pidDev, "davinci_manager"):          {Major: 240, Minor: 0, FileMode: 0o660},
-		filepath.Join(pidDev, "devmm_svm"):                {Major: 241, Minor: 0, FileMode: 0o660},
-		filepath.Join(pidDev, "hisi_hdc"):                 {Major: 242, Minor: 0, FileMode: 0o660},
-		filepath.Join(pidDev, "mem"):                      {Major: 1, Minor: 1, FileMode: 0o600},
-		filepath.Join(pidDev, "sda"):                      {Major: 8, Minor: 0, FileMode: 0o660},
-		filepath.Join(pidDev, "infiniband", "uverbs0"):    {Major: 231, Minor: 192, FileMode: 0o666},
-		filepath.Join(pidDev, "infiniband", "rdma_cm"):    {Major: 10, Minor: 125, FileMode: 0o666},
-		filepath.Join(pidDev, "dri", "renderD128"):        {Major: 226, Minor: 129, FileMode: 0o666},
-		filepath.Join(pidDev, "dri", "card0"):             {Major: 226, Minor: 0, FileMode: 0o660},
-		filepath.Join(pidDev, "net", "tun"):               {Major: 10, Minor: 200, FileMode: 0o666},
-		filepath.Join(pidDev, "vfio", "10"):               {Major: 244, Minor: 10, FileMode: 0o660},
-		filepath.Join(hostDev, "dri", "renderD129"):       {Major: 226, Minor: 129, FileMode: 0o666},
-		filepath.Join(hostDev, "infiniband", "uverbs2"):   {Major: 231, Minor: 192, FileMode: 0o666},
-		filepath.Join(hostDev, "net", "tun"):              {Major: 10, Minor: 200, FileMode: 0o666},
+		filepath.Join(pidDev, "kfd"):                    {Major: 237, Minor: 0, FileMode: 0o660},
+		filepath.Join(pidDev, "davinci0"):               {Major: 239, Minor: 0, FileMode: 0o660},
+		filepath.Join(pidDev, "davinci_manager"):        {Major: 240, Minor: 0, FileMode: 0o660},
+		filepath.Join(pidDev, "devmm_svm"):              {Major: 241, Minor: 0, FileMode: 0o660},
+		filepath.Join(pidDev, "hisi_hdc"):               {Major: 242, Minor: 0, FileMode: 0o660},
+		filepath.Join(pidDev, "mem"):                    {Major: 1, Minor: 1, FileMode: 0o600},
+		filepath.Join(pidDev, "sda"):                    {Major: 8, Minor: 0, FileMode: 0o660},
+		filepath.Join(pidDev, "infiniband", "uverbs0"):  {Major: 231, Minor: 192, FileMode: 0o666},
+		filepath.Join(pidDev, "infiniband", "rdma_cm"):  {Major: 10, Minor: 125, FileMode: 0o666},
+		filepath.Join(pidDev, "dri", "renderD128"):      {Major: 226, Minor: 129, FileMode: 0o666},
+		filepath.Join(pidDev, "dri", "card0"):           {Major: 226, Minor: 0, FileMode: 0o660},
+		filepath.Join(pidDev, "net", "tun"):             {Major: 10, Minor: 200, FileMode: 0o666},
+		filepath.Join(pidDev, "vfio", "10"):             {Major: 244, Minor: 10, FileMode: 0o660},
+		filepath.Join(hostDev, "dri", "renderD129"):     {Major: 226, Minor: 129, FileMode: 0o666},
+		filepath.Join(hostDev, "infiniband", "uverbs2"): {Major: 231, Minor: 192, FileMode: 0o666},
+		filepath.Join(hostDev, "net", "tun"):            {Major: 10, Minor: 200, FileMode: 0o666},
 	}
 	statFn := func(p string) (devNodeMeta, bool) {
 		m, ok := metaMap[p]

@@ -174,7 +174,7 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 
 	pol := Policy{
 		PodKey:            "pod-uid-1",
-		DevboxPID:         4242,
+		WorkloadPID:       4242,
 		MountPath:         "/run/devbox-docker",
 		StorageLimitBytes: 100 << 20, // 100 MiB
 		PrivateDir:        filepath.Join(shortDir, "priv"),
@@ -544,7 +544,7 @@ func TestPersistentDataMountStripsVolumeAndPreservesDataAcrossStop(t *testing.T)
 	var restaged []string
 	proxy2 := NewPodProxy(Policy{
 		PodKey:         wantKey,
-		DevboxPID:      9999,
+		WorkloadPID:    9999,
 		MountPath:      "/run/devbox-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(shortDir, "run", wantKey, "private", "binds"),
@@ -588,7 +588,7 @@ func TestSecurityC1VolumeDriverBypassBlocked(t *testing.T) {
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 
-	proxy := NewPodProxy(Policy{PodKey: "pod-c1", DevboxPID: 1234}, guestSock, daemonSock)
+	proxy := NewPodProxy(Policy{PodKey: "pod-c1", WorkloadPID: 1234}, guestSock, daemonSock)
 	if err := proxy.ListenAndServeGuestSocket(); err != nil {
 		t.Fatal(err)
 	}
@@ -727,7 +727,7 @@ func TestSecurityRound2ProxyHardening(t *testing.T) {
 	pol := Policy{
 		PodKey:           "p-r2",
 		PodName:          "docker-dev",
-		DevboxPID:        999999,
+		WorkloadPID:      999999,
 		MemoryLimitBytes: 32 << 30, // 32 GiB
 		CPUQuota:         800000,   // 8 cores
 		CPUPeriod:        100000,
@@ -874,7 +874,7 @@ func TestPodProxyPIDPrivateEscapeAndSystemInfoQuota(t *testing.T) {
 
 	pol := Policy{
 		PodKey:            "pod-q1",
-		DevboxPID:         2345,
+		WorkloadPID:       2345,
 		MountPath:         "/run/devbox-docker",
 		StorageLimitBytes: 50 << 30, // 50 GiB
 		GuestDir:          guestDir,
@@ -1177,7 +1177,7 @@ func TestSecurityAdversarialCaseBypassDuplicateKeysAndSysctls(t *testing.T) {
 
 	pol := Policy{
 		PodKey:           "pod-adv",
-		DevboxPID:        999999,
+		WorkloadPID:      999999,
 		MountPath:        "/run/devbox-docker",
 		DataMountPath:    "/mnt/.devbox-docker",
 		MemoryLimitBytes: 1 << 30,

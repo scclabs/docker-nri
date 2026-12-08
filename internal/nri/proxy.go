@@ -64,7 +64,7 @@ func (p *byteSlicePool) Put(b []byte) {
 }
 
 // BaselineAllowedCapNames lists the Linux capabilities allowed inside inner
-// containers (matching DevBox PSA baseline without CAP_SYS_ADMIN, CAP_NET_ADMIN,
+// containers (matching the PSA baseline without CAP_SYS_ADMIN, CAP_NET_ADMIN,
 // CAP_MKNOD, CAP_SETFCAP, CAP_SETPCAP, or CAP_AUDIT_WRITE).
 var BaselineAllowedCapNames = []string{
 	"CHOWN",
@@ -79,9 +79,9 @@ var BaselineAllowedCapNames = []string{
 }
 
 // StageBindFunc stages a container-relative bind source path onto the host.
-type StageBindFunc func(devboxPID int, containerMountPath, bindsDir, rawSrc string) (bindKey, stagedHostPath string, newlyMounted bool, err error)
+type StageBindFunc func(workloadPID int, containerMountPath, bindsDir, rawSrc string) (bindKey, stagedHostPath string, newlyMounted bool, err error)
 
-// PodProxy serves the guest docker.sock for a single DevBox Pod, holding early
+// PodProxy serves the guest docker.sock for a single workload Pod, holding early
 // connections until per-Pod dockerd is ready, enforcing storage quotas and API
 // blocklists, rewriting POST /containers/create, and refcounting staged binds.
 type PodProxy struct {
@@ -229,7 +229,7 @@ func (p *PodProxy) ListenAndServeGuestSocket() error {
 }
 
 // UpdatePolicy updates the runtime policy (e.g. once StartContainer resolves
-// DevboxPID, PodCgroup, and GPU whitelist).
+// WorkloadPID, PodCgroup, and GPU whitelist).
 func (p *PodProxy) UpdatePolicy(pol Policy) {
 	p.mu.Lock()
 	p.policy = pol
@@ -386,7 +386,7 @@ func (p *PodProxy) WaitUntilDaemonReady() {
 }
 
 // CloseListener stops accepting requests without unlinking guestSock (used on
-// DaemonSet graceful shutdown so live DevBoxes seamlessly reconnect to the new pod).
+// DaemonSet graceful shutdown so live workloads seamlessly reconnect to the new pod).
 func (p *PodProxy) CloseListener() {
 	p.closeOnce.Do(func() {
 		p.closeCancel()
@@ -2010,7 +2010,7 @@ func rewritePIDMode(pol Policy, payload, hc map[string]any) error {
 	switch {
 	case mode == "" || strings.EqualFold(mode, "private") || strings.EqualFold(mode, "isolated") || strings.EqualFold(mode, "nested"):
 		// Default mode leaves PidMode empty so dockerd requests a fresh CLONE_NEWPID
-		// namespace; docker-nri-runc nests it beneath devbox_pid_ns (unless Pod
+		// namespace; docker-nri-runc nests it beneath workload_pid_ns (unless Pod
 		// annotation pid-mode=isolated is set) for one-way visibility with native PID 1.
 		delete(hc, "PidMode")
 		return nil
@@ -2192,9 +2192,9 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 		}
 	}
 
-	// N-3: Clamp OomScoreAdj >= MinInnerOomScoreAdj(pol.DevboxPID) so inner containers
-	// never outrank the outer DevBox init/sshd or Guaranteed Pods on the node.
-	minOom := MinInnerOomScoreAdj("/proc", pol.DevboxPID)
+	// N-3: Clamp OomScoreAdj >= MinInnerOomScoreAdj(pol.WorkloadPID) so inner containers
+	// never outrank the outer workload init or Guaranteed Pods on the node.
+	minOom := MinInnerOomScoreAdj("/proc", pol.WorkloadPID)
 	if rawOom, exists := hc["OomScoreAdj"]; exists && rawOom != nil {
 		if oomVal, ok := toInt64(rawOom); ok {
 			clamped := min(max(int(oomVal), minOom), 1000)
@@ -2217,7 +2217,7 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 		}
 	}
 
-	// N-4c: Clamp Ulimits against outer DevBox hard rlimits.
+	// N-4c: Clamp Ulimits against outer workload hard rlimits.
 	if rawUlimits, exists := hc["Ulimits"]; exists && rawUlimits != nil {
 		uList, ok := rawUlimits.([]any)
 		if !ok {
@@ -2227,7 +2227,7 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 			delete(hc, "Ulimits")
 			return nil
 		}
-		outerLimits := ReadProcessRlimits("/proc", pol.DevboxPID)
+		outerLimits := ReadProcessRlimits("/proc", pol.WorkloadPID)
 		sanitized := make([]map[string]any, 0, len(uList))
 		for _, item := range uList {
 			uMap, ok := item.(map[string]any)
@@ -2658,7 +2658,7 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 	prefix := p.BindKeyPrefix
 	p.mu.Unlock()
 
-	rawKey, stagePath, _, err := stageFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, rawSrc)
+	rawKey, stagePath, _, err := stageFn(pol.WorkloadPID, pol.MountPath, pol.BindsDir, rawSrc)
 	if err != nil {
 		return "", "", fmt.Errorf("docker-nri: %w", err)
 	}
@@ -2682,10 +2682,10 @@ func matchesBindKeyPrefix(prefix, key string) bool {
 }
 
 // RestagePersistedBinds reads <DataDir>/.docker-nri-binds.json and re-stages
-// every recorded container bind path against the new Pod's DevboxPID before
+// every recorded container bind path against the new Pod's WorkloadPID before
 // dockerd starts so stopped or restart=unless-stopped containers resume cleanly.
 func (p *PodProxy) RestagePersistedBinds(pol Policy) {
-	if !pol.PersistentData || pol.DataDir == "" || pol.DevboxPID <= 1 {
+	if !pol.PersistentData || pol.DataDir == "" || pol.WorkloadPID <= 1 {
 		return
 	}
 	manifestPath := filepath.Join(pol.DataDir, PersistedBindsFilename)
@@ -2712,7 +2712,7 @@ func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 		if ctrPath == "" {
 			continue
 		}
-		rawKey, stagePath, _, sErr := stageFn(pol.DevboxPID, pol.MountPath, pol.BindsDir, ctrPath)
+		rawKey, stagePath, _, sErr := stageFn(pol.WorkloadPID, pol.MountPath, pol.BindsDir, ctrPath)
 		if sErr != nil {
 			p.logf("Warning: could not restage persistent bind %q for pod=%s: %v", ctrPath, pol.PodKey, sErr)
 			continue
