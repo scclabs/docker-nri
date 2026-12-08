@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -366,6 +367,147 @@ func BenchmarkScale100kDormantSandboxes(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		p.RunMaintenanceOnce(now)
+	}
+}
+
+// TestScaleDormantSandboxMemoryBudget verifies that a dormant (lazy-start /
+// idle-stopped) sandbox holds < 3.5 KiB of Go heap on average (>15,000x below a
+// resident ~60 MiB dockerd process).
+func TestScaleDormantSandboxMemoryBudget(t *testing.T) {
+	const count = 10_000
+	rc := DefaultRuntimeConfig()
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	entries := make([]*podEntry, count)
+	for i := range count {
+		key := "pod-" + strconv.Itoa(i)
+		basePol := Policy{
+			PodKey:                   key,
+			AllowedRegistries:        rc.Policy.AllowedRegistries,
+			BlockedRegistries:        rc.Policy.BlockedRegistries,
+			ExtraAllowedCapabilities: rc.Policy.ExtraAllowedCapabilities,
+			Daemon:                   &rc.Daemon,
+		}
+		px := NewPodProxy(basePol, "/run/docker-nri/"+key+"/guest/docker.sock", "/run/docker-nri/"+key+"/private/daemon.sock")
+		entries[i] = &podEntry{
+			state: PodState{
+				NeverSpawned: true,
+				Policy:       basePol,
+			},
+			attachments: map[string]*containerAttachment{
+				"main": {proxy: px},
+			},
+			idleStopped: true,
+		}
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(entries)
+
+	delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	perSandbox := delta / count
+	t.Logf("dormant sandbox heap: %d bytes/sandbox (%d MiB for %d)", perSandbox, delta>>20, count)
+	if perSandbox >= 3584 {
+		t.Fatalf("dormant sandbox heap = %d B/sandbox, want < 3584 B (3.5 KiB)", perSandbox)
+	}
+}
+
+// TestTeardownByStateRecycledPIDGuard verifies that teardownByState never kills
+// a recycled st.DockerdPID whose starttime changed or an unverified PID from
+// dockerd.pid outside <podCgroup>/docker-daemon, while still killing a verified
+// PID inside <podCgroup>/docker-daemon.
+func TestTeardownByStateRecycledPIDGuard(t *testing.T) {
+	t.Parallel()
+	const podCg = "/kubepods.slice/pod-recycled.slice"
+	procRoot := t.TempDir()
+
+	// Create synthetic proc entries:
+	// - current PID with mismatched starttime (on Linux ProcessAlive is true, ProcessMatches is false)
+	// - foreign PID 23456 in another cgroup
+	// - genuine PID 34567 in podCg/docker-daemon
+	curPID := os.Getpid()
+	for pid, spec := range map[int]struct{ ticks, cg string }{
+		curPID: {ticks: "9999", cg: "0::" + podCg + "/docker-daemon\n"},
+		23456:  {ticks: "5555", cg: "0::/kubepods.slice/pod-foreign.slice/docker-daemon\n"},
+		34567:  {ticks: "7777", cg: "0::" + podCg + "/docker-daemon\n"},
+	} {
+		dir := filepath.Join(procRoot, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		statLine := strconv.Itoa(pid) + " (dockerd) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 " + spec.ticks + " 0 0\n"
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(statLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte(spec.cg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if pidInPodDockerDaemonCgroup(procRoot, 23456, podCg) {
+		t.Fatal("pidInPodDockerDaemonCgroup accepted foreign pod PID")
+	}
+	if !pidInPodDockerDaemonCgroup(procRoot, 34567, podCg) {
+		t.Fatal("pidInPodDockerDaemonCgroup rejected matching docker-daemon PID")
+	}
+
+	// Case A: recycled st.DockerdPID + foreign dockerd.pid -> zero terminations.
+	rtRoot := t.TempDir()
+	privA := filepath.Join(rtRoot, "pod-a", "private")
+	if err := os.MkdirAll(privA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(privA, "dockerd.pid"), []byte("23456\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var killed []int
+	p := &Plugin{
+		RuntimeRoot: rtRoot,
+		ProcRoot:    procRoot,
+		CgroupRoot:  t.TempDir(),
+		TerminateFn: func(pid int, _ time.Duration) { killed = append(killed, pid) },
+	}
+	p.teardownByState(PodState{
+		NeverSpawned:      true,
+		DockerdPID:        curPID,
+		DockerdStartTicks: 1111, // mismatch with 9999 in procRoot
+		Policy: Policy{
+			PodKey:     "pod-a",
+			PodCgroup:  podCg,
+			PrivateDir: privA,
+		},
+	})
+	if len(killed) != 0 {
+		t.Fatalf("Case A terminated PIDs %v, want none (recycled/foreign PIDs)", killed)
+	}
+
+	// Case B: verified dockerd.pid inside <podCgroup>/docker-daemon IS terminated.
+	privB := filepath.Join(rtRoot, "pod-b", "private")
+	if err := os.MkdirAll(privB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(privB, "dockerd.pid"), []byte("34567\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	killed = nil
+	p.teardownByState(PodState{
+		NeverSpawned:      true,
+		DockerdPID:        curPID,
+		DockerdStartTicks: 1111,
+		Policy: Policy{
+			PodKey:     "pod-b",
+			PodCgroup:  podCg,
+			PrivateDir: privB,
+		},
+	})
+	if len(killed) != 1 || killed[0] != 34567 {
+		t.Fatalf("Case B terminated PIDs %v, want [34567]", killed)
 	}
 }
 

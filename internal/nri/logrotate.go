@@ -48,13 +48,26 @@ var sensitiveLogPathRedactor = strings.NewReplacer(
 // spawn path and the periodic sweeper never interleave read/rename/truncate.
 var rotateLocks sync.Map // map[string]*sync.Mutex
 
-func rotateLockFor(logPath string) *sync.Mutex {
+func rotateLockKey(logPath string) string {
 	key := filepath.Clean(logPath)
 	if abs, err := filepath.Abs(key); err == nil {
-		key = abs
+		return abs
 	}
-	mu, _ := rotateLocks.LoadOrStore(key, &sync.Mutex{})
+	return key
+}
+
+func rotateLockFor(logPath string) *sync.Mutex {
+	mu, _ := rotateLocks.LoadOrStore(rotateLockKey(logPath), &sync.Mutex{})
 	return mu.(*sync.Mutex)
+}
+
+// ForgetRotateLock drops the per-path mutex entry once a sandbox's log file has
+// been torn down so rotateLocks stays bounded across 100k+ sandbox lifetimes.
+func ForgetRotateLock(logPath string) {
+	if strings.TrimSpace(logPath) == "" {
+		return
+	}
+	rotateLocks.Delete(rotateLockKey(logPath))
 }
 
 // RotateLogIfOversize checks whether logPath exceeds maxBytes and, if so,

@@ -89,3 +89,21 @@ func TestRotateLogIfOversizeRefusesSymlink(t *testing.T) {
 		t.Fatal("symlink target was modified")
 	}
 }
+
+func TestForgetRotateLock(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "dockerd.log")
+	key := rotateLockKey(logPath)
+
+	_ = rotateLockFor(logPath)
+	if _, ok := rotateLocks.Load(key); !ok {
+		t.Fatal("expected rotateLocks entry to exist after rotateLockFor")
+	}
+
+	ForgetRotateLock(logPath)
+	if _, ok := rotateLocks.Load(key); ok {
+		t.Fatal("expected ForgetRotateLock to remove rotateLocks entry")
+	}
+	ForgetRotateLock("")
+}

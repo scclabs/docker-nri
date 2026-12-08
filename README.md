@@ -63,7 +63,7 @@ Field-by-field schemas and state semantics are in [docs/configuration.md](docs/c
 ```bash
 helm install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
   --namespace kube-system \
-  --version 0.3.0
+  --version 0.4.0
 ```
 
 Enable Prometheus `ServiceMonitor` and custom registry CA certs:
@@ -71,7 +71,7 @@ Enable Prometheus `ServiceMonitor` and custom registry CA certs:
 ```bash
 helm upgrade --install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
   --namespace kube-system \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --set metrics.serviceMonitor.enabled=true \
   --set audit.enabled=true \
   --set-file 'registryCerts.my-harbor\.local.ca\.crt=./harbor-ca.crt'
@@ -148,7 +148,7 @@ The Helm chart renders `<release>-config` (`config.json` mounted at `/etc/docker
 | `daemon.inheritPodProxy` | `true` | Inherit Pod proxy environment variables |
 | `daemon.logMaxSize` / `daemon.logMaxFile` | `50m` / `"3"` | `json-file` log rotation settings for inner containers |
 | `daemon.shutdownTimeout` | `5` | Graceful `dockerd` shutdown timeout in seconds |
-| `daemon.maxConcurrentDownloads` / `daemon.maxConcurrentUploads` | `3` / `2` | Concurrent layer transfer limits (`0` = dockerd default) |
+| `daemon.maxConcurrentDownloads` / `daemon.maxConcurrentUploads` | `3` / `2` | Concurrent layer transfer limits (`0` = built-in default: `3` downloads, `2` uploads) |
 | `registryCerts` | `{}` | Nested map `{"<host[:port]>": {"ca.crt": "..."}}` rendered into `<release>-certs` |
 
 ## Observability & Prometheus Metrics

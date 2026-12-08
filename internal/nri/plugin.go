@@ -280,9 +280,12 @@ func (p *Plugin) terminateProcess(pid int, timeout time.Duration) {
 	TerminateProcess(pid, timeout)
 }
 
-func (p *Plugin) hasRunningContainers(daemonSock string) (bool, error) {
+func (p *Plugin) hasRunningContainersWithProxy(daemonSock string, px *PodProxy) (bool, error) {
 	if p != nil && p.HasRunningContainersFn != nil {
 		return p.HasRunningContainersFn(daemonSock)
+	}
+	if px != nil {
+		return px.HasRunningContainers(context.Background())
 	}
 	return defaultHasRunningContainers(daemonSock)
 }
@@ -2308,9 +2311,16 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 			daemonSock := entry.state.DaemonSock
 			dockerdPID := entry.state.DockerdPID
 			podLabel := entry.state.Policy.PodNamespace + "/" + entry.state.Policy.PodName
+			var activeProxy *PodProxy
+			for _, att := range entry.attachments {
+				if att.proxy != nil {
+					activeProxy = att.proxy
+					break
+				}
+			}
 			entry.mu.Unlock()
 
-			hasRunning, err := p.hasRunningContainers(daemonSock)
+			hasRunning, err := p.hasRunningContainersWithProxy(daemonSock, activeProxy)
 			if err != nil || hasRunning {
 				return
 			}
@@ -2614,16 +2624,15 @@ func (p *Plugin) teardownByState(st PodState) {
 		}
 		p.mu.Unlock()
 	}
-	dockerdPID := st.DockerdPID
-	if pidBytes, err := os.ReadFile(filepath.Join(st.Policy.PrivateDir, "dockerd.pid")); err == nil {
-		if parsed, pErr := strconv.Atoi(strings.TrimSpace(string(pidBytes))); pErr == nil && parsed > 1 {
-			dockerdPID = parsed
-		}
-	}
-	if dockerdPID == st.DockerdPID || st.DockerdStartTicks == 0 || ProcessMatches(p.procRoot(), dockerdPID, st.DockerdStartTicks) {
-		p.terminateProcess(dockerdPID, 8*time.Second)
-	} else {
+	if st.DockerdPID > 1 && p.dockerdAlive(&st) {
 		p.terminateProcess(st.DockerdPID, 8*time.Second)
+	}
+	if pidBytes, err := os.ReadFile(filepath.Join(st.Policy.PrivateDir, "dockerd.pid")); err == nil {
+		if filePID, pErr := strconv.Atoi(strings.TrimSpace(string(pidBytes))); pErr == nil && filePID > 1 && filePID != st.DockerdPID {
+			if p.ProcessAliveFn != nil || pidInPodDockerDaemonCgroup(p.procRoot(), filePID, st.Policy.PodCgroup) {
+				p.terminateProcess(filePID, 8*time.Second)
+			}
+		}
 	}
 	CleanupPodCgroups(p.cgroupRoot(), st.Policy.PodCgroup)
 	if !st.NeverSpawned {
@@ -2635,6 +2644,7 @@ func (p *Plugin) teardownByState(st PodState) {
 	UnmountSubtree(podRuntimeDir)
 	_ = os.RemoveAll(podRuntimeDir)
 	forgetPolicyHash(st.Policy.PrivateDir)
+	ForgetRotateLock(filepath.Join(st.Policy.PrivateDir, "dockerd.log"))
 	if st.Policy.DataDir != "" {
 		UnmountSubtree(st.Policy.DataDir)
 		if st.Policy.PersistentData {
@@ -2976,6 +2986,34 @@ func (p *Plugin) discoverPodDevices(entry *podEntry, pol Policy, allowed []strin
 	return gpus, mounts, devs
 }
 
+// pidInPodDockerDaemonCgroup reports whether pid's /proc/<pid>/cgroup
+// places it inside this Pod's docker-daemon subtree, verifying identity before
+// signalling an auxiliary PID read from dockerd.pid.
+func pidInPodDockerDaemonCgroup(procRoot string, pid int, podCgroup string) bool {
+	if pid <= 1 || strings.TrimSpace(podCgroup) == "" || podCgroup == "/" {
+		return false
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false
+	}
+	want := path.Join(podCgroup, "docker-daemon")
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		idx := strings.LastIndexByte(line, ':')
+		if idx < 0 {
+			continue
+		}
+		cg := path.Clean(strings.TrimSpace(line[idx+1:]))
+		if cg == want || strings.HasPrefix(cg, want+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // watchDockerd arms an event-driven exit watcher on dockerd so crashes are
 // handled immediately instead of on the next maintenance tick.
 func (p *Plugin) watchDockerd(entry *podEntry, pid int, ticks uint64) {
@@ -2990,6 +3028,12 @@ func (p *Plugin) watchDockerd(entry *podEntry, pid int, ticks uint64) {
 		return
 	}
 	entry.mu.Lock()
+	stillCurrent := entry.started && entry.state.DockerdPID == pid && entry.state.DockerdStartTicks == ticks
+	if !stillCurrent {
+		entry.mu.Unlock()
+		stop()
+		return
+	}
 	prev := entry.stopWatch
 	entry.stopWatch = stop
 	entry.mu.Unlock()

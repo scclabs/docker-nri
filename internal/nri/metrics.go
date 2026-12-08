@@ -313,6 +313,13 @@ var (
 	promLabelReplacer   = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", "")
 )
 
+// paddedMethodCounters keeps each HTTP method row on its own 64-byte cache line
+// so concurrent GET/POST/DELETE traffic never false-shares cache lines.
+type paddedMethodCounters struct {
+	counts [numProxyStatusClass]atomic.Uint64
+	_      [16]byte
+}
+
 // Metrics collects lock-free Prometheus counters, histograms, and live Pod gauges
 // and serves /metrics, /healthz, and /readyz over HTTP. Every hot-path update is a
 // single atomic add on a fixed slot: no mutexes, no string formatting, no allocations.
@@ -330,7 +337,7 @@ type Metrics struct {
 	daemonSpawns  *pairVec
 	nriCallbacks  *pairVec
 
-	proxyRequests     [numProxyMethods][numProxyStatusClass]atomic.Uint64
+	proxyRequests     [numProxyMethods]paddedMethodCounters
 	proxyDurationHist [numProxyMethods]atomicHistogram
 
 	daemonReadyHist     atomicHistogram
@@ -443,7 +450,7 @@ func (m *Metrics) IncProxyRequest(method string, status int) {
 	if m == nil {
 		return
 	}
-	m.proxyRequests[proxyMethodIndex(method)][statusClassIndex(status)].Add(1)
+	m.proxyRequests[proxyMethodIndex(method)].counts[statusClassIndex(status)].Add(1)
 }
 
 // ObserveProxyRequest increments docker_nri_proxy_requests_total{method,status_class}
@@ -453,7 +460,7 @@ func (m *Metrics) ObserveProxyRequest(method string, status int, d time.Duration
 		return
 	}
 	mi := proxyMethodIndex(method)
-	m.proxyRequests[mi][statusClassIndex(status)].Add(1)
+	m.proxyRequests[mi].counts[statusClassIndex(status)].Add(1)
 	m.proxyDurationHist[mi].observe(d)
 }
 
@@ -529,8 +536,8 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	var reqs []proxyReq
 	for mi := range m.proxyRequests {
-		for ci := range m.proxyRequests[mi] {
-			if v := m.proxyRequests[mi][ci].Load(); v > 0 {
+		for ci := range m.proxyRequests[mi].counts {
+			if v := m.proxyRequests[mi].counts[ci].Load(); v > 0 {
 				reqs = append(reqs, proxyReq{method: proxyMethodNames[mi], class: proxyStatusClassNames[ci], v: v})
 			}
 		}

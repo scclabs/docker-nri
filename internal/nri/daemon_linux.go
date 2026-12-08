@@ -391,7 +391,7 @@ func buildDockerdEnv(parent []string, policy Policy, policyFile, hostRuntimeRoot
 // closeExtraFDsOnExec marks every descriptor >= 3 close-on-exec, using
 // close_range(2) with CLOSE_RANGE_CLOEXEC and falling back to /proc/self/fd.
 func closeExtraFDsOnExec() {
-	if err := unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err == nil {
+	if err := unix.CloseRange(3, uint(^uint32(0)), unix.CLOSE_RANGE_CLOEXEC); err == nil {
 		return
 	}
 	entries, err := os.ReadDir("/proc/self/fd")
@@ -619,8 +619,8 @@ func resolveReachableMirrors(rawMirrors []string) (mirrors []string, insecure []
 		if !strings.HasPrefix(m, "https://") && !strings.HasPrefix(m, "http://") {
 			continue
 		}
-		// Host-loopback mirrors (e.g. a node-local spegel) are unreachable from
-		// the Pod netns dockerd runs in; skip them instead of resolving.
+		// Host-loopback mirrors (e.g. a node-local mirror proxy) are unreachable
+		// from the Pod netns dockerd runs in; skip them instead of resolving.
 		if isLoopbackMirror(m) || strings.Contains(m, "registry-1.docker.io") {
 			continue
 		}

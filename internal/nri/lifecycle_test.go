@@ -1248,10 +1248,16 @@ func TestLifecycleMaintenanceLogRotationOrphanCleanupAndMetricsSnapshot(t *testi
 	px1 := getAttachmentProxy(entry, "c1")
 	px2 := getAttachmentProxy(entry, "c2")
 	px1.mu.Lock()
+	if px1.stagedPaths == nil {
+		px1.stagedPaths = map[string]string{}
+	}
 	px1.stagedPaths["k1"] = "/tmp/s1"
 	px1.usageBytes.Store(12345)
 	px1.mu.Unlock()
 	px2.mu.Lock()
+	if px2.stagedPaths == nil {
+		px2.stagedPaths = map[string]string{}
+	}
 	px2.stagedPaths["c2\x00k1"] = "/tmp/s2"
 	px2.stagedPaths["c2\x00k2"] = "/tmp/s3"
 	px2.mu.Unlock()

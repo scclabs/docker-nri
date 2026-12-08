@@ -168,9 +168,9 @@ daemon:
   logMaxFile: "3"
   # Graceful dockerd shutdown timeout in seconds.
   shutdownTimeout: 5
-  # Maximum concurrent layer downloads per dockerd (0 = dockerd default).
+  # Maximum concurrent layer downloads per dockerd (0 = built-in default: 3).
   maxConcurrentDownloads: 3
-  # Maximum concurrent layer uploads per dockerd (0 = dockerd default).
+  # Maximum concurrent layer uploads per dockerd (0 = built-in default: 2).
   maxConcurrentUploads: 2
 
 # Custom registry CA/client TLS certificates mounted under /etc/docker-nri/certs.d/<host>/<file>.

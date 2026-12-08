@@ -124,20 +124,27 @@ type PodProxy struct {
 
 	// Cached storage usage: lock-free reads on the request hot path; unknown
 	// usage is treated as 0 while an asynchronous refresh is in flight.
-	usageKnown      atomic.Bool
-	usageRefreshing atomic.Bool
-	usageCachedAt   atomic.Int64 // UnixNano
-	usageBytes      atomic.Int64
+	storageLimitBytes atomic.Int64
+	usageKnown        atomic.Bool
+	usageRefreshing   atomic.Bool
+	usageCachedAt     atomic.Int64 // UnixNano
+	usageBytes        atomic.Int64
 
 	// Coalesced staged-bind reconciliation state.
 	reconcileRunning bool
 	reconcilePending bool
 
-	// Staged bind reference tracking.
-	stagedPaths      map[string]string   // bindKey -> stagedHostPath
-	pendingCounts    map[string]int      // bindKey -> in-flight create requests
-	containerBinds   map[string][]string // containerID -> []bindKey
-	persistedSources map[string]string   // bindKey -> normalized container path (persistent mode)
+	// Staged bind reference tracking (lazily allocated on first bind).
+	stagedPaths      map[string]string           // bindKey -> stagedHostPath
+	stagedByRaw      map[string]cachedStagedBind // rawSrc -> cached {key, stagePath}
+	pendingCounts    map[string]int              // bindKey -> in-flight create requests
+	containerBinds   map[string][]string         // containerID -> []bindKey
+	persistedSources map[string]string           // bindKey -> normalized container path (persistent mode)
+}
+
+type cachedStagedBind struct {
+	key       string
+	stagePath string
 }
 
 // ShareCreateSlots makes this proxy share the Pod-wide in-flight create
@@ -149,49 +156,85 @@ func (p *PodProxy) ShareCreateSlots(c *atomic.Int32) {
 }
 
 // NewPodProxy initializes a per-Pod ReverseProxy targeting daemonSock.
+// Upstream HTTP transport and staged-bind maps are allocated lazily on first
+// use so dormant (lazy-start / idle-stopped) sandboxes occupy minimal heap.
 func NewPodProxy(policy Policy, guestSock, daemonSock string) *PodProxy {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", daemonSock)
-		},
-		MaxIdleConns:        8,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     30 * time.Second,
-		DisableCompression:  true,
-	}
-	rp := httputil.NewSingleHostReverseProxy(dockerTargetURL)
-	rp.Transport = transport
-	rp.BufferPool = proxyBufferPool
-	rp.FlushInterval = -1
-
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	p := &PodProxy{
-		policy:           policy,
-		daemonSock:       daemonSock,
-		guestSock:        guestSock,
-		transport:        transport,
-		reverseProxy:     rp,
-		daemonClient:     &http.Client{Transport: transport, Timeout: 5 * time.Second},
-		readyCh:          make(chan struct{}),
-		closedCh:         make(chan struct{}),
-		closeCtx:         closeCtx,
-		closeCancel:      closeCancel,
-		readyTimeout:     35 * time.Second,
-		StageBindFn:      StageContainerBind,
-		UnmountBindFn:    UnmountStagedBind,
-		StatfsFn:         StatfsVolumeBytes,
-		createSlots:      new(atomic.Int32),
-		stagedPaths:      map[string]string{},
-		pendingCounts:    map[string]int{},
-		containerBinds:   map[string][]string{},
-		persistedSources: map[string]string{},
+		policy:        policy,
+		daemonSock:    daemonSock,
+		guestSock:     guestSock,
+		readyCh:       make(chan struct{}),
+		closedCh:      make(chan struct{}),
+		closeCtx:      closeCtx,
+		closeCancel:   closeCancel,
+		readyTimeout:  35 * time.Second,
+		StageBindFn:   StageContainerBind,
+		UnmountBindFn: UnmountStagedBind,
+		StatfsFn:      StatfsVolumeBytes,
+		createSlots:   new(atomic.Int32),
 	}
+	p.storageLimitBytes.Store(policy.StorageLimitBytes)
 	p.lastActivity.Store(time.Now().UnixNano())
-	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri upstream error: %v", err))
-	}
 	return p
+}
+
+// ensureUpstream lazily initializes and returns the pooled upstream
+// ReverseProxy and Client targeting daemonSock.
+func (p *PodProxy) ensureUpstream() (*httputil.ReverseProxy, *http.Client) {
+	p.mu.Lock()
+	rp, cli := p.reverseProxy, p.daemonClient
+	if rp == nil || cli == nil {
+		dialer := &net.Dialer{Timeout: 5 * time.Second}
+		daemonSock := p.daemonSock
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "unix", daemonSock)
+			},
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
+			DisableCompression:  true,
+		}
+		rp = httputil.NewSingleHostReverseProxy(dockerTargetURL)
+		rp.Transport = tr
+		rp.BufferPool = proxyBufferPool
+		rp.FlushInterval = -1
+		rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+			writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri upstream error: %v", err))
+		}
+		cli = &http.Client{Transport: tr, Timeout: 5 * time.Second}
+		p.transport = tr
+		p.reverseProxy = rp
+		p.daemonClient = cli
+	}
+	p.mu.Unlock()
+	return rp, cli
+}
+
+// HasRunningContainers queries dockerd over the proxy's pooled upstream
+// transport for at least one running container (`?limit=1`).
+func (p *PodProxy) HasRunningContainers(ctx context.Context) (bool, error) {
+	_, cli := p.ensureUpstream()
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://docker/containers/json?limit=1", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("docker /containers/json status %d", resp.StatusCode)
+	}
+	var list []json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
+		return false, err
+	}
+	return len(list) > 0, nil
 }
 
 // ListenAndServeGuestSocket binds guestSock (without unlink-on-close so rolling
@@ -249,6 +292,8 @@ func (p *PodProxy) ListenAndServeGuestSocket() error {
 func (p *PodProxy) UpdatePolicy(pol Policy) {
 	p.mu.Lock()
 	p.policy = pol
+	p.storageLimitBytes.Store(pol.StorageLimitBytes)
+	p.stagedByRaw = nil
 	p.mu.Unlock()
 }
 
@@ -383,11 +428,7 @@ func (p *PodProxy) StagedBindCount() int {
 
 // QuotaSnapshot returns the cached storage usage and configured storage limit in bytes.
 func (p *PodProxy) QuotaSnapshot() (used, limit int64) {
-	p.mu.Lock()
-	used = p.usageBytes.Load()
-	limit = p.policy.StorageLimitBytes
-	p.mu.Unlock()
-	return used, limit
+	return p.usageBytes.Load(), p.storageLimitBytes.Load()
 }
 
 // WaitUntilDaemonReady polls GET /_ping on daemon.sock until 200 OK or close,
@@ -411,7 +452,8 @@ func (p *PodProxy) WaitUntilDaemonReady() {
 		case <-readyCh:
 			return
 		case <-timer.C:
-			resp, doErr := p.daemonClient.Do(req)
+			_, cli := p.ensureUpstream()
+			resp, doErr := cli.Do(req)
 			if doErr == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
@@ -443,6 +485,9 @@ func (p *PodProxy) CloseListener() {
 	srv := p.server
 	ln := p.listener
 	tr := p.transport
+	p.transport = nil
+	p.reverseProxy = nil
+	p.daemonClient = nil
 	p.mu.Unlock()
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -456,11 +501,15 @@ func (p *PodProxy) CloseListener() {
 	}
 }
 
-// ReleaseIdleConnections drops pooled upstream connections (and their
-// buffers) once dockerd is stopped, so idle sandboxes hold no transport state.
+// ReleaseIdleConnections drops pooled upstream connections and tears down the
+// upstream Transport once dockerd is stopped, so idle sandboxes hold no
+// transport or reverse-proxy state.
 func (p *PodProxy) ReleaseIdleConnections() {
 	p.mu.Lock()
 	tr := p.transport
+	p.transport = nil
+	p.reverseProxy = nil
+	p.daemonClient = nil
 	p.mu.Unlock()
 	if tr != nil {
 		tr.CloseIdleConnections()
@@ -576,7 +625,8 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	p.reverseProxy.ServeHTTP(sw, r)
+	rp, _ := p.ensureUpstream()
+	rp.ServeHTTP(sw, r)
 
 	if isStorageCleanupEndpoint(r.Method, normPath) {
 		p.triggerAsyncQuotaRefresh()
@@ -762,7 +812,8 @@ func (p *PodProxy) handleContainerExecCreate(w http.ResponseWriter, r *http.Requ
 	r.Body = io.NopCloser(bytes.NewReader(newBody))
 	r.ContentLength = int64(len(newBody))
 	r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
-	p.reverseProxy.ServeHTTP(w, r)
+	rp, _ := p.ensureUpstream()
+	rp.ServeHTTP(w, r)
 }
 
 func isContainerUpdateEndpoint(method, normPath string) bool {
@@ -787,7 +838,8 @@ func (p *PodProxy) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			upReq.Header.Add(k, v)
 		}
 	}
-	resp, err := p.daemonClient.Do(upReq)
+	_, cli := p.ensureUpstream()
+	resp, err := cli.Do(upReq)
 	if err != nil {
 		writeDockerError(w, http.StatusBadGateway, fmt.Sprintf("docker-nri upstream error: %v", err))
 		return
@@ -937,7 +989,8 @@ func (p *PodProxy) handleContainerUpdate(w http.ResponseWriter, r *http.Request)
 	r.Body = io.NopCloser(bytes.NewReader(newBody))
 	r.ContentLength = int64(len(newBody))
 	r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
-	p.reverseProxy.ServeHTTP(w, r)
+	rp, _ := p.ensureUpstream()
+	rp.ServeHTTP(w, r)
 }
 
 var canonicalUpdateKeys = map[string]string{
@@ -1033,12 +1086,8 @@ const quotaRefreshInterval = 2 * time.Second
 // checkQuotaExceeded never blocks on measurement: it reads the atomic cache and
 // schedules an asynchronous refresh when the sample is missing or stale.
 func (p *PodProxy) checkQuotaExceeded() (bool, int64, int64) {
-	p.mu.Lock()
-	limit := p.policy.StorageLimitBytes
-	measureFn := p.MeasureFn
-	p.mu.Unlock()
-
-	if limit <= 0 || measureFn == nil {
+	limit := p.storageLimitBytes.Load()
+	if limit <= 0 {
 		return false, 0, limit
 	}
 	used := p.usageBytes.Load()
@@ -1075,7 +1124,13 @@ func (p *PodProxy) RefreshQuotaSync() QuotaStatus {
 func (p *PodProxy) RefreshQuotaAsync() { p.triggerAsyncQuotaRefresh() }
 
 func (p *PodProxy) triggerAsyncQuotaRefresh() {
-	if p.isClosed() || !p.usageRefreshing.CompareAndSwap(false, true) {
+	if p.isClosed() {
+		return
+	}
+	p.mu.Lock()
+	hasFn := p.MeasureFn != nil
+	p.mu.Unlock()
+	if !hasFn || !p.usageRefreshing.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -1159,7 +1214,8 @@ func (p *PodProxy) handleImageCreate(w http.ResponseWriter, r *http.Request) {
 
 	if fromSrc != "" && fromImage == "" {
 		// docker import uses local tarball/stream rather than a remote registry image.
-		p.reverseProxy.ServeHTTP(w, r)
+		rp, _ := p.ensureUpstream()
+		rp.ServeHTTP(w, r)
 		return
 	}
 
@@ -1180,7 +1236,8 @@ func (p *PodProxy) handleImageCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.Audit.Log("image_pull", "allow", "", "image", imageRef)
-	p.reverseProxy.ServeHTTP(w, r)
+	rp, _ := p.ensureUpstream()
+	rp.ServeHTTP(w, r)
 }
 
 var canonicalVolumeCreateKeys = map[string]string{
@@ -1235,7 +1292,8 @@ func (p *PodProxy) handleVolumeCreate(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	r.ContentLength = int64(len(bodyBytes))
 	r.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
-	p.reverseProxy.ServeHTTP(w, r)
+	rp, _ := p.ensureUpstream()
+	rp.ServeHTTP(w, r)
 }
 
 func validateVolumeCreatePayload(payload map[string]any) error {
@@ -1274,7 +1332,8 @@ func (p *PodProxy) countPodContainers(ctx context.Context) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
-	resp, err := p.daemonClient.Do(req)
+	_, cli := p.ensureUpstream()
+	resp, err := cli.Do(req)
 	if err != nil {
 		return 0, false
 	}
@@ -1354,8 +1413,9 @@ func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request)
 	r.ContentLength = int64(len(newBody))
 	r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
 
-	rec := &statusCaptureWriter{ResponseWriter: w, buf: bytes.NewBuffer(make([]byte, 0, 128))}
-	p.reverseProxy.ServeHTTP(rec, r)
+	rec := newBufferedResponseWriter()
+	rp, _ := p.ensureUpstream()
+	rp.ServeHTTP(rec, r)
 
 	var createdID string
 	if rec.status >= 200 && rec.status < 300 {
@@ -1369,6 +1429,7 @@ func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request)
 		p.Audit.Log("container_create", "allow", "", "container_id", createdID, "image", imgStr)
 	}
 	p.releasePendingBinds(stagedKeys, createdID)
+	rec.writeTo(w)
 }
 
 var canonicalTopLevelKeys = map[string]string{
@@ -2810,14 +2871,39 @@ func bindStageRequest(pol Policy, rawSrc, stageName string) BindStageRequest {
 // acquireStagedBind stages rawSrc (or reuses an already staged mount for the
 // same canonical path) and takes a pending reference on it.
 func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string, error) {
-	cleaned, err := ValidateBindSourcePath(rawSrc, bindStageRequest(pol, rawSrc, "").Forbidden)
+	p.mu.Lock()
+	if ce, ok := p.stagedByRaw[rawSrc]; ok &&
+		pol.MountPath == p.policy.MountPath &&
+		len(pol.ForbiddenBindPrefixes) == len(p.policy.ForbiddenBindPrefixes) {
+		if p.pendingCounts == nil {
+			p.pendingCounts = map[string]int{}
+		}
+		p.pendingCounts[ce.key]++
+		p.mu.Unlock()
+		return ce.key, ce.stagePath, nil
+	}
+	p.mu.Unlock()
+
+	cleaned, err := ValidateBindSourcePath(rawSrc, pol.ForbiddenBindPrefixes)
 	if err != nil {
 		return "", "", fmt.Errorf("docker-nri: %w", err)
+	}
+	if pol.MountPath != "" {
+		if cm := path.Clean(pol.MountPath); cm != "/" && pathHasPrefix(cleaned, cm) {
+			return "", "", fmt.Errorf("docker-nri: bind-mounting %q is forbidden", rawSrc)
+		}
 	}
 	key := CanonicalBindKey(cleaned)
 	p.mu.Lock()
 	if stagePath, ok := p.stagedPaths[key]; ok {
 		// Cached fast path: the canonical path is already staged for this attachment.
+		if p.stagedByRaw == nil {
+			p.stagedByRaw = map[string]cachedStagedBind{}
+		}
+		p.stagedByRaw[rawSrc] = cachedStagedBind{key: key, stagePath: stagePath}
+		if p.pendingCounts == nil {
+			p.pendingCounts = map[string]int{}
+		}
 		p.pendingCounts[key]++
 		p.mu.Unlock()
 		return key, stagePath, nil
@@ -2830,9 +2916,24 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 		return "", "", fmt.Errorf("docker-nri: %w", err)
 	}
 	p.mu.Lock()
+	if p.stagedPaths == nil {
+		p.stagedPaths = map[string]string{}
+	}
 	p.stagedPaths[rawKey] = stagePath
+	if p.stagedByRaw == nil {
+		p.stagedByRaw = map[string]cachedStagedBind{}
+	}
+	ce := cachedStagedBind{key: rawKey, stagePath: stagePath}
+	p.stagedByRaw[rawSrc] = ce
+	p.stagedByRaw[cleaned] = ce
+	if p.pendingCounts == nil {
+		p.pendingCounts = map[string]int{}
+	}
 	p.pendingCounts[rawKey]++
 	if pol.PersistentData && pol.DataDir != "" {
+		if p.persistedSources == nil {
+			p.persistedSources = map[string]string{}
+		}
 		if _, had := p.persistedSources[rawKey]; !had {
 			p.persistedSources[rawKey] = cleaned
 			p.savePersistedBindsLocked(pol.DataDir)
@@ -2840,6 +2941,15 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 	}
 	p.mu.Unlock()
 	return rawKey, stagePath, nil
+}
+
+func (p *PodProxy) deleteStagedKeyLocked(key string) {
+	delete(p.stagedPaths, key)
+	for raw, ce := range p.stagedByRaw {
+		if ce.key == key {
+			delete(p.stagedByRaw, raw)
+		}
+	}
 }
 
 // manifestKey maps an attachment-local stage name to its persisted manifest key
@@ -2914,6 +3024,13 @@ func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 		return
 	}
 	p.mu.Lock()
+	if p.stagedPaths == nil {
+		p.stagedPaths = map[string]string{}
+	}
+	if p.persistedSources == nil {
+		p.persistedSources = map[string]string{}
+	}
+	p.stagedByRaw = nil
 	for key, pair := range staged {
 		p.stagedPaths[key] = pair[0]
 		p.persistedSources[key] = pair[1]
@@ -2983,17 +3100,21 @@ func (p *PodProxy) releasePendingBinds(keys []string, createdContainerID string)
 	var toUnmount []string
 	p.mu.Lock()
 	if createdContainerID != "" {
+		if p.containerBinds == nil {
+			p.containerBinds = map[string][]string{}
+		}
 		p.containerBinds[createdContainerID] = slices.Clone(keys)
 	}
 	for _, k := range keys {
-		p.pendingCounts[k]--
-		if p.pendingCounts[k] <= 0 {
+		if cnt := p.pendingCounts[k] - 1; cnt > 0 {
+			p.pendingCounts[k] = cnt
+		} else {
 			delete(p.pendingCounts, k)
 		}
 		if createdContainerID == "" && !p.isBindReferencedLocked(k) {
 			if stagePath, ok := p.stagedPaths[k]; ok {
 				toUnmount = append(toUnmount, stagePath)
-				delete(p.stagedPaths, k)
+				p.deleteStagedKeyLocked(k)
 			}
 		}
 	}
@@ -3061,7 +3182,8 @@ func (p *PodProxy) reconcileStagedBinds() {
 	if err != nil {
 		return
 	}
-	resp, err := p.daemonClient.Do(req)
+	_, cli := p.ensureUpstream()
+	resp, err := cli.Do(req)
 	if err != nil {
 		return
 	}
@@ -3101,7 +3223,7 @@ func (p *PodProxy) reconcileStagedBinds() {
 		_, usedInDaemon := mountedSources[filepath.Clean(stagePath)]
 		if !p.isBindReferencedLocked(key) && !usedInDaemon {
 			toUnmount = append(toUnmount, stagePath)
-			delete(p.stagedPaths, key)
+			p.deleteStagedKeyLocked(key)
 			if _, had := p.persistedSources[key]; had {
 				delete(p.persistedSources, key)
 				dirtyPersisted = true
@@ -3193,29 +3315,47 @@ func (w *proxyStatusWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-type statusCaptureWriter struct {
-	http.ResponseWriter
+// bufferedResponseWriter buffers a small JSON upstream response so create-time
+// bind references are committed or released before the client sees the status.
+type bufferedResponseWriter struct {
+	header http.Header
 	status int
-	buf    *bytes.Buffer
+	buf    bytes.Buffer
 }
 
-func (w *statusCaptureWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
+func newBufferedResponseWriter() *bufferedResponseWriter {
+	return &bufferedResponseWriter{header: make(http.Header)}
 }
 
-func (w *statusCaptureWriter) Write(b []byte) (int, error) {
+func (w *bufferedResponseWriter) Header() http.Header { return w.header }
+
+func (w *bufferedResponseWriter) WriteHeader(code int) {
+	if w.status == 0 || w.status == http.StatusContinue {
+		w.status = code
+	}
+}
+
+func (w *bufferedResponseWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	if w.buf != nil && w.buf.Len() < 64*1024 {
-		_, _ = w.buf.Write(b)
-	}
-	return w.ResponseWriter.Write(b)
+	return w.buf.Write(b)
 }
 
-func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
+func (w *bufferedResponseWriter) writeTo(dst http.ResponseWriter) {
+	for k, vals := range w.header {
+		for _, v := range vals {
+			dst.Header().Add(k, v)
+		}
+	}
+	status := w.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	dst.WriteHeader(status)
+	if w.buf.Len() > 0 {
+		_, _ = dst.Write(w.buf.Bytes())
+	}
 }
 
 func writeDockerError(w http.ResponseWriter, status int, msg string) {

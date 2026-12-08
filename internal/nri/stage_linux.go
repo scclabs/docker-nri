@@ -129,7 +129,9 @@ func restoreWorkerThread(origMntFD int) bool {
 	if err := unix.Chdir("/"); err != nil {
 		ok = false
 	}
-	restoreFSCreds()
+	if !restoreFSCreds() {
+		ok = false
+	}
 	return ok
 }
 
@@ -142,20 +144,24 @@ func setFSCreds(uid, gid uint32) error {
 	}
 	_, _, _ = unix.RawSyscall(unix.SYS_SETFSGID, uintptr(gid), 0, 0)
 	_, _, _ = unix.RawSyscall(unix.SYS_SETFSUID, uintptr(uid), 0, 0)
-	// setfsuid/setfsgid return the previous value; confirm by re-querying.
-	cur, _, _ := unix.RawSyscall(unix.SYS_SETFSUID, ^uintptr(0), 0, 0)
-	if uint32(cur) != uid {
+	// setfsuid/setfsgid return the previous value; confirm by re-querying both.
+	curGid, _, _ := unix.RawSyscall(unix.SYS_SETFSGID, ^uintptr(0), 0, 0)
+	curUid, _, _ := unix.RawSyscall(unix.SYS_SETFSUID, ^uintptr(0), 0, 0)
+	if uint32(curGid) != gid || uint32(curUid) != uid {
 		restoreFSCreds()
-		return fmt.Errorf("setfsuid(%d) failed", uid)
+		return fmt.Errorf("setfsuid/setfsgid(%d:%d) failed (got %d:%d)", uid, gid, uint32(curUid), uint32(curGid))
 	}
 	return nil
 }
 
-func restoreFSCreds() {
+func restoreFSCreds() bool {
 	_, _, _ = unix.RawSyscall(unix.SYS_SETFSUID, 0, 0, 0)
 	_, _, _ = unix.RawSyscall(unix.SYS_SETFSGID, 0, 0, 0)
 	gid0 := [1]uint32{0}
 	_, _, _ = unix.RawSyscall(unix.SYS_SETGROUPS, 1, uintptrOf(&gid0[0]), 0)
+	curUid, _, _ := unix.RawSyscall(unix.SYS_SETFSUID, ^uintptr(0), 0, 0)
+	curGid, _, _ := unix.RawSyscall(unix.SYS_SETFSGID, ^uintptr(0), 0, 0)
+	return uint32(curUid) == 0 && uint32(curGid) == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +346,20 @@ func openVerifiedProc(pid int, wantTicks uint64) (*procHandle, error) {
 
 func (h *procHandle) open(name string, flags int) (int, error) {
 	return unix.Openat(h.dirFD, name, flags|unix.O_CLOEXEC, 0)
+}
+
+func (h *procHandle) readlink(name string) (string, error) {
+	for size := 256; size <= 8192; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(h.dirFD, name, buf)
+		if err != nil {
+			return "", err
+		}
+		if n < len(buf) {
+			return string(buf[:n]), nil
+		}
+	}
+	return "", unix.ENAMETOOLONG
 }
 
 func (h *procHandle) close() { _ = unix.Close(h.dirFD) }
@@ -558,7 +578,7 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 		_ = f.Close()
 		mountInfo = buf.Bytes()
 	}
-	ctrRootReal, rootLinkErr := os.Readlink("/proc/" + strconv.Itoa(req.WorkloadPID) + "/root")
+	ctrRootReal, rootLinkErr := h.readlink("root")
 	h.close()
 
 	// Enter the workload MountNS so check_mnt() in fs/namespace.c permits
