@@ -467,7 +467,6 @@ func TestProxyGovernanceRegistryMaxContainersHostNSAndAuditMetrics(t *testing.T)
 	for _, body := range []string{
 		`{"Image":"ghcr.io/scclabs/app:v1","HostConfig":{"NetworkMode":"host"}}`,
 		`{"Image":"ghcr.io/scclabs/app:v1","HostConfig":{"PidMode":"host"}}`,
-		`{"Image":"ghcr.io/scclabs/app:v1","Labels":{"docker.nri.scclabs.dev/pid-mode":"pod"}}`,
 	} {
 		resp, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(body))
 		if err != nil {
@@ -534,7 +533,7 @@ func TestProxyGovernanceRegistryMaxContainersHostNSAndAuditMetrics(t *testing.T)
 		body := mw.Body.String()
 		return strings.Contains(body, `docker_nri_policy_denials_total{reason="registry"} 6`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="host_network"} 1`) &&
-			strings.Contains(body, `docker_nri_policy_denials_total{reason="host_pid"} 2`) &&
+			strings.Contains(body, `docker_nri_policy_denials_total{reason="host_pid"} 1`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="max_containers"} 1`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="blocked_endpoint"} 1`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="volume_driver"} 1`) &&

@@ -731,15 +731,18 @@ type ContainerAttachmentState struct {
 // The Policy itself lives in the sibling policy.json and is written only when it
 // changes; state.json carries lightweight runtime metadata only.
 type PodState struct {
-	Policy            Policy                              `json:"-"`
-	PodKey            string                              `json:"podKey,omitempty"`
-	SandboxID         string                              `json:"sandboxId,omitempty"`
-	DockerdPID        int                                 `json:"dockerdPid"`
-	DockerdStartTicks uint64                              `json:"dockerdStartTicks,omitempty"`
-	Epoch             uint64                              `json:"epoch,omitempty"`
-	DaemonSock        string                              `json:"daemonSock"`
-	GuestSock         string                              `json:"guestSock"`
-	Attachments       map[string]ContainerAttachmentState `json:"attachments,omitempty"`
+	Policy            Policy `json:"-"`
+	PodKey            string `json:"podKey,omitempty"`
+	SandboxID         string `json:"sandboxId,omitempty"`
+	DockerdPID        int    `json:"dockerdPid"`
+	DockerdStartTicks uint64 `json:"dockerdStartTicks,omitempty"`
+	Epoch             uint64 `json:"epoch,omitempty"`
+	DaemonSock        string `json:"daemonSock"`
+	// NeverSpawned marks a sandbox whose dockerd never started (lazy and never
+	// woken), so teardown can skip containerd namespace purging entirely.
+	NeverSpawned bool                                `json:"neverSpawned,omitempty"`
+	GuestSock    string                              `json:"guestSock"`
+	Attachments  map[string]ContainerAttachmentState `json:"attachments,omitempty"`
 
 	// LegacyPolicy is only decoded from v0.3 state.json files that embedded the
 	// full Policy; it is never written.

@@ -118,6 +118,9 @@ type PodProxy struct {
 
 	lastActivity   atomic.Int64
 	activeRequests atomic.Int64
+	// createSlots counts in-flight POST /containers/create requests that hold
+	// a maxContainersPerPod reservation (B5).
+	createSlots *atomic.Int32
 
 	// Cached storage usage: lock-free reads on the request hot path; unknown
 	// usage is treated as 0 while an asynchronous refresh is in flight.
@@ -135,6 +138,14 @@ type PodProxy struct {
 	pendingCounts    map[string]int      // bindKey -> in-flight create requests
 	containerBinds   map[string][]string // containerID -> []bindKey
 	persistedSources map[string]string   // bindKey -> normalized container path (persistent mode)
+}
+
+// ShareCreateSlots makes this proxy share the Pod-wide in-flight create
+// reservation counter with sibling attachment proxies (call before serving).
+func (p *PodProxy) ShareCreateSlots(c *atomic.Int32) {
+	if c != nil {
+		p.createSlots = c
+	}
 }
 
 // NewPodProxy initializes a per-Pod ReverseProxy targeting daemonSock.
@@ -170,6 +181,7 @@ func NewPodProxy(policy Policy, guestSock, daemonSock string) *PodProxy {
 		StageBindFn:      StageContainerBind,
 		UnmountBindFn:    UnmountStagedBind,
 		StatfsFn:         StatfsVolumeBytes,
+		createSlots:      new(atomic.Int32),
 		stagedPaths:      map[string]string{},
 		pendingCounts:    map[string]int{},
 		containerBinds:   map[string][]string{},
@@ -453,8 +465,9 @@ func (p *PodProxy) logf(format string, args ...any) {
 // ServeHTTP enforces endpoint restrictions, storage quotas, and container
 // creation rewrites before streaming to per-Pod dockerd.
 func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	p.activeRequests.Add(1)
-	p.touchActivity()
+	p.lastActivity.Store(start.UnixNano())
 	sw := &proxyStatusWriter{ResponseWriter: w}
 	defer func() {
 		p.touchActivity()
@@ -463,7 +476,7 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if status == 0 {
 			status = http.StatusOK
 		}
-		p.Metrics.IncProxyRequest(r.Method, status)
+		p.Metrics.ObserveProxyRequest(r.Method, status, time.Since(start))
 	}()
 
 	normPath := stripAPIVersion(r.URL.Path)
@@ -535,6 +548,21 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isContainerUpdateEndpoint(r.Method, normPath) {
 		p.handleContainerUpdate(sw, r)
 		return
+	}
+
+	if isContainerExecCreateEndpoint(r.Method, normPath) {
+		p.handleContainerExecCreate(sw, r)
+		return
+	}
+
+	if r.Method == http.MethodPost && normPath == "/build" {
+		if err := checkImageBuildQuery(p.PolicySnapshot(), r.URL.Query()); err != nil {
+			reason := extractPolicyReason(err, "build_denied")
+			p.Metrics.IncPolicyDenial(reason)
+			p.Audit.Log("image_build", "deny", reason, "error", err.Error())
+			writeDockerError(sw, extractPolicyStatus(err, http.StatusForbidden), err.Error())
+			return
+		}
 	}
 
 	p.reverseProxy.ServeHTTP(sw, r)
@@ -645,6 +673,85 @@ func isContainerRemovalEndpoint(method, normPath string) bool {
 		return true
 	}
 	return false
+}
+
+// isContainerExecCreateEndpoint matches POST /containers/{id}/exec.
+func isContainerExecCreateEndpoint(method, normPath string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	mid, ok := strings.CutPrefix(normPath, "/containers/")
+	if !ok {
+		return false
+	}
+	mid, ok = strings.CutSuffix(mid, "/exec")
+	return ok && mid != "" && !strings.Contains(mid, "/")
+}
+
+// checkImageBuildQuery applies network and registry policy to POST /build
+// query parameters: host networking honours allowHostNetwork and a remote
+// build context is refused whenever registry policy is configured (the remote
+// Dockerfile's base images could otherwise bypass allowed/blocked registries).
+func checkImageBuildQuery(pol Policy, q url.Values) error {
+	if nm := strings.TrimSpace(q.Get("networkmode")); strings.EqualFold(nm, "host") {
+		if pol.AllowHostNetwork != nil && !*pol.AllowHostNetwork {
+			return newPolicyError(http.StatusForbidden, "host_network",
+				errors.New("docker-nri: docker build --network=host is forbidden by policy"))
+		}
+	}
+	if remote := strings.TrimSpace(q.Get("remote")); remote != "" && (len(pol.AllowedRegistries) > 0 || len(pol.BlockedRegistries) > 0) {
+		return newPolicyError(http.StatusForbidden, "build_remote",
+			errors.New("docker-nri: remote build contexts are forbidden while registry policy is enforced"))
+	}
+	return nil
+}
+
+// handleContainerExecCreate forces Privileged=false on exec instances so an
+// exec can never gain more privileges than its container (defence in depth
+// for docker-nri-runc's fail-closed exec sanitization).
+func (p *PodProxy) handleContainerExecCreate(w http.ResponseWriter, r *http.Request) {
+	const maxExecBody = 1 << 20
+	bodyBytes, err := readBodyLimited(r, maxExecBody)
+	if err != nil {
+		p.Metrics.IncPolicyDenial("invalid_payload")
+		p.Audit.Log("container_exec", "deny", "invalid_payload", "error", err.Error())
+		writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("read exec payload: %v", err))
+		return
+	}
+	var payload map[string]any
+	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+			p.Metrics.IncPolicyDenial("invalid_payload")
+			p.Audit.Log("container_exec", "deny", "invalid_payload", "error", err.Error())
+			writeDockerError(w, http.StatusBadRequest, fmt.Sprintf("invalid exec JSON: %v", err))
+			return
+		}
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	privileged := false
+	for k, v := range payload {
+		if strings.EqualFold(k, "Privileged") {
+			if b, ok := v.(bool); ok && b {
+				privileged = true
+			}
+			delete(payload, k)
+		}
+	}
+	payload["Privileged"] = false
+	if privileged {
+		p.Audit.Log("container_exec", "rewrite", "privileged_exec_dropped", "path", r.URL.Path)
+	}
+	newBody, err := json.Marshal(payload)
+	if err != nil {
+		writeDockerError(w, http.StatusInternalServerError, fmt.Sprintf("marshal exec payload: %v", err))
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(newBody))
+	r.ContentLength = int64(len(newBody))
+	r.Header.Set("Content-Length", strconv.Itoa(len(newBody)))
+	p.reverseProxy.ServeHTTP(w, r)
 }
 
 func isContainerUpdateEndpoint(method, normPath string) bool {
@@ -1191,6 +1298,11 @@ func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request)
 
 	pol := p.PolicySnapshot()
 	if pol.MaxContainersPerPod > 0 {
+		// B5: reserve a slot before counting so concurrent creates can never all
+		// observe count < limit; the reservation is held until dockerd answers.
+		slots := p.createSlots
+		inFlight := slots.Add(1)
+		defer slots.Add(-1)
 		count, ok := p.countPodContainers(r.Context())
 		if !ok {
 			p.Metrics.IncPolicyDenial("max_containers")
@@ -1199,12 +1311,13 @@ func (p *PodProxy) handleContainerCreate(w http.ResponseWriter, r *http.Request)
 				"docker-nri: unable to verify Pod container count against maxContainersPerPod")
 			return
 		}
-		if count >= pol.MaxContainersPerPod {
+		if total := count + int(inFlight) - 1; total >= pol.MaxContainersPerPod {
 			p.Metrics.IncPolicyDenial("max_containers")
-			p.Audit.Log("container_create", "deny", "max_containers_exceeded", "count", count, "limit", pol.MaxContainersPerPod)
+			p.Audit.Log("container_create", "deny", "max_containers_exceeded", "count", count, "in_flight", inFlight-1, "limit", pol.MaxContainersPerPod)
 			writeDockerError(w, http.StatusTooManyRequests, fmt.Sprintf(
-				"docker-nri: container limit exceeded (%d/%d containers in Pod)",
-				count, pol.MaxContainersPerPod))
+				"docker-nri: container limit exceeded (%d/%d containers in Pod, including stopped ones); "+
+					"remove unused containers with 'docker container prune -f'",
+				total, pol.MaxContainersPerPod))
 			return
 		}
 	}
@@ -2014,16 +2127,6 @@ func parseTmpfsSizeBytes(lowerVal string) (int64, bool) {
 func rewritePIDMode(pol Policy, payload, hc map[string]any) error {
 	rawMode, _ := hc["PidMode"].(string)
 	mode := strings.TrimSpace(rawMode)
-	if labels, ok := payload["Labels"].(map[string]any); ok && mode == "" {
-		if lVal, ok := labels["docker.nri.scclabs.dev/pid-mode"].(string); ok {
-			switch strings.ToLower(strings.TrimSpace(lVal)) {
-			case "isolated", "private", "nested":
-				mode = ""
-			case "pod", "shared", "host":
-				mode = "host"
-			}
-		}
-	}
 	switch {
 	case mode == "" || strings.EqualFold(mode, "private") || strings.EqualFold(mode, "isolated") || strings.EqualFold(mode, "nested"):
 		// Default mode leaves PidMode empty so dockerd requests a fresh CLONE_NEWPID

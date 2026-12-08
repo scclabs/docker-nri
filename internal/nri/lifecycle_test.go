@@ -993,7 +993,9 @@ func TestLifecycleNonRootUserGovernanceEnvAndPolicyFiles(t *testing.T) {
 	ovrEntry := p.podsByKey["uid-ovr"]
 	p.mu.Unlock()
 	ovrPol := getAttachmentProxy(ovrEntry, "devbox").PolicySnapshot()
-	if ovrPol.SocketUID == nil || *ovrPol.SocketUID != 3000 || ovrPol.SocketGID != nil {
+	// C3: socket-uid and socket-gid fall back independently, so the explicit
+	// uid wins while the gid still follows the container's CRI user.
+	if ovrPol.SocketUID == nil || *ovrPol.SocketUID != 3000 || ovrPol.SocketGID == nil || *ovrPol.SocketGID != int(okCtr.GetUser().GetGid()) {
 		t.Fatalf("explicit socket-uid should override ctr.GetUser(): uid=%v gid=%v", ovrPol.SocketUID, ovrPol.SocketGID)
 	}
 
@@ -1259,6 +1261,8 @@ func TestLifecycleMaintenanceLogRotationOrphanCleanupAndMetricsSnapshot(t *testi
 		t.Fatal(err)
 	}
 
+	// Maintenance only visits the sparse active index (dormant pods are skipped).
+	p.setActive(entry, true)
 	p.RunMaintenanceOnce(time.Now())
 
 	backupInfo, err := os.Stat(logPath + ".1")

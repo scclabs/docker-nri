@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/nri/pkg/api"
@@ -58,6 +59,11 @@ type podEntry struct {
 	idleStopped  bool
 	restartTimes []time.Time
 	lastError    string
+
+	// createSlots is the Pod-wide maxContainersPerPod reservation counter (B5).
+	createSlots atomic.Int32
+	// stopWatch cancels the pidfd exit watcher of the current dockerd.
+	stopWatch func()
 }
 
 // Plugin implements the containerd NRI lifecycle callbacks and manages one
@@ -94,6 +100,9 @@ type Plugin struct {
 	keyBySandbox map[string]string
 	tearingDown  map[string]chan struct{}
 	creating     map[string]chan struct{}
+	// activeEntries is the sparse index of Pods with a running, starting, or
+	// stopping dockerd; maintenance never iterates dormant (idle) sandboxes.
+	activeEntries map[*podEntry]struct{}
 
 	lxcfsCacheMu    sync.Mutex
 	lxcfsCachedAt   time.Time
@@ -114,6 +123,9 @@ func (p *Plugin) initMapsLocked() {
 	}
 	if p.creating == nil {
 		p.creating = map[string]chan struct{}{}
+	}
+	if p.activeEntries == nil {
+		p.activeEntries = map[*podEntry]struct{}{}
 	}
 }
 
@@ -286,7 +298,7 @@ func defaultHasRunningContainers(daemonSock string) (bool, error) {
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
-	resp, err := client.Get("http://docker/containers/json?all=0")
+	resp, err := client.Get("http://docker/containers/json?limit=1")
 	if err != nil {
 		return false, err
 	}
@@ -394,11 +406,15 @@ func (p *Plugin) parseContainerConfigForAdmission(pod *api.PodSandbox, ctr *api.
 	if cfg == nil {
 		return nil, nil
 	}
-	if cfg.SocketUID == nil && cfg.SocketGID == nil {
-		if u := ctr.GetUser(); u != nil && (u.GetUid() > 0 || u.GetGid() > 0) {
+	// C3: socket-uid and socket-gid fall back independently to the container's
+	// non-root CRI user so a non-root workload can always reach its socket.
+	if u := ctr.GetUser(); u != nil {
+		if cfg.SocketUID == nil && u.GetUid() > 0 {
 			uid := int(u.GetUid())
-			gid := int(u.GetGid())
 			cfg.SocketUID = &uid
+		}
+		if cfg.SocketGID == nil && u.GetGid() > 0 {
+			gid := int(u.GetGid())
 			cfg.SocketGID = &gid
 		}
 	}
@@ -630,6 +646,8 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 		p.writePodStatusFiles(entry)
 
 		if entry.started {
+			p.setActive(entry, true)
+			p.watchDockerd(entry, st.DockerdPID, st.DockerdStartTicks)
 			if p.workloadAlive(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks) {
 				_ = StagePodShm(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks, st.Policy.PrivateDir)
 			}
@@ -881,10 +899,11 @@ func (p *Plugin) CreateContainer(
 		}
 		entry = &podEntry{
 			state: PodState{
-				Policy:      basePol,
-				DaemonSock:  daemonSock,
-				GuestSock:   guestSock,
-				Attachments: map[string]ContainerAttachmentState{ctr.GetName(): attState},
+				NeverSpawned: true,
+				Policy:       basePol,
+				DaemonSock:   daemonSock,
+				GuestSock:    guestSock,
+				Attachments:  map[string]ContainerAttachmentState{ctr.GetName(): attState},
 			},
 			attachments: map[string]*containerAttachment{},
 			idleStopped: cfg.LazyStart,
@@ -1614,10 +1633,11 @@ func (p *Plugin) ensureDaemonStarted(pod *api.PodSandbox, ctr *api.Container, cf
 		}
 		newEntry := &podEntry{
 			state: PodState{
-				Policy:      pol,
-				DaemonSock:  daemonSock,
-				GuestSock:   guestSock,
-				Attachments: map[string]ContainerAttachmentState{ctr.GetName(): attState},
+				NeverSpawned: true,
+				Policy:       pol,
+				DaemonSock:   daemonSock,
+				GuestSock:    guestSock,
+				Attachments:  map[string]ContainerAttachmentState{ctr.GetName(): attState},
 			},
 			attachments: map[string]*containerAttachment{},
 		}
@@ -1898,6 +1918,7 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 }
 
 func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
+	p.setActive(entry, true)
 	defer func() {
 		entry.mu.Lock()
 		entry.spawning = false
@@ -1970,6 +1991,7 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 	entry.mu.Lock()
 	entry.state.DockerdPID = dockerdPID
 	entry.state.DockerdStartTicks = dockerdTicks
+	entry.state.NeverSpawned = false
 	entry.state.Epoch++
 	entry.spawning = false
 	entry.started = true
@@ -1983,6 +2005,7 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 	}
 	entry.mu.Unlock()
 
+	p.watchDockerd(entry, dockerdPID, dockerdTicks)
 	p.writePodStatusFiles(entry)
 	p.logf("Spawned per-Pod dockerd pod=%s/%s key=%s trigger=%s workloadPid=%d dockerdPid=%d podCgroup=%s gpus=%d extraDevs=%d persistent=%t",
 		pol.PodNamespace, pol.PodName, pol.PodKey, trigger, pol.WorkloadPID, dockerdPID, pol.PodCgroup, countPrimaryGPUs(pol.GPUDevices), len(pol.AllowedDevices), pol.PersistentData)
@@ -2123,8 +2146,12 @@ func (p *Plugin) RunMaintenanceLoop(ctx context.Context) {
 // restarts, and idle auto-stop across all tracked Pods.
 func (p *Plugin) RunMaintenanceOnce(now time.Time) {
 	p.mu.Lock()
-	entries := make([]*podEntry, 0, len(p.podsByKey))
-	for _, e := range p.podsByKey {
+	if len(p.activeEntries) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	entries := make([]*podEntry, 0, len(p.activeEntries))
+	for e := range p.activeEntries {
 		entries = append(entries, e)
 	}
 	p.mu.Unlock()
@@ -2135,7 +2162,28 @@ func (p *Plugin) RunMaintenanceOnce(now time.Time) {
 
 	for _, entry := range entries {
 		p.maintainOnePod(entry, now, rc, watchdogWindow, maxRestarts)
+		entry.mu.Lock()
+		dormant := !entry.started && !entry.spawning && !entry.stopping
+		entry.mu.Unlock()
+		if dormant {
+			p.setActive(entry, false)
+		}
 	}
+}
+
+// setActive adds or removes entry from the sparse maintenance index.
+func (p *Plugin) setActive(entry *podEntry, active bool) {
+	if entry == nil {
+		return
+	}
+	p.mu.Lock()
+	p.initMapsLocked()
+	if active {
+		p.activeEntries[entry] = struct{}{}
+	} else {
+		delete(p.activeEntries, entry)
+	}
+	p.mu.Unlock()
 }
 
 func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfig, watchdogWindow time.Duration, maxRestarts int) {
@@ -2452,6 +2500,7 @@ func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
 		}
 	}
 	delete(p.podsByKey, podKey)
+	delete(p.activeEntries, entry)
 	doneCh := make(chan struct{})
 	p.tearingDown[podKey] = doneCh
 	p.mu.Unlock()
@@ -2464,7 +2513,12 @@ func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
 		}
 	}
 	st := entry.state
+	stopWatch := entry.stopWatch
+	entry.stopWatch = nil
 	entry.mu.Unlock()
+	if stopWatch != nil {
+		stopWatch()
+	}
 
 	for _, px := range proxies {
 		px.CloseListener()
@@ -2521,7 +2575,10 @@ func (p *Plugin) teardownByState(st PodState) {
 		p.terminateProcess(st.DockerdPID, 8*time.Second)
 	}
 	CleanupPodCgroups(p.cgroupRoot(), st.Policy.PodCgroup)
-	PurgeContainerdNamespace(p.containerdSock(), ContainerdNamespace(podKey))
+	if !st.NeverSpawned {
+		// A dormant sandbox that never ran dockerd owns no containerd state.
+		PurgeContainerdNamespace(p.containerdSock(), ContainerdNamespace(podKey))
+	}
 
 	podRuntimeDir := filepath.Join(p.runtimeRoot(), podKey)
 	UnmountSubtree(podRuntimeDir)
@@ -2741,7 +2798,7 @@ func (p *Plugin) processIdentity(pid int, ctr *api.Container) (ticks uint64, uid
 			return ticks, u, g
 		}
 	}
-	if ctr != nil && ctr.GetLinux() != nil {
+	if ctr != nil {
 		if u := ctr.GetUser(); u != nil {
 			return ticks, u.GetUid(), u.GetGid()
 		}
@@ -2796,6 +2853,7 @@ func applyProxyPolicyUpdates(updates []proxyPolicyUpdate) {
 func (p *Plugin) newAttachmentProxy(entry *podEntry, podPol Policy, att ContainerAttachmentState, daemonSock string) *PodProxy {
 	proxy := p.newConfiguredProxy(attachmentPolicy(podPol, att), att.GuestSock, daemonSock)
 	proxy.BindsSubdir = att.BindsSubdir
+	proxy.ShareCreateSlots(&entry.createSlots)
 	proxy.OnDemandSpawn = p.makeOnDemandSpawnFn(entry)
 	return proxy
 }
@@ -2865,4 +2923,26 @@ func (p *Plugin) discoverPodDevices(entry *podEntry, pol Policy, allowed []strin
 		}
 	}
 	return gpus, mounts, devs
+}
+
+// watchDockerd arms an event-driven exit watcher on dockerd so crashes are
+// handled immediately instead of on the next maintenance tick.
+func (p *Plugin) watchDockerd(entry *podEntry, pid int, ticks uint64) {
+	if pid <= 1 || p.ProcessAliveFn != nil {
+		return
+	}
+	stop, err := WatchProcessExit(pid, ticks, func() {
+		rc := p.runtimeConfig()
+		p.maintainOnePod(entry, time.Now(), rc, rc.EffectiveWatchdogWindow(), rc.EffectiveWatchdogMaxRestarts())
+	})
+	if err != nil {
+		return
+	}
+	entry.mu.Lock()
+	prev := entry.stopWatch
+	entry.stopWatch = stop
+	entry.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
 }
