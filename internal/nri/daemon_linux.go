@@ -20,7 +20,6 @@ package nri
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,8 +137,8 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	_ = os.RemoveAll(userCertsStage)
 	hasUserCertsStage := false
 	var pendingHostCertDir string
-	if policy.DaemonTemplate != nil && strings.TrimSpace(policy.DaemonTemplate.RegistryCertsDir) != "" {
-		dir := strings.TrimSpace(policy.DaemonTemplate.RegistryCertsDir)
+	if policy.Daemon != nil && strings.TrimSpace(policy.Daemon.RegistryCertsDir) != "" {
+		dir := strings.TrimSpace(policy.Daemon.RegistryCertsDir)
 		if dir == "/proc/1/root" || strings.HasPrefix(dir, "/proc/1/root/") {
 			trimmed := strings.TrimPrefix(dir, "/proc/1/root")
 			if trimmed == "" {
@@ -632,133 +631,6 @@ func CleanupPodCgroups(cgroupRoot, podCgroup string) {
 	}
 }
 
-// PurgeContainerdNamespace removes all tasks, containers, leases, images,
-// snapshots, content references, and the namespace itself (including BuildKit's
-// <ns>_history and <ns>-p plugin namespaces) via static ctr.
-func PurgeContainerdNamespace(hostOptDir, containerdSock, ns string) {
-	ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
-	if _, err := os.Stat(ctrBin); err != nil || ns == "" {
-		return
-	}
-	targets := []string{ns, ns + "-p", ns + "_history"}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	out, err := exec.CommandContext(ctx, ctrBin, "--address", containerdSock, "namespaces", "ls", "-q").Output()
-	cancel()
-	if err == nil {
-		for cand := range strings.SplitSeq(string(out), "\n") {
-			cand = strings.TrimSpace(cand)
-			if matchesPodContainerdNamespace(cand, ns) {
-				if !slices.Contains(targets, cand) {
-					targets = append(targets, cand)
-				}
-			}
-		}
-	}
-	for _, targetNS := range targets {
-		purgeOneNamespace(ctrBin, containerdSock, targetNS)
-	}
-}
-
-// SweepOrphanContainerdNamespaces purges any `docker-nri-*` containerd namespaces
-// whose PodKey is not in liveKeys (e.g. leftover <ns>_history or crash orphans).
-func SweepOrphanContainerdNamespaces(hostOptDir, containerdSock string, liveKeys map[string]struct{}) {
-	_ = SweepOrphanContainerdNamespacesCount(hostOptDir, containerdSock, liveKeys)
-}
-
-// SweepOrphanContainerdNamespacesCount purges orphaned `docker-nri-*` containerd
-// namespaces and returns the number of orphaned namespaces cleaned up.
-func SweepOrphanContainerdNamespacesCount(hostOptDir, containerdSock string, liveKeys map[string]struct{}) int {
-	ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
-	if _, err := os.Stat(ctrBin); err != nil {
-		return 0
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	out, err := exec.CommandContext(ctx, ctrBin, "--address", containerdSock, "namespaces", "ls", "-q").Output()
-	cancel()
-	if err != nil {
-		return 0
-	}
-	cleaned := 0
-	for ns := range strings.SplitSeq(string(out), "\n") {
-		ns = strings.TrimSpace(ns)
-		if !strings.HasPrefix(ns, "docker-nri-") {
-			continue
-		}
-		isLive := false
-		for key := range liveKeys {
-			base := ContainerdNamespace(key)
-			if matchesPodContainerdNamespace(ns, base) {
-				isLive = true
-				break
-			}
-		}
-		if !isLive {
-			purgeOneNamespace(ctrBin, containerdSock, ns)
-			cleaned++
-		}
-	}
-	return cleaned
-}
-
-func purgeOneNamespace(ctrBin, sock, ns string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	runCtr := func(args ...string) string {
-		full := append([]string{"--address", sock, "-n", ns}, args...)
-		out, _ := exec.CommandContext(ctx, ctrBin, full...).Output()
-		return string(out)
-	}
-
-	for id := range strings.SplitSeq(strings.TrimSpace(runCtr("tasks", "ls", "-q")), "\n") {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		_ = exec.CommandContext(ctx, ctrBin, "--address", sock, "-n", ns, "tasks", "kill", "-a", "-s", "SIGKILL", id).Run()
-		_ = exec.CommandContext(ctx, ctrBin, "--address", sock, "-n", ns, "tasks", "rm", "-f", id).Run()
-	}
-	for id := range strings.SplitSeq(strings.TrimSpace(runCtr("containers", "ls", "-q")), "\n") {
-		if id = strings.TrimSpace(id); id != "" {
-			_ = exec.CommandContext(ctx, ctrBin, "--address", sock, "-n", ns, "containers", "rm", id).Run()
-		}
-	}
-	for id := range strings.SplitSeq(strings.TrimSpace(runCtr("leases", "ls", "-q")), "\n") {
-		if id = strings.TrimSpace(id); id != "" {
-			_ = exec.CommandContext(ctx, ctrBin, "--address", sock, "-n", ns, "leases", "rm", id).Run()
-		}
-	}
-	if imgs := strings.Fields(runCtr("images", "ls", "-q")); len(imgs) > 0 {
-		args := append([]string{"--address", sock, "-n", ns, "images", "rm", "--sync"}, imgs...)
-		_ = exec.CommandContext(ctx, ctrBin, args...).Run()
-	}
-	// Clean remaining snapshots (loop up to 8 passes from children to parents).
-	for range 8 {
-		lines := strings.Split(strings.TrimSpace(runCtr("snapshots", "ls")), "\n")
-		removed := 0
-		for _, line := range lines {
-			fields := strings.Fields(line)
-			if len(fields) == 0 || fields[0] == "KEY" {
-				continue
-			}
-			if exec.CommandContext(ctx, ctrBin, "--address", sock, "-n", ns, "snapshots", "rm", fields[0]).Run() == nil {
-				removed++
-			}
-		}
-		if removed == 0 {
-			break
-		}
-	}
-	if blobs := strings.Fields(runCtr("content", "ls", "-q")); len(blobs) > 0 {
-		for start := 0; start < len(blobs); start += 64 {
-			end := min(start+64, len(blobs))
-			args := append([]string{"--address", sock, "-n", ns, "content", "rm"}, blobs[start:end]...)
-			_ = exec.CommandContext(ctx, ctrBin, args...).Run()
-		}
-	}
-	_ = exec.CommandContext(ctx, ctrBin, "--address", sock, "namespaces", "rm", ns).Run()
-}
-
 // StatfsVolumeBytes returns O(1) filesystem block usage (used, limit, avail)
 // for a persistent block volume mounted at dataDir.
 func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
@@ -775,91 +647,4 @@ func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
 	avail := int64(stfs.Bavail) * bsize
 	used := max(limit-free, 0)
 	return used, limit, avail, true
-}
-
-// MeasurePodStorageBytes computes the combined allocated disk usage (deduplicating
-// hardlinks and sparse holes via st.Blocks) of dataDir plus writable/unpacked
-// snapshots in containerd namespace docker-nri-<podKey>.
-func MeasurePodStorageBytes(hostOptDir, containerdSock, podKey, dataDir string) int64 {
-	total := measureDirDiskBytes(dataDir)
-
-	if hostOptDir != "" && containerdSock != "" && podKey != "" {
-		ctrBin := filepath.Join(hostOptDir, "bin", "ctr")
-		if _, err := os.Stat(ctrBin); err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			out, err := exec.CommandContext(ctx, ctrBin,
-				"--address", containerdSock,
-				"-n", ContainerdNamespace(podKey),
-				"snapshots", "usage",
-			).Output()
-			if err == nil {
-				for line := range strings.SplitSeq(string(out), "\n") {
-					fields := strings.Fields(line)
-					if len(fields) < 2 || fields[0] == "KEY" {
-						continue
-					}
-					if b, pErr := parseCtrUsageField(fields[1], fields); pErr == nil {
-						total += b
-					}
-				}
-			}
-		}
-	}
-	return total
-}
-
-func parseCtrUsageField(sizeTok string, fields []string) (int64, error) {
-	// ctr snapshots usage prints human-readable sizes such as "12.4MiB" or "4.0KiB" or "0B".
-	raw := sizeTok
-	if len(fields) >= 3 && isNumericToken(fields[1]) && isUnitToken(fields[2]) {
-		raw = fields[1] + fields[2]
-	}
-	raw = strings.TrimSuffix(raw, "B")
-	raw = strings.TrimSpace(raw)
-	if raw == "0" || raw == "" {
-		return 0, nil
-	}
-	units := []struct {
-		suf  string
-		mult float64
-	}{
-		{"Ti", float64(int64(1) << 40)},
-		{"Gi", float64(int64(1) << 30)},
-		{"Mi", float64(int64(1) << 20)},
-		{"Ki", float64(int64(1) << 10)},
-		{"k", 1000},
-		{"K", 1000},
-		{"M", 1e6},
-		{"G", 1e9},
-		{"T", 1e12},
-	}
-	mult := 1.0
-	numStr := raw
-	for _, u := range units {
-		if strings.HasSuffix(raw, u.suf) {
-			mult = u.mult
-			numStr = strings.TrimSpace(strings.TrimSuffix(raw, u.suf))
-			break
-		}
-	}
-	v, err := strconv.ParseFloat(numStr, 64)
-	if err != nil || v < 0 {
-		return 0, errors.New("unparseable size")
-	}
-	return int64(v * mult), nil
-}
-
-func isNumericToken(s string) bool {
-	_, err := strconv.ParseFloat(s, 64)
-	return err == nil
-}
-
-func isUnitToken(s string) bool {
-	switch s {
-	case "B", "KiB", "MiB", "GiB", "TiB", "kB", "MB", "GB", "TB":
-		return true
-	default:
-		return false
-	}
 }

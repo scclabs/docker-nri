@@ -193,8 +193,9 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 	var currentUsage int64 = 10 << 20
 
 	proxy := NewPodProxy(pol, guestSock, daemonSock)
-	proxy.StageBindFn = func(_ int, mountPath, bindsDir, rawSrc string) (string, string, bool, error) {
-		cleaned, vErr := ValidateBindSourcePath(mountPath, rawSrc)
+	proxy.StageBindFn = func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
+		cleaned, vErr := ValidateBindSourcePath(rawSrc, req.Forbidden)
 		if vErr != nil {
 			return "", "", false, vErr
 		}
@@ -357,7 +358,8 @@ func TestPodProxySecurityRewritesQuotaAndBindRefcounts(t *testing.T) {
 	// 5. Exceed storage quota and verify 507 Insufficient Storage.
 	currentUsage = 150 << 20
 	mu.Unlock()
-	proxy.invalidateUsageCache()
+	// Quota checks never block on measurement: a refresh populates the cache.
+	proxy.RefreshQuotaSync()
 
 	quotaResp, err := client.Post("http://docker/v1.47/images/create?fromImage=alpine", "application/json", nil)
 	if err != nil {
@@ -550,7 +552,8 @@ func TestPersistentDataMountStripsVolumeAndPreservesDataAcrossStop(t *testing.T)
 		BindsDir:       filepath.Join(shortDir, "run", wantKey, "private", "binds"),
 		DataDir:        boundDst,
 	}, filepath.Join(shortDir, "g2.sock"), filepath.Join(shortDir, "d2.sock"))
-	proxy2.StageBindFn = func(_ int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+	proxy2.StageBindFn = func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
 		restaged = append(restaged, rawSrc)
 		k := CanonicalBindKey(rawSrc)
 		return k, filepath.Join(bindsDir, k), true, nil
@@ -1028,7 +1031,7 @@ func TestMeasurePodStorageBytesDeduplicatesHardlinksAndSparseFiles(t *testing.T)
 	if err := os.WriteFile(realFile, payload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	singleBytes := MeasurePodStorageBytes("", "", "pod-x", dataDir)
+	singleBytes := MeasurePodStorageBytes("", "pod-x", dataDir)
 	if singleBytes <= 0 {
 		t.Fatalf("expected positive allocated bytes, got %d", singleBytes)
 	}
@@ -1036,7 +1039,7 @@ func TestMeasurePodStorageBytesDeduplicatesHardlinksAndSparseFiles(t *testing.T)
 	if err := os.Link(realFile, filepath.Join(dataDir, "layer-hardlink.bin")); err != nil {
 		t.Fatal(err)
 	}
-	afterHardlink := MeasurePodStorageBytes("", "", "pod-x", dataDir)
+	afterHardlink := MeasurePodStorageBytes("", "pod-x", dataDir)
 	if afterHardlink != singleBytes {
 		t.Fatalf("hardlink double-counted: got %d, want %d", afterHardlink, singleBytes)
 	}
@@ -1050,7 +1053,7 @@ func TestMeasurePodStorageBytesDeduplicatesHardlinksAndSparseFiles(t *testing.T)
 		t.Fatal(err)
 	}
 	_ = sparseFile.Close()
-	afterSparse := MeasurePodStorageBytes("", "", "pod-x", dataDir)
+	afterSparse := MeasurePodStorageBytes("", "pod-x", dataDir)
 	if afterSparse >= 50<<20 {
 		t.Fatalf("sparse file apparent size counted instead of allocated blocks: got %d", afterSparse)
 	}
@@ -1185,8 +1188,9 @@ func TestSecurityAdversarialCaseBypassDuplicateKeysAndSysctls(t *testing.T) {
 		BindsDir:         filepath.Join(shortDir, "priv", "binds"),
 	}
 	proxy := NewPodProxy(pol, guestSock, daemonSock)
-	proxy.StageBindFn = func(_ int, mountPath, bindsDir, rawSrc string) (string, string, bool, error) {
-		cleaned, vErr := ValidateBindSourcePath(mountPath, rawSrc)
+	proxy.StageBindFn = func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
+		cleaned, vErr := ValidateBindSourcePath(rawSrc, req.Forbidden)
 		if vErr != nil {
 			return "", "", false, vErr
 		}

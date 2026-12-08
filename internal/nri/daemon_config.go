@@ -87,30 +87,11 @@ type DaemonConfig struct {
 	Builder                    *DaemonBuilderConfig     `json:"builder,omitempty"`
 }
 
-// DaemonTemplatePolicy stores cluster-wide daemon.json defaults persisted inside Policy.
-type DaemonTemplatePolicy struct {
-	BIP                    string              `json:"bip,omitempty"`
-	DefaultAddressPools    []DaemonAddressPool `json:"defaultAddressPools,omitempty"`
-	IPv6                   bool                `json:"ipv6,omitempty"`
-	FixedCIDRV6            string              `json:"fixedCidrV6,omitempty"`
-	DNS                    []string            `json:"dns,omitempty"`
-	DNSSearch              []string            `json:"dnsSearch,omitempty"`
-	DefaultShmSize         string              `json:"defaultShmSize,omitempty"`
-	RegistryMirrors        []string            `json:"registryMirrors,omitempty"`
-	InsecureRegistries     []string            `json:"insecureRegistries,omitempty"`
-	RegistryCertsDir       string              `json:"registryCertsDir,omitempty"`
-	HTTPProxy              string              `json:"httpProxy,omitempty"`
-	HTTPSProxy             string              `json:"httpsProxy,omitempty"`
-	NoProxy                string              `json:"noProxy,omitempty"`
-	InheritPodProxy        *bool               `json:"inheritPodProxy,omitempty"`
-	LogMaxSize             string              `json:"logMaxSize,omitempty"`
-	LogMaxFile             string              `json:"logMaxFile,omitempty"`
-	ShutdownTimeout        int                 `json:"shutdownTimeout,omitempty"`
-	MaxConcurrentDownloads int                 `json:"maxConcurrentDownloads,omitempty"`
-	MaxConcurrentUploads   int                 `json:"maxConcurrentUploads,omitempty"`
-	BuildKitGCEnabled      *bool               `json:"buildkitGCEnabled,omitempty"`
-	BuildKitGCKeepStorage  string              `json:"buildkitGCKeepStorage,omitempty"`
-}
+// Default per-dockerd layer transfer concurrency (overridable via config.json).
+const (
+	DefaultMaxConcurrentDownloads = 3
+	DefaultMaxConcurrentUploads   = 2
+)
 
 // BuildDockerDaemonConfig constructs a complete per-Pod dockerd daemon.json
 // configuration by merging cluster template settings in pol with discovered
@@ -121,7 +102,7 @@ func BuildDockerDaemonConfig(
 	mtu int,
 	discoveredMirrors, discoveredInsecure []string,
 ) DaemonConfig {
-	tmpl := pol.DaemonTemplate
+	tmpl := pol.Daemon
 
 	bip := "198.18.0.1/24"
 	if tmpl != nil && strings.TrimSpace(tmpl.BIP) != "" {
@@ -211,19 +192,18 @@ func BuildDockerDaemonConfig(
 			cfg.MaxConcurrentUploads = tmpl.MaxConcurrentUploads
 		}
 	}
-
-	gcEnabled := true
-	if tmpl != nil && tmpl.BuildKitGCEnabled != nil {
-		gcEnabled = *tmpl.BuildKitGCEnabled
+	// Bound per-tenant pull/push fan-out so one Pod cannot saturate node disk/network.
+	if cfg.MaxConcurrentDownloads <= 0 {
+		cfg.MaxConcurrentDownloads = DefaultMaxConcurrentDownloads
 	}
-	if gcEnabled {
+	if cfg.MaxConcurrentUploads <= 0 {
+		cfg.MaxConcurrentUploads = DefaultMaxConcurrentUploads
+	}
+
+	if !pol.BuildKitGCDisabled {
 		keepBytes := pol.BuildKitGCKeepBytes
 		if keepBytes <= 0 {
-			var keepStr string
-			if tmpl != nil {
-				keepStr = tmpl.BuildKitGCKeepStorage
-			}
-			keepBytes = ComputeBuildKitGCKeepBytes(keepStr, pol.StorageLimitBytes, pol.PersistentData)
+			keepBytes = ComputeBuildKitGCKeepBytes("", pol.StorageLimitBytes, pol.PersistentData)
 		}
 		cfg.Builder = &DaemonBuilderConfig{
 			GC: &DaemonBuilderGC{

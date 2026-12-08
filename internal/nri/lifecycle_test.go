@@ -387,6 +387,7 @@ func TestLifecycleIdleAutoStopAndTransparentReWake(t *testing.T) {
 	metrics := NewMetrics("0.3.0")
 	var auditBuf syncBuffer
 	p := &Plugin{
+		Config:         eagerTestRuntimeConfig(),
 		HostOptDir:     filepath.Join(dir, "opt"),
 		RuntimeRoot:    filepath.Join(dir, "run"),
 		DataRoot:       filepath.Join(dir, "data"),
@@ -520,6 +521,7 @@ func TestLifecycleWatchdogRestartsAndThrottlesAtMaxRestarts(t *testing.T) {
 
 	rc := DefaultRuntimeConfig()
 	rc.Lifecycle.WatchdogMaxRestarts = 2
+	rc.Lifecycle.DefaultLazyStart = false
 	rc.Lifecycle.WatchdogWindow = "5m"
 
 	tracker := newDaemonServerTracker(t)
@@ -655,6 +657,7 @@ func TestLifecycleMultiContainerSamePodSharingAndRecovery(t *testing.T) {
 
 	metrics := NewMetrics("0.3.0")
 	p := &Plugin{
+		Config:         eagerTestRuntimeConfig(),
 		HostOptDir:     filepath.Join(dir, "opt"),
 		RuntimeRoot:    filepath.Join(dir, "run"),
 		DataRoot:       filepath.Join(dir, "data"),
@@ -744,11 +747,14 @@ func TestLifecycleMultiContainerSamePodSharingAndRecovery(t *testing.T) {
 	if spawnCount.Load() != 1 {
 		t.Fatalf("expected 1 shared dockerd spawn, got %d", spawnCount.Load())
 	}
-	if getAttachmentProxy(entry, "devbox").BindKeyPrefix != "" ||
-		getAttachmentProxy(entry, "sidecar").BindKeyPrefix != "sidecar\x00" {
-		t.Fatalf("unexpected BindKeyPrefixes: devbox=%q sidecar=%q",
-			getAttachmentProxy(entry, "devbox").BindKeyPrefix,
-			getAttachmentProxy(entry, "sidecar").BindKeyPrefix)
+	if getAttachmentProxy(entry, "devbox").BindsSubdir != "devbox" ||
+		getAttachmentProxy(entry, "sidecar").BindsSubdir != "sidecar" {
+		t.Fatalf("unexpected BindsSubdirs: devbox=%q sidecar=%q",
+			getAttachmentProxy(entry, "devbox").BindsSubdir,
+			getAttachmentProxy(entry, "sidecar").BindsSubdir)
+	}
+	if bd := getAttachmentProxy(entry, "sidecar").PolicySnapshot().BindsDir; filepath.Base(bd) != "sidecar" {
+		t.Fatalf("sidecar BindsDir = %q, want per-attachment subdir", bd)
 	}
 
 	// Both guest sockets reach the shared daemon.
@@ -1241,7 +1247,7 @@ func TestLifecycleMaintenanceLogRotationOrphanCleanupAndMetricsSnapshot(t *testi
 	px2 := getAttachmentProxy(entry, "c2")
 	px1.mu.Lock()
 	px1.stagedPaths["k1"] = "/tmp/s1"
-	px1.usageBytes = 12345
+	px1.usageBytes.Store(12345)
 	px1.mu.Unlock()
 	px2.mu.Lock()
 	px2.stagedPaths["c2\x00k1"] = "/tmp/s2"
@@ -1299,6 +1305,7 @@ func TestLifecycleActiveRequestsPreventsIdleAutoStop(t *testing.T) {
 	t.Cleanup(closeRelease)
 
 	p := &Plugin{
+		Config:         eagerTestRuntimeConfig(),
 		HostOptDir:     filepath.Join(dir, "opt"),
 		RuntimeRoot:    filepath.Join(dir, "run"),
 		DataRoot:       filepath.Join(dir, "data"),
@@ -1449,6 +1456,7 @@ func TestLifecycleWatchdogEnforcedOnClientWakeRetry(t *testing.T) {
 
 	rc := DefaultRuntimeConfig()
 	rc.Lifecycle.WatchdogMaxRestarts = 1
+	rc.Lifecycle.DefaultLazyStart = false
 	rc.Lifecycle.WatchdogWindow = "5m"
 
 	tracker := newDaemonServerTracker(t)
@@ -1645,13 +1653,9 @@ func TestLifecycleStopContainerDiskFallbackAndConcurrentCreate(t *testing.T) {
 		t.Fatalf("StopContainer(disk fallback) error = %v", err)
 	}
 
-	rawState, err := os.ReadFile(filepath.Join(dir, "run", "uid-conc-1", "private", "state.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var st PodState
-	if err := json.Unmarshal(rawState, &st); err != nil {
-		t.Fatal(err)
+	st, ok := readPodState(filepath.Join(dir, "run", "uid-conc-1", "private"))
+	if !ok {
+		t.Fatal("readPodState() failed")
 	}
 	if len(st.Attachments) != 1 || st.Policy.ContainerName != secondaryCtr.GetName() ||
 		st.Policy.WorkloadPID != int(secondaryCtr.GetPid()) {
@@ -1659,7 +1663,7 @@ func TestLifecycleStopContainerDiskFallbackAndConcurrentCreate(t *testing.T) {
 			secondaryCtr.GetName(), st)
 	}
 
-	// Recover via Synchronize: promoted secondary container must retain its BindKeyPrefix.
+	// Recover via Synchronize: promoted secondary container must retain its BindsSubdir.
 	if _, err := p2.Synchronize(context.Background(), []*api.PodSandbox{pod}, []*api.Container{secondaryCtr}); err != nil {
 		t.Fatalf("Synchronize() error = %v", err)
 	}
@@ -1670,8 +1674,16 @@ func TestLifecycleStopContainerDiskFallbackAndConcurrentCreate(t *testing.T) {
 		t.Fatal("recoverFromDisk did not restore remaining attachment")
 	}
 	recProxy := getAttachmentProxy(recEntry, secondaryCtr.GetName())
-	if recProxy == nil || recProxy.BindKeyPrefix != secondaryCtr.GetName()+"\x00" {
-		t.Fatalf("recovered promoted secondary BindKeyPrefix = %v, want %q",
-			recProxy, secondaryCtr.GetName()+"\x00")
+	if recProxy == nil || recProxy.BindsSubdir != sanitizeContainerDirToken(secondaryCtr.GetName()) {
+		t.Fatalf("recovered promoted secondary BindsSubdir = %v, want %q",
+			recProxy, sanitizeContainerDirToken(secondaryCtr.GetName()))
 	}
+}
+
+// eagerTestRuntimeConfig returns defaults with eager (non-lazy) dockerd start
+// for lifecycle tests that exercise the spawn path directly.
+func eagerTestRuntimeConfig() *RuntimeConfig {
+	rc := DefaultRuntimeConfig()
+	rc.Lifecycle.DefaultLazyStart = false
+	return rc
 }

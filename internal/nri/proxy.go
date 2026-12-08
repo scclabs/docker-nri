@@ -79,7 +79,7 @@ var BaselineAllowedCapNames = []string{
 }
 
 // StageBindFunc stages a container-relative bind source path onto the host.
-type StageBindFunc func(workloadPID int, containerMountPath, bindsDir, rawSrc string) (bindKey, stagedHostPath string, newlyMounted bool, err error)
+type StageBindFunc func(req BindStageRequest) (bindKey, stagedHostPath string, newlyMounted bool, err error)
 
 // PodProxy serves the guest docker.sock for a single workload Pod, holding early
 // connections until per-Pod dockerd is ready, enforcing storage quotas and API
@@ -97,6 +97,7 @@ type PodProxy struct {
 	daemonClient  *http.Client
 	readyMu       sync.Mutex
 	ready         bool
+	readyEpoch    uint64 // incremented by ResetReady; guards stale MarkReady (B1)
 	readyCh       chan struct{}
 	closedCh      chan struct{}
 	closeCtx      context.Context
@@ -111,16 +112,19 @@ type PodProxy struct {
 	Metrics       *Metrics
 	Audit         *AuditLogger
 	OnDemandSpawn func() error
-	BindKeyPrefix string
+	// BindsSubdir is this attachment's directory beneath <privateDir>/binds
+	// ("" for legacy attachments recovered from the shared v0.3 layout).
+	BindsSubdir string
 
 	lastActivity   atomic.Int64
 	activeRequests atomic.Int64
 
-	// Cached storage usage (non-blocking async refresh after initial sample).
-	usageKnown      bool
-	usageRefreshing bool
-	usageCachedAt   time.Time
-	usageBytes      int64
+	// Cached storage usage: lock-free reads on the request hot path; unknown
+	// usage is treated as 0 while an asynchronous refresh is in flight.
+	usageKnown      atomic.Bool
+	usageRefreshing atomic.Bool
+	usageCachedAt   atomic.Int64 // UnixNano
+	usageBytes      atomic.Int64
 
 	// Coalesced staged-bind reconciliation state.
 	reconcileRunning bool
@@ -246,6 +250,31 @@ func (p *PodProxy) PolicySnapshot() Policy {
 // MarkReady signals that per-Pod dockerd is listening on daemon.sock.
 func (p *PodProxy) MarkReady() {
 	p.readyMu.Lock()
+	p.markReadyLocked()
+	p.readyMu.Unlock()
+}
+
+// MarkReadyEpoch marks ready only if no ResetReady happened since epoch was
+// captured, so a /_ping answered by a dying dockerd can never mark a newer
+// (still starting) daemon generation ready.
+func (p *PodProxy) MarkReadyEpoch(epoch uint64) bool {
+	p.readyMu.Lock()
+	defer p.readyMu.Unlock()
+	if p.readyEpoch != epoch {
+		return false
+	}
+	p.markReadyLocked()
+	return true
+}
+
+// ReadyEpoch returns the current readiness generation.
+func (p *PodProxy) ReadyEpoch() uint64 {
+	p.readyMu.Lock()
+	defer p.readyMu.Unlock()
+	return p.readyEpoch
+}
+
+func (p *PodProxy) markReadyLocked() {
 	if p.readyCh == nil {
 		p.readyCh = make(chan struct{})
 	}
@@ -253,7 +282,6 @@ func (p *PodProxy) MarkReady() {
 		p.ready = true
 		close(p.readyCh)
 	}
-	p.readyMu.Unlock()
 }
 
 // ResetReady marks per-Pod dockerd as unready with a fresh channel so callers
@@ -270,6 +298,7 @@ func (p *PodProxy) ResetReady() {
 		}
 	}
 	p.ready = false
+	p.readyEpoch++
 	p.readyMu.Unlock()
 }
 
@@ -343,7 +372,7 @@ func (p *PodProxy) StagedBindCount() int {
 // QuotaSnapshot returns the cached storage usage and configured storage limit in bytes.
 func (p *PodProxy) QuotaSnapshot() (used, limit int64) {
 	p.mu.Lock()
-	used = p.usageBytes
+	used = p.usageBytes.Load()
 	limit = p.policy.StorageLimitBytes
 	p.mu.Unlock()
 	return used, limit
@@ -361,6 +390,7 @@ func (p *PodProxy) WaitUntilDaemonReady() {
 	if err != nil {
 		return
 	}
+	epoch := p.ReadyEpoch()
 	for {
 		readyCh := p.currentReadyCh()
 		select {
@@ -373,7 +403,12 @@ func (p *PodProxy) WaitUntilDaemonReady() {
 			if doErr == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
-					p.MarkReady()
+					if !p.MarkReadyEpoch(epoch) {
+						// A reset raced this probe: re-probe the new generation.
+						epoch = p.ReadyEpoch()
+						timer.Reset(backoff)
+						continue
+					}
 					return
 				}
 			}
@@ -874,33 +909,30 @@ func sanitizeContainerUpdate(pol Policy, payload map[string]any) error {
 	return nil
 }
 
+// quotaRefreshInterval bounds staleness of the cached usage sample.
+const quotaRefreshInterval = 2 * time.Second
+
+// checkQuotaExceeded never blocks on measurement: it reads the atomic cache and
+// schedules an asynchronous refresh when the sample is missing or stale.
 func (p *PodProxy) checkQuotaExceeded() (bool, int64, int64) {
 	p.mu.Lock()
-	pol := p.policy
+	limit := p.policy.StorageLimitBytes
 	measureFn := p.MeasureFn
-	known := p.usageKnown
-	cachedAt := p.usageCachedAt
-	cachedBytes := p.usageBytes
 	p.mu.Unlock()
 
-	if pol.StorageLimitBytes <= 0 || measureFn == nil {
-		return false, 0, pol.StorageLimitBytes
+	if limit <= 0 || measureFn == nil {
+		return false, 0, limit
 	}
-	if !known {
-		qs := p.RefreshQuotaSync()
-		return qs.UsedBytes >= pol.StorageLimitBytes, qs.UsedBytes, pol.StorageLimitBytes
-	}
-	if time.Since(cachedAt) > 2*time.Second {
+	used := p.usageBytes.Load()
+	if !p.usageKnown.Load() || time.Now().UnixNano()-p.usageCachedAt.Load() > int64(quotaRefreshInterval) {
 		p.triggerAsyncQuotaRefresh()
 	}
-	return cachedBytes >= pol.StorageLimitBytes, cachedBytes, pol.StorageLimitBytes
+	return used >= limit, used, limit
 }
 
 func (p *PodProxy) invalidateUsageCache() {
-	p.mu.Lock()
-	p.usageKnown = false
-	p.usageCachedAt = time.Time{}
-	p.mu.Unlock()
+	p.usageKnown.Store(false)
+	p.usageCachedAt.Store(0)
 }
 
 // RefreshQuotaSync computes current Pod storage quota metrics synchronously and
@@ -913,38 +945,23 @@ func (p *PodProxy) RefreshQuotaSync() QuotaStatus {
 	p.mu.Unlock()
 
 	qs := computeQuotaStatus(pol, measureFn, statfsFn)
-	now := time.Now()
-	p.mu.Lock()
-	p.usageBytes = qs.UsedBytes
-	p.usageCachedAt = now
-	p.usageKnown = true
-	p.mu.Unlock()
+	p.usageBytes.Store(qs.UsedBytes)
+	p.usageCachedAt.Store(time.Now().UnixNano())
+	p.usageKnown.Store(true)
 
 	writeQuotaFile(pol.GuestDir, qs)
 	return qs
 }
 
-func (p *PodProxy) triggerAsyncQuotaRefresh() {
-	p.mu.Lock()
-	select {
-	case <-p.closedCh:
-		p.mu.Unlock()
-		return
-	default:
-	}
-	if p.usageRefreshing {
-		p.mu.Unlock()
-		return
-	}
-	p.usageRefreshing = true
-	p.mu.Unlock()
+// RefreshQuotaAsync schedules a background quota refresh (coalesced).
+func (p *PodProxy) RefreshQuotaAsync() { p.triggerAsyncQuotaRefresh() }
 
+func (p *PodProxy) triggerAsyncQuotaRefresh() {
+	if p.isClosed() || !p.usageRefreshing.CompareAndSwap(false, true) {
+		return
+	}
 	go func() {
-		defer func() {
-			p.mu.Lock()
-			p.usageRefreshing = false
-			p.mu.Unlock()
-		}()
+		defer p.usageRefreshing.Store(false)
 		p.RefreshQuotaSync()
 	}()
 }
@@ -2652,38 +2669,98 @@ func injectVoidNvidiaEnv(payload map[string]any) {
 	payload["Env"] = filtered
 }
 
-func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string, error) {
-	p.mu.Lock()
-	stageFn := p.StageBindFn
-	prefix := p.BindKeyPrefix
-	p.mu.Unlock()
+// bindStageRequest builds the staging request for rawSrc from pol, forbidding
+// every docker-nri managed container path plus operator-configured prefixes.
+func bindStageRequest(pol Policy, rawSrc, stageName string) BindStageRequest {
+	forbidden := pol.ForbiddenBindPrefixes
+	if pol.MountPath != "" && !slices.Contains(forbidden, pol.MountPath) {
+		forbidden = append(slices.Clip(forbidden), pol.MountPath)
+	}
+	hostForbidden := []string{DefaultHostOptDir, DefaultDataRoot}
+	if pol.PrivateDir != "" {
+		hostForbidden = append(hostForbidden, filepath.Dir(filepath.Dir(pol.PrivateDir)))
+	}
+	return BindStageRequest{
+		WorkloadPID:        pol.WorkloadPID,
+		WorkloadStartTicks: pol.WorkloadStartTicks,
+		BindsDir:           pol.BindsDir,
+		RawSrc:             rawSrc,
+		StageName:          stageName,
+		Forbidden:          forbidden,
+		HostForbidden:      hostForbidden,
+		UID:                pol.ContainerUID,
+		GID:                pol.ContainerGID,
+	}
+}
 
-	rawKey, stagePath, _, err := stageFn(pol.WorkloadPID, pol.MountPath, pol.BindsDir, rawSrc)
+// acquireStagedBind stages rawSrc (or reuses an already staged mount for the
+// same canonical path) and takes a pending reference on it.
+func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string, error) {
+	cleaned, err := ValidateBindSourcePath(rawSrc, bindStageRequest(pol, rawSrc, "").Forbidden)
 	if err != nil {
 		return "", "", fmt.Errorf("docker-nri: %w", err)
 	}
-	key := prefix + rawKey
+	key := CanonicalBindKey(cleaned)
 	p.mu.Lock()
-	p.stagedPaths[key] = stagePath
-	p.pendingCounts[key]++
+	if stagePath, ok := p.stagedPaths[key]; ok {
+		// Cached fast path: the canonical path is already staged for this attachment.
+		p.pendingCounts[key]++
+		p.mu.Unlock()
+		return key, stagePath, nil
+	}
+	stageFn := p.StageBindFn
+	p.mu.Unlock()
+
+	rawKey, stagePath, _, err := stageFn(bindStageRequest(pol, cleaned, ""))
+	if err != nil {
+		return "", "", fmt.Errorf("docker-nri: %w", err)
+	}
+	p.mu.Lock()
+	p.stagedPaths[rawKey] = stagePath
+	p.pendingCounts[rawKey]++
 	if pol.PersistentData && pol.DataDir != "" {
-		p.persistedSources[key] = path.Clean(rawSrc)
-		p.savePersistedBindsLocked(pol.DataDir)
+		if _, had := p.persistedSources[rawKey]; !had {
+			p.persistedSources[rawKey] = cleaned
+			p.savePersistedBindsLocked(pol.DataDir)
+		}
 	}
 	p.mu.Unlock()
-	return key, stagePath, nil
+	return rawKey, stagePath, nil
 }
 
-func matchesBindKeyPrefix(prefix, key string) bool {
-	if prefix == "" {
-		return !strings.Contains(key, "\x00")
+// manifestKey maps an attachment-local stage name to its persisted manifest key
+// (the stage path relative to <privateDir>/binds).
+func (p *PodProxy) manifestKey(stageName string) string {
+	if p.BindsSubdir == "" {
+		return stageName
 	}
-	return strings.HasPrefix(key, prefix)
+	return p.BindsSubdir + "/" + stageName
+}
+
+// ownedManifestStageName reports whether manifest key k belongs to this
+// attachment and returns its stage name. Legacy v0.3 keys ("N\x00key") are
+// adopted by legacy attachments that use the shared binds directory.
+func (p *PodProxy) ownedManifestStageName(k string) (string, bool) {
+	if i := strings.IndexByte(k, 0); i >= 0 {
+		if p.BindsSubdir != "" {
+			return "", false
+		}
+		k = k[i+1:]
+	}
+	dir, name := "", k
+	if i := strings.LastIndexByte(k, '/'); i >= 0 {
+		dir, name = k[:i], k[i+1:]
+	}
+	if dir != p.BindsSubdir || name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 // RestagePersistedBinds reads <DataDir>/.docker-nri-binds.json and re-stages
-// every recorded container bind path against the new Pod's WorkloadPID before
-// dockerd starts so stopped or restart=unless-stopped containers resume cleanly.
+// every recorded container bind path owned by this attachment at its recorded
+// location before dockerd starts so stopped or restart=unless-stopped
+// containers resume cleanly with unchanged host paths.
 func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 	if !pol.PersistentData || pol.DataDir == "" || pol.WorkloadPID <= 1 {
 		return
@@ -2700,24 +2777,24 @@ func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 
 	p.mu.Lock()
 	stageFn := p.StageBindFn
-	prefix := p.BindKeyPrefix
 	p.mu.Unlock()
 
 	staged := make(map[string][2]string, len(saved))
 	for savedKey, ctrPath := range saved {
-		if !matchesBindKeyPrefix(prefix, savedKey) {
+		name, ok := p.ownedManifestStageName(savedKey)
+		if !ok {
 			continue
 		}
 		ctrPath = strings.TrimSpace(ctrPath)
 		if ctrPath == "" {
 			continue
 		}
-		rawKey, stagePath, _, sErr := stageFn(pol.WorkloadPID, pol.MountPath, pol.BindsDir, ctrPath)
+		rawKey, stagePath, _, sErr := stageFn(bindStageRequest(pol, ctrPath, name))
 		if sErr != nil {
 			p.logf("Warning: could not restage persistent bind %q for pod=%s: %v", ctrPath, pol.PodKey, sErr)
 			continue
 		}
-		staged[prefix+rawKey] = [2]string{stagePath, path.Clean(ctrPath)}
+		staged[rawKey] = [2]string{stagePath, path.Clean(ctrPath)}
 	}
 	if len(staged) == 0 {
 		return
@@ -2743,21 +2820,21 @@ func (p *PodProxy) savePersistedBindsLocked(dataDir string) {
 		var existing map[string]string
 		if json.Unmarshal(raw, &existing) == nil {
 			for k, v := range existing {
-				if !matchesBindKeyPrefix(p.BindKeyPrefix, k) {
+				if _, owned := p.ownedManifestStageName(k); !owned {
 					toSave[k] = v
 				}
 			}
 		}
 	}
 	for k, v := range p.persistedSources {
-		toSave[k] = v
+		toSave[p.manifestKey(k)] = v
 	}
 
 	if len(toSave) == 0 {
 		_ = os.Remove(dst)
 		return
 	}
-	raw, err := json.MarshalIndent(toSave, "", "  ")
+	raw, err := json.Marshal(toSave)
 	if err != nil {
 		return
 	}

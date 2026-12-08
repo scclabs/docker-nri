@@ -101,8 +101,9 @@ func benchmarkRewriteContainerCreate(b *testing.B, count int) {
 		},
 	}
 	proxy := NewPodProxy(pol, filepath.Join(dir, "g.sock"), filepath.Join(dir, "d.sock"))
-	proxy.StageBindFn = func(_ int, mountPath, bindsDir, rawSrc string) (string, string, bool, error) {
-		cleaned, err := ValidateBindSourcePath(mountPath, rawSrc)
+	proxy.StageBindFn = func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
+		cleaned, err := ValidateBindSourcePath(rawSrc, req.Forbidden)
 		if err != nil {
 			return "", "", false, err
 		}
@@ -269,7 +270,7 @@ func benchmarkMeasurePodStorageBytes(b *testing.B, numFiles int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = MeasurePodStorageBytes("", "", "pod-bench", dataDir)
+		_ = MeasurePodStorageBytes("", "pod-bench", dataDir)
 	}
 }
 
