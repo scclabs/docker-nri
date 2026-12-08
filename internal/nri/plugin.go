@@ -2336,6 +2336,10 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 					att.proxy.ResetReady()
 				}
 			}
+			// Only signal dockerdPID while it is still the same process (PID-reuse guard).
+			stillOurs := p.dockerdAlive(&entry.state)
+			idleStopWatch := entry.stopWatch
+			entry.stopWatch = nil
 			entry.stopping = true
 			entry.started = false
 			entry.state.DockerdPID = 0
@@ -2343,7 +2347,12 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 			_ = writeStateFiles(entry.state.Policy.PrivateDir, entry.state)
 			entry.mu.Unlock()
 
-			p.terminateProcess(dockerdPID, 5*time.Second)
+			if idleStopWatch != nil {
+				idleStopWatch()
+			}
+			if stillOurs {
+				p.terminateProcess(dockerdPID, 5*time.Second)
+			}
 			if daemonSock != "" {
 				_ = os.Remove(daemonSock)
 			}
