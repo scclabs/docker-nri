@@ -141,6 +141,9 @@ func TestProxyBuildKitQuotaAndCleanupRefresh(t *testing.T) {
 	client, closeIdle := newUnixHTTPClient(guestSock)
 	t.Cleanup(closeIdle)
 
+	// Quota checks never block on measurement; prime the cache first.
+	proxy.RefreshQuotaSync()
+
 	// Over quota: POST /grpc and POST /session must return 507 Insufficient Storage.
 	for _, ep := range []string{"/v1.47/grpc", "/v1.47/session"} {
 		resp, err := client.Post("http://docker"+ep, "application/json", strings.NewReader(`{}`))
@@ -374,7 +377,7 @@ func TestProxyGovernanceRegistryMaxContainersHostNSAndAuditMetrics(t *testing.T)
 	allowFalse := false
 	pol := Policy{
 		PodKey:              "pod-gov",
-		DevboxPID:           os.Getpid(),
+		WorkloadPID:         os.Getpid(),
 		MountPath:           "/run/devbox-docker",
 		AllowedRegistries:   []string{"ghcr.io/scclabs/*"},
 		BlockedRegistries:   []string{"ghcr.io/scclabs/evil"},
@@ -464,7 +467,6 @@ func TestProxyGovernanceRegistryMaxContainersHostNSAndAuditMetrics(t *testing.T)
 	for _, body := range []string{
 		`{"Image":"ghcr.io/scclabs/app:v1","HostConfig":{"NetworkMode":"host"}}`,
 		`{"Image":"ghcr.io/scclabs/app:v1","HostConfig":{"PidMode":"host"}}`,
-		`{"Image":"ghcr.io/scclabs/app:v1","Labels":{"docker.nri.scclabs.dev/pid-mode":"pod"}}`,
 	} {
 		resp, err := client.Post("http://docker/v1.47/containers/create", "application/json", strings.NewReader(body))
 		if err != nil {
@@ -531,7 +533,7 @@ func TestProxyGovernanceRegistryMaxContainersHostNSAndAuditMetrics(t *testing.T)
 		body := mw.Body.String()
 		return strings.Contains(body, `docker_nri_policy_denials_total{reason="registry"} 6`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="host_network"} 1`) &&
-			strings.Contains(body, `docker_nri_policy_denials_total{reason="host_pid"} 2`) &&
+			strings.Contains(body, `docker_nri_policy_denials_total{reason="host_pid"} 1`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="max_containers"} 1`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="blocked_endpoint"} 1`) &&
 			strings.Contains(body, `docker_nri_policy_denials_total{reason="volume_driver"} 1`) &&
@@ -590,8 +592,8 @@ func TestProxyAllowedDevicesCDIGPUsAndPodExtraHosts(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	pol := Policy{
-		PodKey:    "pod-dev",
-		DevboxPID: os.Getpid(),
+		PodKey:      "pod-dev",
+		WorkloadPID: os.Getpid(),
 		GPUDevices: []GPUDevice{
 			{
 				HostPath:      "/dev/nvidia2",
@@ -780,13 +782,13 @@ func TestProxyAllowedDevicesCDIGPUsAndPodExtraHosts(t *testing.T) {
 	}
 }
 
-func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
+func TestProxyBindsSubdirIsolationAndMultiContainerPersistence(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
 	pol1 := Policy{
 		PodKey:         "pod-mc",
-		DevboxPID:      1111,
+		WorkloadPID:    1111,
 		MountPath:      "/run/c1-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds-c1"),
@@ -794,7 +796,7 @@ func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
 	}
 	pol2 := Policy{
 		PodKey:         "pod-mc",
-		DevboxPID:      2222,
+		WorkloadPID:    2222,
 		MountPath:      "/run/c2-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds-c2"),
@@ -805,11 +807,12 @@ func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
 	}
 
 	p1 := NewPodProxy(pol1, filepath.Join(tmp, "g1.sock"), filepath.Join(tmp, "d.sock"))
-	p1.BindKeyPrefix = "c1\x00"
+	p1.BindsSubdir = "c1"
 	p2 := NewPodProxy(pol2, filepath.Join(tmp, "g2.sock"), filepath.Join(tmp, "d.sock"))
-	p2.BindKeyPrefix = "c2\x00"
+	p2.BindsSubdir = "c2"
 
-	stageFn := func(_ int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+	stageFn := func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
 		k := CanonicalBindKey(rawSrc)
 		return k, filepath.Join(bindsDir, k), true, nil
 	}
@@ -832,11 +835,8 @@ func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(keys1) != 1 || len(keys2) != 1 || keys1[0] == keys2[0] {
-		t.Fatalf("expected distinct prefixed bind keys, got keys1=%v keys2=%v", keys1, keys2)
-	}
-	if !strings.HasPrefix(keys1[0], "c1\x00") || !strings.HasPrefix(keys2[0], "c2\x00") {
-		t.Fatalf("missing expected prefixes: keys1=%v keys2=%v", keys1, keys2)
+	if len(keys1) != 1 || len(keys2) != 1 {
+		t.Fatalf("expected one bind key each, got keys1=%v keys2=%v", keys1, keys2)
 	}
 	if p1.StagedBindCount() != 1 || p2.StagedBindCount() != 1 {
 		t.Fatalf("unexpected StagedBindCount: p1=%d p2=%d", p1.StagedBindCount(), p2.StagedBindCount())
@@ -854,13 +854,13 @@ func TestProxyBindKeyPrefixIsolationAndMultiContainerPersistence(t *testing.T) {
 	if err := json.Unmarshal(rawManifest, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved[keys1[0]] != "/workspace" || saved[keys2[0]] != "/workspace" || len(saved) != 2 {
+	if saved["c1/"+keys1[0]] != "/workspace" || saved["c2/"+keys2[0]] != "/workspace" || len(saved) != 2 {
 		t.Fatalf("unexpected persisted binds manifest: %+v", saved)
 	}
 
 	// RestagePersistedBinds for c1 proxy only restages c1's entries.
 	p1Restage := NewPodProxy(pol1, filepath.Join(tmp, "g1b.sock"), filepath.Join(tmp, "d.sock"))
-	p1Restage.BindKeyPrefix = "c1\x00"
+	p1Restage.BindsSubdir = "c1"
 	p1Restage.StageBindFn = stageFn
 	p1Restage.RestagePersistedBinds(pol1)
 	if p1Restage.StagedBindCount() != 1 {
@@ -878,7 +878,7 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	}
 	polPrimary := Policy{
 		PodKey:         "pod-mc-prim",
-		DevboxPID:      1111,
+		WorkloadPID:    1111,
 		MountPath:      "/run/devbox-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds"),
@@ -886,7 +886,7 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	}
 	polSidecar := Policy{
 		PodKey:         "pod-mc-prim",
-		DevboxPID:      2222,
+		WorkloadPID:    2222,
 		MountPath:      "/run/sidecar-docker",
 		PersistentData: true,
 		BindsDir:       filepath.Join(tmp, "binds"),
@@ -894,11 +894,12 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	}
 
 	pPrimary := NewPodProxy(polPrimary, filepath.Join(tmp, "g1.sock"), filepath.Join(tmp, "d.sock"))
-	// Primary proxy uses empty BindKeyPrefix "".
+	// Primary proxy models a legacy attachment using the shared binds dir ("").
 	pSidecar := NewPodProxy(polSidecar, filepath.Join(tmp, "g2.sock"), filepath.Join(tmp, "d.sock"))
-	pSidecar.BindKeyPrefix = "sidecar\x00"
+	pSidecar.BindsSubdir = "sidecar"
 
-	stageFn := func(pid int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+	stageFn := func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
 		k := CanonicalBindKey(rawSrc)
 		return k, filepath.Join(bindsDir, k), true, nil
 	}
@@ -921,7 +922,7 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Saving again from primary (BindKeyPrefix == "") MUST NOT clobber sidecar's entry!
+	// Saving again from primary (BindsSubdir == "") MUST NOT clobber sidecar's entry!
 	_, keysP2, _, err := pPrimary.rewriteContainerCreate(polPrimary, map[string]any{
 		"Image":      "alpine",
 		"HostConfig": map[string]any{"Binds": []any{"/workspace/primary2:/w2"}},
@@ -941,14 +942,15 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	if err := json.Unmarshal(rawManifest, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if len(saved) != 3 || saved[keysP1[0]] != "/workspace/primary" || saved[keysP2[0]] != "/workspace/primary2" || saved[keysS1[0]] != "/workspace/sidecar" {
+	if len(saved) != 3 || saved[keysP1[0]] != "/workspace/primary" || saved[keysP2[0]] != "/workspace/primary2" || saved["sidecar/"+keysS1[0]] != "/workspace/sidecar" {
 		t.Fatalf("manifest lost entries across primary/secondary saves: %+v", saved)
 	}
 
 	// Restage on primary restages ONLY primary's 2 paths.
 	var primaryRestaged []string
 	pPrimRestage := NewPodProxy(polPrimary, filepath.Join(tmp, "g1b.sock"), filepath.Join(tmp, "d.sock"))
-	pPrimRestage.StageBindFn = func(_ int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+	pPrimRestage.StageBindFn = func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
 		primaryRestaged = append(primaryRestaged, rawSrc)
 		k := CanonicalBindKey(rawSrc)
 		return k, filepath.Join(bindsDir, k), true, nil
@@ -962,8 +964,9 @@ func TestProxyPrimaryAndSecondaryPersistedBindIsolation(t *testing.T) {
 	// Restage on sidecar restages ONLY sidecar's 1 path.
 	var sidecarRestaged []string
 	pSideRestage := NewPodProxy(polSidecar, filepath.Join(tmp, "g2b.sock"), filepath.Join(tmp, "d.sock"))
-	pSideRestage.BindKeyPrefix = "sidecar\x00"
-	pSideRestage.StageBindFn = func(_ int, _, bindsDir, rawSrc string) (string, string, bool, error) {
+	pSideRestage.BindsSubdir = "sidecar"
+	pSideRestage.StageBindFn = func(req BindStageRequest) (string, string, bool, error) {
+		bindsDir, rawSrc := req.BindsDir, req.RawSrc
 		sidecarRestaged = append(sidecarRestaged, rawSrc)
 		k := CanonicalBindKey(rawSrc)
 		return k, filepath.Join(bindsDir, k), true, nil
@@ -1021,7 +1024,7 @@ func TestProxyExtraAllowedCapabilitiesTmpfsOptionsAndFailClosedMaxContainers(t *
 
 	pol := Policy{
 		PodKey:                   "pod-cap-tmpfs",
-		DevboxPID:                os.Getpid(),
+		WorkloadPID:              os.Getpid(),
 		MemoryLimitBytes:         1 << 30, // 1 GiB
 		ExtraAllowedCapabilities: []string{"CAP_NET_RAW", "ipc_lock"},
 		MaxContainersPerPod:      5,

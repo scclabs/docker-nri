@@ -19,6 +19,7 @@ package nri
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -43,8 +44,8 @@ const (
 	// the raw mount from the user container.
 	AnnotationDataMountPrefix = "docker.nri.scclabs.dev/data-mount."
 	// AnnotationPIDModePrefix controls default inner-container PID namespace topology:
-	// "nested" (default, alias "pod") creates each inner container in a child PIDNS
-	// beneath the workload container's PIDNS (one-way visibility: DevBox sees inner
+	// "nested" (default) creates each inner container in a child PIDNS
+	// beneath the workload container's PIDNS (one-way visibility: workload sees inner
 	// processes in ps/nvidia-smi while inner containers run as isolated PID 1);
 	// "isolated" creates sibling PID namespaces invisible even from the workload container.
 	AnnotationPIDModePrefix = "docker.nri.scclabs.dev/pid-mode."
@@ -62,12 +63,12 @@ const (
 	AnnotationSocketModePrefix = "docker.nri.scclabs.dev/socket-mode."
 
 	// DefaultMountPath is the standard container mount path for docker-nri.
-	DefaultMountPath = "/run/devbox-docker"
+	DefaultMountPath = "/run/docker"
 	// DefaultStorageLimitBytes is 50 GiB.
 	DefaultStorageLimitBytes int64 = 50 * 1024 * 1024 * 1024
 
 	// DefaultHostOptDir is where the DaemonSet installs dockerd, docker-nri-runc,
-	// ctr, and static Docker CLI + plugins on the host.
+	// and static Docker CLI + plugins on the host.
 	DefaultHostOptDir = "/opt/docker-nri"
 	// DefaultRuntimeRoot is the host tmpfs directory holding per-Pod sockets,
 	// policies, and openat2-staged bind mounts.
@@ -210,9 +211,9 @@ func ParseContainerConfigWithOptions(annotations map[string]string, containerNam
 	isolatePID := false
 	if rawPIDMode, hasPIDMode := annotations[AnnotationPIDModePrefix+containerName]; hasPIDMode {
 		switch strings.ToLower(strings.TrimSpace(rawPIDMode)) {
-		case "", "nested", "pod", "shared":
+		case "", "nested":
 			isolatePID = false
-		case "isolated", "private":
+		case "isolated":
 			isolatePID = true
 		default:
 			return nil, fmt.Errorf("docker-nri: invalid pid-mode %q (expected \"nested\" or \"isolated\")", rawPIDMode)
@@ -336,36 +337,45 @@ func validateAnnotationMountPath(rawVal, field string) (string, error) {
 	return cleaned, nil
 }
 
-// ValidateBindSourcePath rejects pseudo-filesystems and NRI/init runtime
-// directories from being bind-mounted into inner containers.
-func ValidateBindSourcePath(containerMountPath, rawSrc string) (string, error) {
+// builtinForbiddenBindPrefixes are always rejected as inner-container bind
+// sources: kernel pseudo-filesystems, docker-nri's own runtime root, and the
+// Kubernetes ServiceAccount token projections of the outer workload.
+var builtinForbiddenBindPrefixes = []string{
+	"/proc",
+	"/sys",
+	"/dev",
+	DefaultRuntimeRoot,
+	"/var/run/secrets/kubernetes.io/serviceaccount",
+	"/run/secrets/kubernetes.io/serviceaccount",
+}
+
+// ValidateBindSourcePath rejects pseudo-filesystems, docker-nri runtime state,
+// ServiceAccount tokens, and any dynamically forbidden prefix (the Pod's docker-nri
+// mount paths, stripped data mounts, and policy.forbiddenBindPrefixes).
+func ValidateBindSourcePath(rawSrc string, forbidden []string) (string, error) {
 	if !strings.HasPrefix(rawSrc, "/") {
 		return "", fmt.Errorf("bind source %q must be an absolute path", rawSrc)
 	}
 	cleaned := path.Clean(rawSrc)
-	blockedPrefixes := [10]string{
-		"/proc",
-		"/sys",
-		"/dev",
-		"/run/devbox",
-		"/run/devbox-ssh",
-		"/run/devbox-docker",
-		"/run/docker-nri",
-		"/mnt/.devbox-rootdisk",
-		"/mnt/.devbox-docker",
-		"",
+	for _, pfx := range builtinForbiddenBindPrefixes {
+		if pathHasPrefix(cleaned, pfx) {
+			return "", fmt.Errorf("bind-mounting %q is forbidden", rawSrc)
+		}
 	}
-	n := 9
-	if containerMountPath != "" {
-		blockedPrefixes[n] = path.Clean(containerMountPath)
-		n++
-	}
-	for _, pfx := range blockedPrefixes[:n] {
-		if cleaned == pfx || strings.HasPrefix(cleaned, pfx+"/") {
+	for _, pfx := range forbidden {
+		if pfx == "" || pfx[0] != '/' {
+			continue
+		}
+		if cp := path.Clean(pfx); cp != "/" && pathHasPrefix(cleaned, cp) {
 			return "", fmt.Errorf("bind-mounting %q is forbidden", rawSrc)
 		}
 	}
 	return cleaned, nil
+}
+
+// pathHasPrefix reports whether cleaned equals pfx or lies beneath it.
+func pathHasPrefix(cleaned, pfx string) bool {
+	return cleaned == pfx || (len(cleaned) > len(pfx) && cleaned[len(pfx)] == '/' && cleaned[:len(pfx)] == pfx)
 }
 
 // UnescapeMountPath decodes octal escapes (\040, \011, \012, \134) from Linux
@@ -567,49 +577,100 @@ type DriverMount struct {
 // Policy is persisted at /run/docker-nri/<podKey>/private/policy.json and
 // read by both the HTTP ReverseProxy and docker-nri-runc.
 type Policy struct {
-	PodKey                   string                `json:"podKey"`
-	PodNamespace             string                `json:"podNamespace"`
-	PodName                  string                `json:"podName"`
-	SandboxID                string                `json:"sandboxId"`
-	ContainerID              string                `json:"containerId"`
-	ContainerName            string                `json:"containerName"`
-	DevboxPID                int                   `json:"devboxPid"`
-	PodCgroup                string                `json:"podCgroup"`
-	ContainerCgroup          string                `json:"containerCgroup"`
-	MountPath                string                `json:"mountPath"`
-	DataMountPath            string                `json:"dataMountPath,omitempty"`
-	PersistentData           bool                  `json:"persistentData,omitempty"`
-	IsolatePID               bool                  `json:"isolatePid,omitempty"`
-	StorageLimitBytes        int64                 `json:"storageLimitBytes"`
-	MemoryLimitBytes         int64                 `json:"memoryLimitBytes,omitempty"`
-	CPUQuota                 int64                 `json:"cpuQuota,omitempty"`
-	CPUPeriod                uint64                `json:"cpuPeriod,omitempty"`
-	PidsLimit                int64                 `json:"pidsLimit,omitempty"`
-	GuestDir                 string                `json:"guestDir,omitempty"`
-	PrivateDir               string                `json:"privateDir"`
-	BindsDir                 string                `json:"bindsDir"`
-	DataDir                  string                `json:"dataDir"`
-	LXCFSProcDir             string                `json:"lxcfsProcDir,omitempty"`
-	GPUDevices               []GPUDevice           `json:"gpuDevices,omitempty"`
-	DriverMounts             []DriverMount         `json:"driverMounts,omitempty"`
-	AllowedDevices           []AllowedDevice       `json:"allowedDevices,omitempty"`
-	LazyStart                bool                  `json:"lazyStart,omitempty"`
-	IdleTimeoutSeconds       int64                 `json:"idleTimeoutSeconds,omitempty"`
-	SocketUID                *int                  `json:"socketUid,omitempty"`
-	SocketGID                *int                  `json:"socketGid,omitempty"`
-	SocketMode               os.FileMode           `json:"socketMode,omitempty"`
-	AllowedRegistries        []string              `json:"allowedRegistries,omitempty"`
-	BlockedRegistries        []string              `json:"blockedRegistries,omitempty"`
-	MaxContainersPerPod      int                   `json:"maxContainersPerPod,omitempty"`
-	AllowHostNetwork         *bool                 `json:"allowHostNetwork,omitempty"`
-	AllowHostPID             *bool                 `json:"allowHostPid,omitempty"`
-	DefaultInnerPidsLimit    int64                 `json:"defaultInnerPidsLimit,omitempty"`
-	DefaultMaxNofile         uint64                `json:"defaultMaxNofile,omitempty"`
-	ExtraAllowedCapabilities []string              `json:"extraAllowedCapabilities,omitempty"`
-	BuildKitGCKeepBytes      int64                 `json:"buildkitGCKeepBytes,omitempty"`
-	DaemonTemplate           *DaemonTemplatePolicy `json:"daemonTemplate,omitempty"`
-	ProxyEnv                 []string              `json:"proxyEnv,omitempty"`
-	PodExtraHosts            []string              `json:"podExtraHosts,omitempty"`
+	PodKey                   string               `json:"podKey"`
+	PodNamespace             string               `json:"podNamespace"`
+	PodName                  string               `json:"podName"`
+	SandboxID                string               `json:"sandboxId"`
+	ContainerID              string               `json:"containerId"`
+	ContainerName            string               `json:"containerName"`
+	WorkloadPID              int                  `json:"workloadPid"`
+	PodCgroup                string               `json:"podCgroup"`
+	ContainerCgroup          string               `json:"containerCgroup"`
+	MountPath                string               `json:"mountPath"`
+	DataMountPath            string               `json:"dataMountPath,omitempty"`
+	PersistentData           bool                 `json:"persistentData,omitempty"`
+	IsolatePID               bool                 `json:"isolatePid,omitempty"`
+	StorageLimitBytes        int64                `json:"storageLimitBytes"`
+	MemoryLimitBytes         int64                `json:"memoryLimitBytes,omitempty"`
+	CPUQuota                 int64                `json:"cpuQuota,omitempty"`
+	CPUPeriod                uint64               `json:"cpuPeriod,omitempty"`
+	PidsLimit                int64                `json:"pidsLimit,omitempty"`
+	GuestDir                 string               `json:"guestDir,omitempty"`
+	PrivateDir               string               `json:"privateDir"`
+	BindsDir                 string               `json:"bindsDir"`
+	DataDir                  string               `json:"dataDir"`
+	LXCFSProcDir             string               `json:"lxcfsProcDir,omitempty"`
+	GPUDevices               []GPUDevice          `json:"gpuDevices,omitempty"`
+	DriverMounts             []DriverMount        `json:"driverMounts,omitempty"`
+	AllowedDevices           []AllowedDevice      `json:"allowedDevices,omitempty"`
+	LazyStart                bool                 `json:"lazyStart,omitempty"`
+	IdleTimeoutSeconds       int64                `json:"idleTimeoutSeconds,omitempty"`
+	SocketUID                *int                 `json:"socketUid,omitempty"`
+	SocketGID                *int                 `json:"socketGid,omitempty"`
+	SocketMode               os.FileMode          `json:"socketMode,omitempty"`
+	AllowedRegistries        []string             `json:"allowedRegistries,omitempty"`
+	BlockedRegistries        []string             `json:"blockedRegistries,omitempty"`
+	MaxContainersPerPod      int                  `json:"maxContainersPerPod,omitempty"`
+	AllowHostNetwork         *bool                `json:"allowHostNetwork,omitempty"`
+	AllowHostPID             *bool                `json:"allowHostPid,omitempty"`
+	DefaultInnerPidsLimit    int64                `json:"defaultInnerPidsLimit,omitempty"`
+	DefaultMaxNofile         uint64               `json:"defaultMaxNofile,omitempty"`
+	ExtraAllowedCapabilities []string             `json:"extraAllowedCapabilities,omitempty"`
+	BuildKitGCKeepBytes      int64                `json:"buildkitGCKeepBytes,omitempty"`
+	BuildKitGCDisabled       bool                 `json:"buildkitGCDisabled,omitempty"`
+	Daemon                   *RuntimeDaemonConfig `json:"daemon,omitempty"`
+	ProxyEnv                 []string             `json:"proxyEnv,omitempty"`
+	PodExtraHosts            []string             `json:"podExtraHosts,omitempty"`
+
+	// ForbiddenBindPrefixes lists container paths that inner containers may never
+	// bind-mount: every docker-nri mount path and stripped data-mount in the Pod
+	// plus cluster policy.forbiddenBindPrefixes.
+	ForbiddenBindPrefixes []string `json:"forbiddenBindPrefixes,omitempty"`
+
+	// WorkloadStartTicks is /proc/<WorkloadPID>/stat field 22 (starttime) captured
+	// together with WorkloadPID so every consumer can reject recycled PIDs.
+	WorkloadStartTicks uint64 `json:"workloadStartTicks,omitempty"`
+	// ContainerUID/ContainerGID are the outer workload container's process
+	// credentials used to create missing bind-source directories with
+	// setfsuid/setfsgid (never as host root) for non-root workloads.
+	ContainerUID uint32 `json:"containerUid,omitempty"`
+	ContainerGID uint32 `json:"containerGid,omitempty"`
+
+	// Immutable outer-process boundary invariants snapshotted once by
+	// preparePodEnvironment so the proxy and docker-nri-runc never re-read /proc.
+	OuterCapBnd         *uint64           `json:"outerCapBnd,omitempty"`
+	MinInnerOomScoreAdj *int              `json:"minInnerOomScoreAdj,omitempty"`
+	OuterRlimits        map[string]uint64 `json:"outerRlimits,omitempty"`
+}
+
+// UnmarshalJSON decodes a Policy while transparently upgrading v0.3 policy.json
+// files (legacy "devboxPid" and "daemonTemplate" keys) written before a rolling
+// DaemonSet upgrade. The compatibility branch is scheduled for removal in v0.5.0.
+func (p *Policy) UnmarshalJSON(data []byte) error {
+	type plain Policy
+	aux := struct {
+		*plain
+		LegacyWorkloadPID int                  `json:"devboxPid"`
+		LegacyDaemon      *RuntimeDaemonConfig `json:"daemonTemplate"`
+	}{plain: (*plain)(p)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if p.WorkloadPID == 0 && aux.LegacyWorkloadPID > 0 {
+		p.WorkloadPID = aux.LegacyWorkloadPID
+	}
+	if p.Daemon == nil && aux.LegacyDaemon != nil {
+		p.Daemon = aux.LegacyDaemon
+		var gc struct {
+			DaemonTemplate struct {
+				BuildKitGCEnabled *bool `json:"buildkitGCEnabled"`
+			} `json:"daemonTemplate"`
+		}
+		if json.Unmarshal(data, &gc) == nil && gc.DaemonTemplate.BuildKitGCEnabled != nil && !*gc.DaemonTemplate.BuildKitGCEnabled {
+			p.BuildKitGCDisabled = true
+		}
+	}
+	return nil
 }
 
 // QuotaStatus exposes live storage usage and limits at <GuestDir>/quota.json
@@ -651,19 +712,44 @@ type ContainerAttachmentState struct {
 	GuestDir          string      `json:"guestDir,omitempty"`
 	GuestSock         string      `json:"guestSock,omitempty"`
 	AttachedAt        string      `json:"attachedAt,omitempty"`
+	// StartTicks is /proc/<PID>/stat starttime bound to PID (PID-reuse guard).
+	StartTicks uint64 `json:"startTicks,omitempty"`
+	// UID/GID are the container process credentials (from the CRI user spec).
+	UID uint32 `json:"uid,omitempty"`
+	GID uint32 `json:"gid,omitempty"`
+	// BindsSubdir is the per-attachment staging subdirectory beneath
+	// <privateDir>/binds ("" = legacy v0.3 shared directory).
+	BindsSubdir string `json:"bindsSubdir,omitempty"`
+	// IdleTimeoutSeconds/IdleTimeoutSet persist the per-container idle-timeout
+	// annotation so DaemonSet restarts recover "off" (0, set) faithfully.
+	IdleTimeoutSeconds int64 `json:"idleTimeoutSeconds,omitempty"`
+	IdleTimeoutSet     bool  `json:"idleTimeoutSet,omitempty"`
 }
 
 // PodState is persisted at /run/docker-nri/<podKey>/private/state.json so
 // docker-nri can seamlessly recover active Pod proxies across DaemonSet restarts.
+// The Policy itself lives in the sibling policy.json and is written only when it
+// changes; state.json carries lightweight runtime metadata only.
 type PodState struct {
-	Policy      Policy                              `json:"policy"`
-	DockerdPID  int                                 `json:"dockerdPid"`
-	DaemonSock  string                              `json:"daemonSock"`
-	GuestSock   string                              `json:"guestSock"`
-	Attachments map[string]ContainerAttachmentState `json:"attachments,omitempty"`
+	Policy            Policy `json:"-"`
+	PodKey            string `json:"podKey,omitempty"`
+	SandboxID         string `json:"sandboxId,omitempty"`
+	DockerdPID        int    `json:"dockerdPid"`
+	DockerdStartTicks uint64 `json:"dockerdStartTicks,omitempty"`
+	Epoch             uint64 `json:"epoch,omitempty"`
+	DaemonSock        string `json:"daemonSock"`
+	// NeverSpawned marks a sandbox whose dockerd never started (lazy and never
+	// woken), so teardown can skip containerd namespace purging entirely.
+	NeverSpawned bool                                `json:"neverSpawned,omitempty"`
+	GuestSock    string                              `json:"guestSock"`
+	Attachments  map[string]ContainerAttachmentState `json:"attachments,omitempty"`
+
+	// LegacyPolicy is only decoded from v0.3 state.json files that embedded the
+	// full Policy; it is never written.
+	LegacyPolicy *Policy `json:"policy,omitempty"`
 }
 
-// ReadEffectivePodLimits inspects both the Pod slice cgroup and the DevBox
+// ReadEffectivePodLimits inspects both the Pod slice cgroup and the workload
 // container cgroup under cgroupRoot, returning the tightest positive memory,
 // CPU quota/period, and PIDs limits across the two levels.
 func ReadEffectivePodLimits(cgroupRoot, podCgroup, containerCgroup string) (memBytes int64, cpuQuota int64, cpuPeriod uint64, pidsMax int64) {
@@ -732,6 +818,116 @@ func readCPUMaxFile(p string) (int64, uint64) {
 	return quota, period
 }
 
+// ReadProcessStartTicks returns field 22 (starttime, in clock ticks since boot)
+// of /proc/<pid>/stat. Together with the PID it uniquely identifies a process
+// across PID-number reuse.
+func ReadProcessStartTicks(procRoot string, pid int) (uint64, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, false
+	}
+	return parseStatStartTicks(raw)
+}
+
+func parseStatStartTicks(raw []byte) (uint64, bool) {
+	// comm (field 2) may contain spaces and ')' — fields after the LAST ')' are fixed.
+	idx := -1
+	for i := len(raw) - 1; i >= 0; i-- {
+		if raw[i] == ')' {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx+2 > len(raw) {
+		return 0, false
+	}
+	rest := raw[idx+1:]
+	// rest begins with " <state> <ppid> ..." — starttime is the 20th field after ')'.
+	field := 0
+	i := 0
+	for i < len(rest) {
+		for i < len(rest) && rest[i] == ' ' {
+			i++
+		}
+		if i >= len(rest) {
+			break
+		}
+		start := i
+		for i < len(rest) && rest[i] != ' ' && rest[i] != '\n' {
+			i++
+		}
+		field++
+		if field == 20 {
+			return parseUintBytes(rest[start:i])
+		}
+		if i < len(rest) && rest[i] == '\n' {
+			break
+		}
+	}
+	return 0, false
+}
+
+// ProcessMatches reports whether pid is alive and (when wantTicks != 0) still
+// has the recorded starttime, i.e. the PID has not been recycled.
+func ProcessMatches(procRoot string, pid int, wantTicks uint64) bool {
+	got, ok := ReadProcessStartTicks(procRoot, pid)
+	if !ok {
+		return false
+	}
+	return wantTicks == 0 || got == wantTicks
+}
+
+// ReadProcessUIDGID returns the effective UID/GID of pid from /proc/<pid>/status.
+func ReadProcessUIDGID(procRoot string, pid int) (uint32, uint32, bool) {
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, 0, false
+	}
+	var uid, gid uint64
+	var haveU, haveG bool
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if after, ok := strings.CutPrefix(line, "Uid:"); ok {
+			if f := strings.Fields(after); len(f) >= 2 {
+				uid, _ = strconv.ParseUint(f[1], 10, 32)
+				haveU = true
+			}
+		} else if after, ok := strings.CutPrefix(line, "Gid:"); ok {
+			if f := strings.Fields(after); len(f) >= 2 {
+				gid, _ = strconv.ParseUint(f[1], 10, 32)
+				haveG = true
+			}
+		}
+	}
+	return uint32(uid), uint32(gid), haveU && haveG
+}
+
+// ForbiddenBindFSMagic lists kernel pseudo-filesystem superblock magics that are
+// unconditionally rejected as bind sources (checked with fstatfs on the resolved
+// O_PATH descriptor, so custom mountpoints cannot smuggle them in).
+var ForbiddenBindFSMagic = map[int64]string{
+	0x9fa0:     "proc",
+	0x62656572: "sysfs",
+	0x1cd1:     "devpts",
+	0x27e0eb:   "cgroup",
+	0x63677270: "cgroup2",
+	0x64626720: "debugfs",
+	0x74726163: "tracefs",
+	0x73636673: "securityfs",
+	0xcafe4a11: "bpf",
+	0x6165676c: "pstore",
+	0xde5e81e4: "efivarfs",
+	0x6e736673: "nsfs",
+}
+
 // ReadProcessCapBnd parses CapBnd from <procRoot>/<pid>/status as a 64-bit mask.
 func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
 	if pid <= 0 {
@@ -757,8 +953,8 @@ func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
 }
 
 // MinInnerOomScoreAdj returns the minimum allowed oom_score_adj for inner
-// containers: max(0, outerDevBoxOomScoreAdj). Guaranteed Pods (-997) get floor 0
-// so inner containers never outrank the DevBox sshd/init or other Guaranteed Pods;
+// containers: max(0, outerWorkloadOomScoreAdj). Guaranteed Pods (-997) get floor 0
+// so inner containers never outrank the workload init or other Guaranteed Pods;
 // Burstable/BestEffort Pods (+N) keep floor +N.
 func MinInnerOomScoreAdj(procRoot string, pid int) int {
 	if pid <= 0 {
@@ -1055,4 +1251,44 @@ func measureDirDiskBytes(root string) int64 {
 		_ = f.Close()
 	}
 	return total
+}
+
+// BoundaryCapBnd returns the outer workload's capability bounding set, using
+// the immutable snapshot captured at environment preparation when present.
+func (p *Policy) BoundaryCapBnd(procRoot string) (uint64, bool) {
+	if p.OuterCapBnd != nil {
+		return *p.OuterCapBnd, true
+	}
+	return ReadProcessCapBnd(procRoot, p.WorkloadPID)
+}
+
+// BoundaryMinOomScoreAdj returns the inner-container oom_score_adj floor.
+func (p *Policy) BoundaryMinOomScoreAdj(procRoot string) int {
+	if p.MinInnerOomScoreAdj != nil {
+		return *p.MinInnerOomScoreAdj
+	}
+	return MinInnerOomScoreAdj(procRoot, p.WorkloadPID)
+}
+
+// BoundaryRlimits returns the outer workload's hard rlimits (read-only map).
+func (p *Policy) BoundaryRlimits(procRoot string) map[string]uint64 {
+	if len(p.OuterRlimits) > 0 {
+		return p.OuterRlimits
+	}
+	return ReadProcessRlimits(procRoot, p.WorkloadPID)
+}
+
+// SnapshotProcessBoundary captures the immutable process boundary invariants
+// (CapBnd, oom_score_adj floor, hard rlimits) of p.WorkloadPID into p.
+func (p *Policy) SnapshotProcessBoundary(procRoot string) {
+	p.OuterCapBnd, p.MinInnerOomScoreAdj, p.OuterRlimits = nil, nil, nil
+	if p.WorkloadPID <= 1 {
+		return
+	}
+	if mask, ok := ReadProcessCapBnd(procRoot, p.WorkloadPID); ok {
+		p.OuterCapBnd = &mask
+	}
+	minOom := MinInnerOomScoreAdj(procRoot, p.WorkloadPID)
+	p.MinInnerOomScoreAdj = &minOom
+	p.OuterRlimits = ReadProcessRlimits(procRoot, p.WorkloadPID)
 }

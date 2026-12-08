@@ -18,6 +18,7 @@ package nri
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -44,65 +45,284 @@ type MetricsSnapshot struct {
 	Pods []PodMetricsSnapshot
 }
 
-type daemonSpawnKey struct {
-	trigger string
-	result  string
+// Fixed label vocabularies. Hot-path increments for known labels resolve to a
+// fixed atomic slot (one LOCK XADD, zero allocations, zero mutexes); unknown labels
+// fall back to a lock-free sync.Map of *atomic.Uint64 created on first use.
+var (
+	nriCallbackNames = []string{
+		"Synchronize", "RunPodSandbox", "CreateContainer", "PostCreateContainer",
+		"StartContainer", "PostStartContainer", "UpdateContainer", "PostUpdateContainer",
+		"StopContainer", "RemoveContainer", "StopPodSandbox", "RemovePodSandbox",
+	}
+	daemonSpawnTriggers = []string{"nri", "lazy", "watchdog", "unknown"}
+	policyDenialReasons = []string{
+		"namespace_denied", "invalid_annotation", "storage_limit", "blocked_endpoint",
+		"invalid_payload", "max_containers", "registry", "volume_driver", "volume_name",
+		"cap_add", "device", "forbidden_bind", "host_network", "host_pid", "log_driver",
+		"sysctl", "tmpfs", "ulimit", "exec_privileged", "build_network", "build_remote",
+		"unknown",
+	}
+	resultNames = [2]string{"ok", "error"}
+
+	nriCallbackIndex   = indexOf(nriCallbackNames)
+	daemonTriggerIndex = indexOf(daemonSpawnTriggers)
+	policyReasonIndex  = indexOf(policyDenialReasons)
+)
+
+// indexOf builds a read-only label -> slot map (safe for concurrent lookups).
+func indexOf(names []string) map[string]int {
+	m := make(map[string]int, len(names))
+	for i, n := range names {
+		m[n] = i
+	}
+	return m
 }
 
-type nriCallbackKey struct {
-	callback string
-	result   string
+// HTTP method and status class enumerations for proxy request counters.
+const (
+	numProxyMethods       = 8
+	numProxyStatusClass   = 6
+	proxyMethodOther      = numProxyMethods - 1
+	proxyStatusClassOther = numProxyStatusClass - 1
+	maxHistogramBuckets   = 16
+)
+
+var (
+	proxyMethodNames      = [numProxyMethods]string{"GET", "POST", "DELETE", "PUT", "HEAD", "OPTIONS", "PATCH", "OTHER"}
+	proxyStatusClassNames = [numProxyStatusClass]string{"1xx", "2xx", "3xx", "4xx", "5xx", "unknown"}
+)
+
+// proxyMethodIndex classifies an HTTP method without allocating.
+func proxyMethodIndex(method string) int {
+	switch method {
+	case "GET":
+		return 0
+	case "POST":
+		return 1
+	case "DELETE":
+		return 2
+	case "PUT":
+		return 3
+	case "HEAD":
+		return 4
+	case "OPTIONS":
+		return 5
+	case "PATCH":
+		return 6
+	}
+	method = strings.TrimSpace(method)
+	for i := range proxyMethodOther {
+		if strings.EqualFold(method, proxyMethodNames[i]) {
+			return i
+		}
+	}
+	return proxyMethodOther
 }
 
-type proxyRequestKey struct {
-	method      string
-	statusClass string
+func statusClassIndex(status int) int {
+	if status >= 100 && status < 600 {
+		return status/100 - 1
+	}
+	return proxyStatusClassOther
 }
 
-type histogramData struct {
+func statusClass(status int) string {
+	return proxyStatusClassNames[statusClassIndex(status)]
+}
+
+// atomicHistogram is a lock-free fixed-bucket histogram. Buckets are stored
+// non-cumulatively (one atomic add per observation) and accumulated at scrape time;
+// the sum is kept as integer nanoseconds to avoid non-atomic float accumulation.
+type atomicHistogram struct {
+	bounds   []float64
+	boundNs  []int64
+	buckets  [maxHistogramBuckets + 1]atomic.Uint64
+	sumNanos atomic.Uint64
+}
+
+func (h *atomicHistogram) init(bounds []float64) {
+	if len(bounds) > maxHistogramBuckets {
+		panic("docker-nri: too many histogram buckets")
+	}
+	h.bounds = bounds
+	h.boundNs = make([]int64, len(bounds))
+	for i, b := range bounds {
+		h.boundNs[i] = int64(math.Round(b * 1e9))
+	}
+}
+
+func newAtomicHistogram(bounds []float64) *atomicHistogram {
+	h := &atomicHistogram{}
+	h.init(bounds)
+	return h
+}
+
+func (h *atomicHistogram) observe(d time.Duration) {
+	ns := max(int64(d), 0)
+	i := len(h.boundNs)
+	for j, b := range h.boundNs {
+		if ns <= b {
+			i = j
+			break
+		}
+	}
+	h.buckets[i].Add(1)
+	h.sumNanos.Add(uint64(ns))
+}
+
+// histogramSnapshot is a cumulative point-in-time view rendered on scrape.
+type histogramSnapshot struct {
 	bounds []float64
-	counts []uint64
+	counts []uint64 // cumulative per bound
 	total  uint64
 	sum    float64
 }
 
-func newHistogramData(bounds []float64) *histogramData {
-	return &histogramData{
-		bounds: bounds,
-		counts: make([]uint64, len(bounds)),
+func (h *atomicHistogram) snapshot() histogramSnapshot {
+	s := histogramSnapshot{bounds: h.bounds, counts: make([]uint64, len(h.bounds))}
+	var cum uint64
+	for i := range h.bounds {
+		cum += h.buckets[i].Load()
+		s.counts[i] = cum
 	}
+	cum += h.buckets[len(h.bounds)].Load()
+	s.total = cum
+	s.sum = float64(h.sumNanos.Load()) / 1e9
+	return s
 }
 
-func (h *histogramData) observe(secs float64) {
-	if secs < 0 {
-		secs = 0
+// counterVec is a single-label lock-free counter family.
+type counterVec struct {
+	index map[string]int
+	names []string
+	fixed []atomic.Uint64
+	dyn   sync.Map // string -> *atomic.Uint64
+}
+
+func newCounterVec(names []string, index map[string]int) *counterVec {
+	return &counterVec{index: index, names: names, fixed: make([]atomic.Uint64, len(names))}
+}
+
+func (c *counterVec) inc(label string) {
+	if i, ok := c.index[label]; ok {
+		c.fixed[i].Add(1)
+		return
 	}
-	h.total++
-	h.sum += secs
-	for i, b := range h.bounds {
-		if secs <= b {
-			h.counts[i]++
+	v, ok := c.dyn.Load(label)
+	if !ok {
+		v, _ = c.dyn.LoadOrStore(label, new(atomic.Uint64))
+	}
+	v.(*atomic.Uint64).Add(1)
+}
+
+// collect returns all non-zero label values.
+func (c *counterVec) collect() map[string]uint64 {
+	out := make(map[string]uint64)
+	for i := range c.fixed {
+		if v := c.fixed[i].Load(); v > 0 {
+			out[c.names[i]] += v
 		}
 	}
+	c.dyn.Range(func(k, v any) bool {
+		if n := v.(*atomic.Uint64).Load(); n > 0 {
+			out[k.(string)] += n
+		}
+		return true
+	})
+	return out
 }
 
-func (h *histogramData) clone() *histogramData {
-	return &histogramData{
-		bounds: h.bounds,
-		counts: slices.Clone(h.counts),
-		total:  h.total,
-		sum:    h.sum,
+type labelPair struct {
+	a, b string
+}
+
+type labeledValue struct {
+	labelPair
+	v uint64
+}
+
+// pairVec is a two-label lock-free counter family whose second label is
+// usually "ok"/"error".
+type pairVec struct {
+	index map[string]int
+	names []string
+	fixed []atomic.Uint64 // len(names) * len(resultNames)
+	dyn   sync.Map        // labelPair -> *atomic.Uint64
+}
+
+func newPairVec(names []string, index map[string]int) *pairVec {
+	return &pairVec{index: index, names: names, fixed: make([]atomic.Uint64, len(names)*len(resultNames))}
+}
+
+func resultIndex(result string) int {
+	switch result {
+	case "ok":
+		return 0
+	case "error":
+		return 1
 	}
+	return -1
+}
+
+func (p *pairVec) inc(a, b string) {
+	if i, ok := p.index[a]; ok {
+		if j := resultIndex(b); j >= 0 {
+			p.fixed[i*len(resultNames)+j].Add(1)
+			return
+		}
+	}
+	k := labelPair{a: a, b: b}
+	v, ok := p.dyn.Load(k)
+	if !ok {
+		v, _ = p.dyn.LoadOrStore(k, new(atomic.Uint64))
+	}
+	v.(*atomic.Uint64).Add(1)
+}
+
+// collect returns all non-zero label pairs sorted by (a, b).
+func (p *pairVec) collect() []labeledValue {
+	agg := make(map[labelPair]uint64)
+	for i := range p.fixed {
+		if v := p.fixed[i].Load(); v > 0 {
+			agg[labelPair{a: p.names[i/len(resultNames)], b: resultNames[i%len(resultNames)]}] += v
+		}
+	}
+	p.dyn.Range(func(k, v any) bool {
+		if n := v.(*atomic.Uint64).Load(); n > 0 {
+			agg[k.(labelPair)] += n
+		}
+		return true
+	})
+	out := make([]labeledValue, 0, len(agg))
+	for k, v := range agg {
+		out = append(out, labeledValue{labelPair: k, v: v})
+	}
+	slices.SortFunc(out, func(x, y labeledValue) int {
+		if c := strings.Compare(x.a, y.a); c != 0 {
+			return c
+		}
+		return strings.Compare(x.b, y.b)
+	})
+	return out
 }
 
 var (
-	daemonReadyBuckets = []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
-	nriCallbackBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
-	promLabelReplacer  = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", "")
+	daemonReadyBuckets  = []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
+	nriCallbackBuckets  = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+	proxyRequestBuckets = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 5, 30, 120}
+	promLabelReplacer   = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", "")
 )
 
-// Metrics collects thread-safe Prometheus counters, histograms, and live Pod gauges
-// and serves /metrics, /healthz, and /readyz over HTTP.
+// paddedMethodCounters keeps each HTTP method row on its own 64-byte cache line
+// so concurrent GET/POST/DELETE traffic never false-shares cache lines.
+type paddedMethodCounters struct {
+	counts [numProxyStatusClass]atomic.Uint64
+	_      [16]byte
+}
+
+// Metrics collects lock-free Prometheus counters, histograms, and live Pod gauges
+// and serves /metrics, /healthz, and /readyz over HTTP. Every hot-path update is a
+// single atomic add on a fixed slot: no mutexes, no string formatting, no allocations.
 type Metrics struct {
 	SnapshotFn func() MetricsSnapshot
 	ReadyFn    func() bool
@@ -113,26 +333,35 @@ type Metrics struct {
 	daemonIdleStops atomic.Uint64
 	orphanCleanups  atomic.Uint64
 
-	mu               sync.Mutex
-	policyDenials    map[string]uint64
-	daemonSpawns     map[daemonSpawnKey]uint64
-	nriCallbacks     map[nriCallbackKey]uint64
-	proxyRequests    map[proxyRequestKey]uint64
-	daemonReadyHist  *histogramData
-	nriCallbackHists map[string]*histogramData
+	policyDenials *counterVec
+	daemonSpawns  *pairVec
+	nriCallbacks  *pairVec
+
+	proxyRequests     [numProxyMethods]paddedMethodCounters
+	proxyDurationHist [numProxyMethods]atomicHistogram
+
+	daemonReadyHist     atomicHistogram
+	nriCallbackHists    []atomicHistogram // indexed by nriCallbackIndex
+	nriCallbackDynHists sync.Map          // string -> *atomicHistogram
 }
 
 // NewMetrics creates a Metrics collector tagged with version for docker_nri_build_info.
 func NewMetrics(version string) *Metrics {
-	return &Metrics{
+	m := &Metrics{
 		version:          version,
-		policyDenials:    make(map[string]uint64),
-		daemonSpawns:     make(map[daemonSpawnKey]uint64),
-		nriCallbacks:     make(map[nriCallbackKey]uint64),
-		proxyRequests:    make(map[proxyRequestKey]uint64),
-		daemonReadyHist:  newHistogramData(daemonReadyBuckets),
-		nriCallbackHists: make(map[string]*histogramData),
+		policyDenials:    newCounterVec(policyDenialReasons, policyReasonIndex),
+		daemonSpawns:     newPairVec(daemonSpawnTriggers, daemonTriggerIndex),
+		nriCallbacks:     newPairVec(nriCallbackNames, nriCallbackIndex),
+		nriCallbackHists: make([]atomicHistogram, len(nriCallbackNames)),
 	}
+	m.daemonReadyHist.init(daemonReadyBuckets)
+	for i := range m.nriCallbackHists {
+		m.nriCallbackHists[i].init(nriCallbackBuckets)
+	}
+	for i := range m.proxyDurationHist {
+		m.proxyDurationHist[i].init(proxyRequestBuckets)
+	}
+	return m
 }
 
 // IncQuotaRejection increments docker_nri_quota_rejections_total.
@@ -151,9 +380,7 @@ func (m *Metrics) IncPolicyDenial(reason string) {
 	if reason == "" {
 		reason = "unknown"
 	}
-	m.mu.Lock()
-	m.policyDenials[reason]++
-	m.mu.Unlock()
+	m.policyDenials.inc(reason)
 }
 
 // IncDaemonSpawn increments docker_nri_daemon_spawns_total{trigger,result}.
@@ -167,10 +394,7 @@ func (m *Metrics) IncDaemonSpawn(trigger, result string) {
 	if result == "" {
 		result = "unknown"
 	}
-	k := daemonSpawnKey{trigger: trigger, result: result}
-	m.mu.Lock()
-	m.daemonSpawns[k]++
-	m.mu.Unlock()
+	m.daemonSpawns.inc(trigger, result)
 }
 
 // IncDaemonRestart increments docker_nri_daemon_restarts_total.
@@ -194,9 +418,7 @@ func (m *Metrics) ObserveDaemonReady(d time.Duration) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	m.daemonReadyHist.observe(d.Seconds())
-	m.mu.Unlock()
+	m.daemonReadyHist.observe(d)
 }
 
 // ObserveNRICallback records NRI callback count and latency.
@@ -211,15 +433,16 @@ func (m *Metrics) ObserveNRICallback(callback string, d time.Duration, err error
 	if err != nil {
 		res = "error"
 	}
-	m.mu.Lock()
-	m.nriCallbacks[nriCallbackKey{callback: callback, result: res}]++
-	h := m.nriCallbackHists[callback]
-	if h == nil {
-		h = newHistogramData(nriCallbackBuckets)
-		m.nriCallbackHists[callback] = h
+	m.nriCallbacks.inc(callback, res)
+	if i, ok := nriCallbackIndex[callback]; ok {
+		m.nriCallbackHists[i].observe(d)
+		return
 	}
-	h.observe(d.Seconds())
-	m.mu.Unlock()
+	h, ok := m.nriCallbackDynHists.Load(callback)
+	if !ok {
+		h, _ = m.nriCallbackDynHists.LoadOrStore(callback, newAtomicHistogram(nriCallbackBuckets))
+	}
+	h.(*atomicHistogram).observe(d)
 }
 
 // IncProxyRequest increments docker_nri_proxy_requests_total{method,status_class}.
@@ -227,17 +450,18 @@ func (m *Metrics) IncProxyRequest(method string, status int) {
 	if m == nil {
 		return
 	}
-	normMethod := strings.ToUpper(strings.TrimSpace(method))
-	if normMethod == "" {
-		normMethod = "UNKNOWN"
+	m.proxyRequests[proxyMethodIndex(method)].counts[statusClassIndex(status)].Add(1)
+}
+
+// ObserveProxyRequest increments docker_nri_proxy_requests_total{method,status_class}
+// and records docker_nri_proxy_request_duration_seconds{method}.
+func (m *Metrics) ObserveProxyRequest(method string, status int, d time.Duration) {
+	if m == nil {
+		return
 	}
-	k := proxyRequestKey{
-		method:      normMethod,
-		statusClass: statusClass(status),
-	}
-	m.mu.Lock()
-	m.proxyRequests[k]++
-	m.mu.Unlock()
+	mi := proxyMethodIndex(method)
+	m.proxyRequests[mi].counts[statusClassIndex(status)].Add(1)
+	m.proxyDurationHist[mi].observe(d)
 }
 
 // IncOrphanCleanup increments docker_nri_orphan_cleanups_total.
@@ -248,46 +472,46 @@ func (m *Metrics) IncOrphanCleanup() {
 	m.orphanCleanups.Add(1)
 }
 
-func statusClass(status int) string {
-	switch {
-	case status >= 100 && status < 200:
-		return "1xx"
-	case status >= 200 && status < 300:
-		return "2xx"
-	case status >= 300 && status < 400:
-		return "3xx"
-	case status >= 400 && status < 500:
-		return "4xx"
-	case status >= 500 && status < 600:
-		return "5xx"
-	default:
-		return "unknown"
-	}
+func writeHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok\n"))
 }
 
-// Handler returns an http.Handler serving /metrics, /healthz, and /readyz.
-func (m *Metrics) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/metrics", m.serveMetrics)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+func readyzHandler(readyFn func() func() bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		var readyFn func() bool
-		if m != nil {
-			readyFn = m.ReadyFn
-		}
-		if readyFn == nil || readyFn() {
+		fn := readyFn()
+		if fn == nil || fn() {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ready\n"))
 			return
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte("not ready\n"))
-	})
+	}
+}
+
+// NewHealthHandler returns an http.Handler serving only /healthz and /readyz,
+// used for kubelet httpGet probes when the Prometheus endpoint is disabled.
+func NewHealthHandler(ready func() bool) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", writeHealthz)
+	mux.HandleFunc("/readyz", readyzHandler(func() func() bool { return ready }))
+	return mux
+}
+
+// Handler returns an http.Handler serving /metrics, /healthz, and /readyz.
+func (m *Metrics) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", m.serveMetrics)
+	mux.HandleFunc("/healthz", writeHealthz)
+	mux.HandleFunc("/readyz", readyzHandler(func() func() bool {
+		if m == nil {
+			return nil
+		}
+		return m.ReadyFn
+	}))
 	return mux
 }
 
@@ -303,29 +527,40 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 		snap = m.SnapshotFn()
 	}
 
-	m.mu.Lock()
-	denials := make(map[string]uint64, len(m.policyDenials))
-	for k, v := range m.policyDenials {
-		denials[k] = v
+	denials := m.policyDenials.collect()
+	spawns := m.daemonSpawns.collect()
+	callbacks := m.nriCallbacks.collect()
+	type proxyReq struct {
+		method, class string
+		v             uint64
 	}
-	spawns := make(map[daemonSpawnKey]uint64, len(m.daemonSpawns))
-	for k, v := range m.daemonSpawns {
-		spawns[k] = v
+	var reqs []proxyReq
+	for mi := range m.proxyRequests {
+		for ci := range m.proxyRequests[mi].counts {
+			if v := m.proxyRequests[mi].counts[ci].Load(); v > 0 {
+				reqs = append(reqs, proxyReq{method: proxyMethodNames[mi], class: proxyStatusClassNames[ci], v: v})
+			}
+		}
 	}
-	callbacks := make(map[nriCallbackKey]uint64, len(m.nriCallbacks))
-	for k, v := range m.nriCallbacks {
-		callbacks[k] = v
+	slices.SortFunc(reqs, func(a, b proxyReq) int {
+		if c := strings.Compare(a.method, b.method); c != 0 {
+			return c
+		}
+		return strings.Compare(a.class, b.class)
+	})
+	readyHist := m.daemonReadyHist.snapshot()
+	cbHists := make(map[string]histogramSnapshot)
+	for i := range m.nriCallbackHists {
+		if hs := m.nriCallbackHists[i].snapshot(); hs.total > 0 {
+			cbHists[nriCallbackNames[i]] = hs
+		}
 	}
-	reqs := make(map[proxyRequestKey]uint64, len(m.proxyRequests))
-	for k, v := range m.proxyRequests {
-		reqs[k] = v
-	}
-	readyHist := m.daemonReadyHist.clone()
-	cbHists := make(map[string]*histogramData, len(m.nriCallbackHists))
-	for k, h := range m.nriCallbackHists {
-		cbHists[k] = h.clone()
-	}
-	m.mu.Unlock()
+	m.nriCallbackDynHists.Range(func(k, v any) bool {
+		if hs := v.(*atomicHistogram).snapshot(); hs.total > 0 {
+			cbHists[k.(string)] = hs
+		}
+		return true
+	})
 
 	var b strings.Builder
 	b.Grow(4096)
@@ -336,7 +571,7 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "docker_nri_build_info{version=\"%s\"} 1\n", escapePromLabel(m.version))
 
 	// Scalar counters.
-	b.WriteString("# HELP docker_nri_quota_rejections_total Total storage quota rejections enforced by the proxy.\n")
+	b.WriteString("# HELP docker_nri_quota_rejections_total Docker API storage write requests (/images/create, /images/load, /build, /containers/create, /commit, /volumes/create, /grpc, /session) rejected for exceeding the storage quota.\n")
 	b.WriteString("# TYPE docker_nri_quota_rejections_total counter\n")
 	fmt.Fprintf(&b, "docker_nri_quota_rejections_total %d\n", m.quotaRejections.Load())
 
@@ -366,53 +601,23 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 
 	b.WriteString("# HELP docker_nri_daemon_spawns_total Total per-Pod dockerd spawn attempts by trigger and result.\n")
 	b.WriteString("# TYPE docker_nri_daemon_spawns_total counter\n")
-	spawnKeys := make([]daemonSpawnKey, 0, len(spawns))
-	for k := range spawns {
-		spawnKeys = append(spawnKeys, k)
-	}
-	slices.SortFunc(spawnKeys, func(a, b daemonSpawnKey) int {
-		if c := strings.Compare(a.trigger, b.trigger); c != 0 {
-			return c
-		}
-		return strings.Compare(a.result, b.result)
-	})
-	for _, k := range spawnKeys {
+	for _, k := range spawns {
 		fmt.Fprintf(&b, "docker_nri_daemon_spawns_total{trigger=\"%s\",result=\"%s\"} %d\n",
-			escapePromLabel(k.trigger), escapePromLabel(k.result), spawns[k])
+			escapePromLabel(k.a), escapePromLabel(k.b), k.v)
 	}
 
 	b.WriteString("# HELP docker_nri_nri_callback_total Total NRI callback invocations by callback name and result.\n")
 	b.WriteString("# TYPE docker_nri_nri_callback_total counter\n")
-	cbKeys := make([]nriCallbackKey, 0, len(callbacks))
-	for k := range callbacks {
-		cbKeys = append(cbKeys, k)
-	}
-	slices.SortFunc(cbKeys, func(a, b nriCallbackKey) int {
-		if c := strings.Compare(a.callback, b.callback); c != 0 {
-			return c
-		}
-		return strings.Compare(a.result, b.result)
-	})
-	for _, k := range cbKeys {
+	for _, k := range callbacks {
 		fmt.Fprintf(&b, "docker_nri_nri_callback_total{callback=\"%s\",result=\"%s\"} %d\n",
-			escapePromLabel(k.callback), escapePromLabel(k.result), callbacks[k])
+			escapePromLabel(k.a), escapePromLabel(k.b), k.v)
 	}
 
 	b.WriteString("# HELP docker_nri_proxy_requests_total Total Docker API requests served by the Pod proxy.\n")
 	b.WriteString("# TYPE docker_nri_proxy_requests_total counter\n")
-	reqKeys := make([]proxyRequestKey, 0, len(reqs))
-	for k := range reqs {
-		reqKeys = append(reqKeys, k)
-	}
-	slices.SortFunc(reqKeys, func(a, b proxyRequestKey) int {
-		if c := strings.Compare(a.method, b.method); c != 0 {
-			return c
-		}
-		return strings.Compare(a.statusClass, b.statusClass)
-	})
-	for _, k := range reqKeys {
+	for _, k := range reqs {
 		fmt.Fprintf(&b, "docker_nri_proxy_requests_total{method=\"%s\",status_class=\"%s\"} %d\n",
-			escapePromLabel(k.method), escapePromLabel(k.statusClass), reqs[k])
+			k.method, k.class, k.v)
 	}
 
 	// Histograms.
@@ -430,6 +635,14 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 	for _, k := range cbHistKeys {
 		lbl := `callback="` + escapePromLabel(k) + `"`
 		writeHistogram(&b, "docker_nri_nri_callback_duration_seconds", lbl, cbHists[k])
+	}
+
+	b.WriteString("# HELP docker_nri_proxy_request_duration_seconds Latency of Docker API requests served by the Pod proxy.\n")
+	b.WriteString("# TYPE docker_nri_proxy_request_duration_seconds histogram\n")
+	for mi := range m.proxyDurationHist {
+		if hs := m.proxyDurationHist[mi].snapshot(); hs.total > 0 {
+			writeHistogram(&b, "docker_nri_proxy_request_duration_seconds", `method="`+proxyMethodNames[mi]+`"`, hs)
+		}
 	}
 
 	// Live Pod gauges from SnapshotFn.
@@ -502,7 +715,7 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(b.String()))
 }
 
-func writeHistogram(b *strings.Builder, name, baseLabels string, h *histogramData) {
+func writeHistogram(b *strings.Builder, name, baseLabels string, h histogramSnapshot) {
 	prefix := ""
 	if baseLabels != "" {
 		prefix = baseLabels + ","

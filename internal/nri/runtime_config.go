@@ -24,7 +24,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -61,9 +60,27 @@ type RuntimeAuditConfig struct {
 	Enabled bool `json:"enabled"`
 }
 
-// RuntimeMetricsConfig configures the Prometheus /metrics, /healthz, /readyz listener.
+// RuntimeMetricsConfig configures the Prometheus /metrics listener and the
+// always-on /healthz + /readyz health listener.
 type RuntimeMetricsConfig struct {
+	// Addr serves /metrics, /healthz, and /readyz when non-empty (e.g. ":9090").
 	Addr string `json:"addr"`
+	// HealthAddr serves only /healthz and /readyz (kubelet httpGet probes). It is
+	// always enabled; when equal to Addr a single listener serves both.
+	HealthAddr string `json:"healthAddr"`
+}
+
+// DefaultHealthAddr is the health-only listener used when metrics.healthAddr is unset.
+const DefaultHealthAddr = ":9091"
+
+// EffectiveHealthAddr returns the address for the always-on health listener.
+func (c *RuntimeConfig) EffectiveHealthAddr() string {
+	if c != nil {
+		if a := strings.TrimSpace(c.Metrics.HealthAddr); a != "" {
+			return a
+		}
+	}
+	return DefaultHealthAddr
 }
 
 // RuntimeStorageConfig configures storage quotas and BuildKit GC defaults.
@@ -72,6 +89,26 @@ type RuntimeStorageConfig struct {
 	MaxLimit              string `json:"maxLimit"`
 	BuildKitGCEnabled     *bool  `json:"buildkitGCEnabled"`
 	BuildKitGCKeepStorage string `json:"buildkitGCKeepStorage"`
+
+	// defaultLimitExplicit records whether config.json set defaultLimit itself
+	// (an explicit defaultLimit above maxLimit is a validation error, while the
+	// built-in 50Gi default is silently clamped to maxLimit).
+	defaultLimitExplicit bool
+}
+
+// UnmarshalJSON decodes RuntimeStorageConfig and records explicit defaultLimit.
+func (s *RuntimeStorageConfig) UnmarshalJSON(data []byte) error {
+	type plain RuntimeStorageConfig
+	if err := json.Unmarshal(data, (*plain)(s)); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(data, &keys) == nil {
+		if v, ok := keys["defaultLimit"]; ok && string(v) != "null" && string(v) != `""` {
+			s.defaultLimitExplicit = true
+		}
+	}
+	return nil
 }
 
 // RuntimeLifecycleConfig configures lazy-start, idle-stop, maintenance, and watchdog bounds.
@@ -96,6 +133,9 @@ type RuntimePolicyConfig struct {
 	DefaultMaxNofile         uint64   `json:"defaultMaxNofile"`
 	ExtraAllowedCapabilities []string `json:"extraAllowedCapabilities"`
 	AllowedHostDevices       []string `json:"allowedHostDevices"`
+	// ForbiddenBindPrefixes lists additional absolute container paths that inner
+	// containers may never bind-mount (platform-specific protected directories).
+	ForbiddenBindPrefixes []string `json:"forbiddenBindPrefixes"`
 }
 
 // RuntimeDaemonConfig configures cluster defaults for per-Pod dockerd daemon.json.
@@ -139,6 +179,8 @@ func DefaultRuntimeConfig() *RuntimeConfig {
 			BuildKitGCEnabled: boolPtr(true),
 		},
 		Lifecycle: RuntimeLifecycleConfig{
+			DefaultLazyStart:    true,
+			DefaultIdleTimeout:  "15m",
 			MaintenanceInterval: "15s",
 			WatchdogMaxRestarts: 5,
 			WatchdogWindow:      "5m",
@@ -158,6 +200,9 @@ func DefaultRuntimeConfig() *RuntimeConfig {
 			LogMaxSize:      "50m",
 			LogMaxFile:      "3",
 			ShutdownTimeout: 5,
+
+			MaxConcurrentDownloads: DefaultMaxConcurrentDownloads,
+			MaxConcurrentUploads:   DefaultMaxConcurrentUploads,
 		},
 	}
 }
@@ -210,14 +255,18 @@ func (c *RuntimeConfig) Validate() error {
 		return fmt.Errorf("docker-nri: logging.dockerdLogTailBytes must be non-negative")
 	}
 
-	if addr := strings.TrimSpace(c.Metrics.Addr); addr != "" {
+	for _, kv := range [2][2]string{{"metrics.addr", c.Metrics.Addr}, {"metrics.healthAddr", c.Metrics.HealthAddr}} {
+		addr := strings.TrimSpace(kv[1])
+		if addr == "" {
+			continue
+		}
 		_, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
-			return fmt.Errorf("docker-nri: invalid metrics.addr %q: %w", c.Metrics.Addr, err)
+			return fmt.Errorf("docker-nri: invalid %s %q: %w", kv[0], kv[1], err)
 		}
 		port, pErr := strconv.Atoi(portStr)
 		if pErr != nil || port < 0 || port > 65535 {
-			return fmt.Errorf("docker-nri: invalid metrics.addr port in %q", c.Metrics.Addr)
+			return fmt.Errorf("docker-nri: invalid %s port in %q", kv[0], kv[1])
 		}
 	}
 
@@ -227,8 +276,20 @@ func (c *RuntimeConfig) Validate() error {
 		}
 	}
 	if s := strings.TrimSpace(c.Storage.MaxLimit); s != "" {
-		if _, err := ParseByteQuantity(s); err != nil {
+		maxB, err := ParseByteQuantity(s)
+		if err != nil {
 			return fmt.Errorf("docker-nri: invalid storage.maxLimit %q: %w", c.Storage.MaxLimit, err)
+		}
+		if d := strings.TrimSpace(c.Storage.DefaultLimit); d != "" && c.Storage.defaultLimitExplicit {
+			if defB, dErr := ParseByteQuantity(d); dErr == nil && maxB > 0 && defB > maxB {
+				return fmt.Errorf("docker-nri: storage.defaultLimit %q exceeds storage.maxLimit %q", c.Storage.DefaultLimit, c.Storage.MaxLimit)
+			}
+		}
+	}
+	for _, pfx := range c.Policy.ForbiddenBindPrefixes {
+		t := strings.TrimSpace(pfx)
+		if !strings.HasPrefix(t, "/") || path.Clean(t) == "/" {
+			return fmt.Errorf("docker-nri: invalid policy.forbiddenBindPrefixes entry %q (absolute non-root path required)", pfx)
 		}
 	}
 	if s := strings.TrimSpace(c.Storage.BuildKitGCKeepStorage); s != "" {
@@ -734,37 +795,6 @@ func matchGlobToken(pat, val string) bool {
 	}
 	ok, err := path.Match(pat, val)
 	return err == nil && ok
-}
-
-// ToDaemonTemplate converts RuntimeConfig's daemon and BuildKit GC settings
-// into a DaemonTemplatePolicy suitable for persistence inside Policy.
-func (c *RuntimeConfig) ToDaemonTemplate() *DaemonTemplatePolicy {
-	if c == nil {
-		return nil
-	}
-	return &DaemonTemplatePolicy{
-		BIP:                    strings.TrimSpace(c.Daemon.BIP),
-		DefaultAddressPools:    slices.Clone(c.Daemon.DefaultAddressPools),
-		IPv6:                   c.Daemon.IPv6,
-		FixedCIDRV6:            strings.TrimSpace(c.Daemon.FixedCIDRV6),
-		DNS:                    slices.Clone(c.Daemon.DNS),
-		DNSSearch:              slices.Clone(c.Daemon.DNSSearch),
-		DefaultShmSize:         strings.TrimSpace(c.Daemon.DefaultShmSize),
-		RegistryMirrors:        slices.Clone(c.Daemon.RegistryMirrors),
-		InsecureRegistries:     slices.Clone(c.Daemon.InsecureRegistries),
-		RegistryCertsDir:       strings.TrimSpace(c.Daemon.RegistryCertsDir),
-		HTTPProxy:              strings.TrimSpace(c.Daemon.HTTPProxy),
-		HTTPSProxy:             strings.TrimSpace(c.Daemon.HTTPSProxy),
-		NoProxy:                strings.TrimSpace(c.Daemon.NoProxy),
-		InheritPodProxy:        boolPtr(c.EffectiveInheritPodProxy()),
-		LogMaxSize:             strings.TrimSpace(c.Daemon.LogMaxSize),
-		LogMaxFile:             strings.TrimSpace(c.Daemon.LogMaxFile),
-		ShutdownTimeout:        c.Daemon.ShutdownTimeout,
-		MaxConcurrentDownloads: c.Daemon.MaxConcurrentDownloads,
-		MaxConcurrentUploads:   c.Daemon.MaxConcurrentUploads,
-		BuildKitGCEnabled:      boolPtr(c.EffectiveBuildKitGCEnabled()),
-		BuildKitGCKeepStorage:  strings.TrimSpace(c.Storage.BuildKitGCKeepStorage),
-	}
 }
 
 func parseDockerByteQuantity(raw string) (int64, error) {

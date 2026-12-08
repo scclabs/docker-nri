@@ -28,10 +28,167 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
+
+// ---------------------------------------------------------------------------
+// Resident mount-namespace worker pool
+// ---------------------------------------------------------------------------
+
+// nsWorkerCount resident locked OS threads execute every cross-mount-namespace
+// operation (open_tree staging, /dev/shm cloning, read-only enforcement, data
+// disk binds, host subtree unmounts). Each worker unshares CLONE_FS once, keeps
+// a descriptor to its original mount namespace, and restores namespace, cwd,
+// and filesystem credentials after every task. A worker whose restore fails is
+// retired (its thread exits because it is never unlocked) and replaced, so the
+// common path never pays for clone()+exit of a disposable thread.
+const nsWorkerCount = 2
+
+type nsTask struct {
+	fn   func() error
+	done chan error
+}
+
+var (
+	nsPoolOnce  sync.Once
+	nsPoolTasks chan nsTask
+)
+
+// runInNSWorker executes fn on a resident namespace worker thread.
+func runInNSWorker(fn func() error) error {
+	nsPoolOnce.Do(func() {
+		nsPoolTasks = make(chan nsTask)
+		for range nsWorkerCount {
+			go nsWorkerLoop()
+		}
+	})
+	t := nsTask{fn: fn, done: make(chan error, 1)}
+	nsPoolTasks <- t
+	return <-t.done
+}
+
+func nsWorkerLoop() {
+	runtime.LockOSThread()
+	// Never UnlockOSThread: if this goroutine returns, the runtime terminates the
+	// (possibly namespace-tainted) OS thread instead of reusing it.
+	if err := unix.Unshare(unix.CLONE_FS); err != nil {
+		disposableWorkerLoop(err)
+		return
+	}
+	origMntFD, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		disposableWorkerLoop(err)
+		return
+	}
+	for t := range nsPoolTasks {
+		t.done <- safeRunTask(t.fn)
+		if !restoreWorkerThread(origMntFD) {
+			_ = unix.Close(origMntFD)
+			go nsWorkerLoop()
+			return
+		}
+	}
+}
+
+// disposableWorkerLoop serves tasks on fresh locked threads when the resident
+// worker could not be initialized (e.g. restricted seccomp profiles in tests).
+func disposableWorkerLoop(_ error) {
+	for t := range nsPoolTasks {
+		done := make(chan error, 1)
+		fn := t.fn
+		go func() {
+			runtime.LockOSThread()
+			if err := unix.Unshare(unix.CLONE_FS); err != nil {
+				done <- fmt.Errorf("unshare CLONE_FS: %w", err)
+				return
+			}
+			done <- safeRunTask(fn)
+		}()
+		t.done <- <-done
+	}
+}
+
+func safeRunTask(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("namespace worker panic: %v", r)
+		}
+	}()
+	return fn()
+}
+
+func restoreWorkerThread(origMntFD int) bool {
+	ok := true
+	if err := unix.Setns(origMntFD, unix.CLONE_NEWNS); err != nil {
+		ok = false
+	}
+	if err := unix.Chdir("/"); err != nil {
+		ok = false
+	}
+	if !restoreFSCreds() {
+		ok = false
+	}
+	return ok
+}
+
+// setFSCreds switches the calling thread's filesystem UID/GID (and supplementary
+// groups) so subsequent VFS permission checks run as the workload user. Only
+// the calling thread is affected (raw syscalls bypass Go's allthreads setuid).
+func setFSCreds(uid, gid uint32) error {
+	if _, _, e := unix.RawSyscall(unix.SYS_SETGROUPS, 0, 0, 0); e != 0 {
+		return fmt.Errorf("setgroups: %w", e)
+	}
+	_, _, _ = unix.RawSyscall(unix.SYS_SETFSGID, uintptr(gid), 0, 0)
+	_, _, _ = unix.RawSyscall(unix.SYS_SETFSUID, uintptr(uid), 0, 0)
+	// setfsuid/setfsgid return the previous value; confirm by re-querying both.
+	curGid, _, _ := unix.RawSyscall(unix.SYS_SETFSGID, ^uintptr(0), 0, 0)
+	curUid, _, _ := unix.RawSyscall(unix.SYS_SETFSUID, ^uintptr(0), 0, 0)
+	if uint32(curGid) != gid || uint32(curUid) != uid {
+		restoreFSCreds()
+		return fmt.Errorf("setfsuid/setfsgid(%d:%d) failed (got %d:%d)", uid, gid, uint32(curUid), uint32(curGid))
+	}
+	return nil
+}
+
+func restoreFSCreds() bool {
+	_, _, _ = unix.RawSyscall(unix.SYS_SETFSUID, 0, 0, 0)
+	_, _, _ = unix.RawSyscall(unix.SYS_SETFSGID, 0, 0, 0)
+	gid0 := [1]uint32{0}
+	_, _, _ = unix.RawSyscall(unix.SYS_SETGROUPS, 1, uintptrOf(&gid0[0]), 0)
+	curUid, _, _ := unix.RawSyscall(unix.SYS_SETFSUID, ^uintptr(0), 0, 0)
+	curGid, _, _ := unix.RawSyscall(unix.SYS_SETFSGID, ^uintptr(0), 0, 0)
+	return uint32(curUid) == 0 && uint32(curGid) == 0
+}
+
+// ---------------------------------------------------------------------------
+// O(1) mount point detection
+// ---------------------------------------------------------------------------
+
+// isMountPointFast reports whether p is a mount point using statx: first the
+// STATX_ATTR_MOUNT_ROOT attribute (Linux 5.8+), then STATX_MNT_ID parent/child
+// comparison, falling back to a mountinfo scan only on old kernels.
+func isMountPointFast(p string) bool {
+	cleaned := filepath.Clean(p)
+	var stx unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, cleaned, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID, &stx); err != nil {
+		return false
+	}
+	if stx.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 {
+		return stx.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0
+	}
+	if stx.Mask&unix.STATX_MNT_ID != 0 {
+		var parent unix.Statx_t
+		if err := unix.Statx(unix.AT_FDCWD, filepath.Dir(cleaned), unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID, &parent); err == nil && parent.Mask&unix.STATX_MNT_ID != 0 {
+			return parent.Mnt_id != stx.Mnt_id
+		}
+	}
+	isMP, _ := checkMountPointShared("/proc/self/mountinfo", cleaned)
+	return isMP
+}
 
 // EnsureSharedRuntimeRoot ensures runtimeRoot exists and is a shared mount
 // point so staged bind mounts propagate cleanly between host /proc/1/ns/mnt and
@@ -82,41 +239,44 @@ func checkMountPointShared(mountInfoFile, target string) (isMountPoint, isShared
 
 // BindMountDataDisk bind-mounts a kubelet-prepared RWO block volume path
 // (resolved inside host /proc/1/ns/mnt) onto dataDir under /var/lib/docker-nri.
+// An existing dataDir mount whose root inode differs from the current kubelet
+// source (stale mount left by a same-name Pod recreated with a new UID) is
+// detached and re-bound.
 func BindMountDataDisk(kubeletHostSource, dataDir string) error {
 	src := filepath.Clean(kubeletHostSource)
 	dst := filepath.Clean(dataDir)
 	if src == "" || src == "/" || dst == "" || dst == "/" {
 		return fmt.Errorf("invalid data disk mount %q -> %q", kubeletHostSource, dataDir)
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
-		errCh <- bindMountDataDiskOnLockedThread(src, dst)
-	}()
-	return <-errCh
+	return runInNSWorker(func() error {
+		return bindMountDataDiskInHostNS(src, dst)
+	})
 }
 
-func bindMountDataDiskOnLockedThread(hostSrc, hostDst string) error {
-	if err := unix.Unshare(unix.CLONE_FS); err != nil {
-		return fmt.Errorf("unshare CLONE_FS: %w", err)
-	}
+func bindMountDataDiskInHostNS(hostSrc, hostDst string) error {
 	if err := setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS); err != nil {
 		return fmt.Errorf("join host mntns: %w", err)
 	}
 	if err := ensureHostDirShared(filepath.Dir(hostDst)); err != nil {
 		return err
 	}
-	if _, err := os.Stat(hostSrc); err != nil {
+	var srcSt unix.Stat_t
+	if err := unix.Stat(hostSrc, &srcSt); err != nil {
 		return fmt.Errorf("stat kubelet data mount %s: %w", hostSrc, err)
 	}
 	if err := os.MkdirAll(hostDst, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", hostDst, err)
 	}
 	if isMP, isShared := checkMountPointShared("/proc/1/mountinfo", hostDst); isMP {
-		if !isShared {
-			_ = unix.Mount("", hostDst, "", unix.MS_SHARED, "")
+		var dstSt unix.Stat_t
+		if unix.Stat(hostDst, &dstSt) == nil && dstSt.Dev == srcSt.Dev && dstSt.Ino == srcSt.Ino {
+			if !isShared {
+				_ = unix.Mount("", hostDst, "", unix.MS_SHARED, "")
+			}
+			return nil
 		}
-		return nil
+		// Stale source (different volume): detach everything beneath and rebind.
+		unmountSubtreeFromMountInfo("/proc/1/mountinfo", hostDst)
 	}
 	if err := unix.Mount(hostSrc, hostDst, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind-mount data disk %s -> %s: %w", hostSrc, hostDst, err)
@@ -151,98 +311,170 @@ func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 	return nil
 }
 
+// procHandle pins a process identity: the /proc/<pid> directory descriptor
+// becomes unusable (ESRCH) once the process exits, so every later openat
+// through it is guaranteed to address the verified process, never a recycled PID.
+type procHandle struct {
+	dirFD int
+}
+
+func openVerifiedProc(pid int, wantTicks uint64) (*procHandle, error) {
+	if pid <= 1 {
+		return nil, fmt.Errorf("invalid workload PID %d", pid)
+	}
+	dirFD, err := unix.Open("/proc/"+strconv.Itoa(pid), unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open /proc/%d: %w", pid, err)
+	}
+	if wantTicks != 0 {
+		statFD, sErr := unix.Openat(dirFD, "stat", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if sErr != nil {
+			_ = unix.Close(dirFD)
+			return nil, fmt.Errorf("workload PID %d exited: %w", pid, sErr)
+		}
+		buf := make([]byte, 1024)
+		n, _ := unix.Read(statFD, buf)
+		_ = unix.Close(statFD)
+		got, ok := parseStatStartTicks(buf[:max(n, 0)])
+		if !ok || got != wantTicks {
+			_ = unix.Close(dirFD)
+			return nil, fmt.Errorf("workload PID %d was recycled (starttime %d != %d)", pid, got, wantTicks)
+		}
+	}
+	return &procHandle{dirFD: dirFD}, nil
+}
+
+func (h *procHandle) open(name string, flags int) (int, error) {
+	return unix.Openat(h.dirFD, name, flags|unix.O_CLOEXEC, 0)
+}
+
+func (h *procHandle) readlink(name string) (string, error) {
+	for size := 256; size <= 8192; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(h.dirFD, name, buf)
+		if err != nil {
+			return "", err
+		}
+		if n < len(buf) {
+			return string(buf[:n]), nil
+		}
+	}
+	return "", unix.ENAMETOOLONG
+}
+
+func (h *procHandle) close() { _ = unix.Close(h.dirFD) }
+
 // EnforceGuestReadOnlyInContainerNS enters a live workload container's mount
-// namespace on a dedicated disposable OS thread and remounts <mountPath>/{bin,cli-plugins,cgroup,storage}
+// namespace on a namespace worker and remounts <mountPath>/{bin,cli-plugins,cgroup,storage}
 // read-only, protecting pre-existing containers across DaemonSet rolling upgrades.
-func EnforceGuestReadOnlyInContainerNS(devboxPID int, mountPath string) {
-	if devboxPID <= 1 || strings.TrimSpace(mountPath) == "" {
+func EnforceGuestReadOnlyInContainerNS(workloadPID int, startTicks uint64, mountPath string) {
+	if workloadPID <= 1 || strings.TrimSpace(mountPath) == "" {
 		return
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		if unix.Unshare(unix.CLONE_FS) != nil {
-			return
+	_ = runInNSWorker(func() error {
+		h, err := openVerifiedProc(workloadPID, startTicks)
+		if err != nil {
+			return err
 		}
-		nsPath := fmt.Sprintf("/proc/%d/ns/mnt", devboxPID)
-		if setnsByPath(nsPath, unix.CLONE_NEWNS) != nil {
-			return
+		mntFD, err := h.open("ns/mnt", unix.O_RDONLY)
+		h.close()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = unix.Close(mntFD) }()
+		if err := unix.Setns(mntFD, unix.CLONE_NEWNS); err != nil {
+			return err
 		}
 		roFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV)
 		for _, sub := range []string{"bin", "cli-plugins", "cgroup", "storage"} {
-			target := path.Join(mountPath, sub)
-			_ = unix.Mount("", target, "", roFlags, "")
+			_ = unix.Mount("", path.Join(mountPath, sub), "", roFlags, "")
 		}
-	}()
-	<-done
+		return nil
+	})
 }
 
-// StageContainerBind resolves rawSrc strictly inside /proc/<devboxPID>/root via
-// openat2(RESOLVE_IN_ROOT) (creating missing leaf directories inside the
-// container root when needed) and clones the mount across mount namespaces onto
-// a deterministic entry in bindsDir using setns + open_tree + move_mount.
-func StageContainerBind(devboxPID int, containerMountPath, bindsDir, rawSrc string) (string, string, bool, error) {
-	cleaned, err := ValidateBindSourcePath(containerMountPath, rawSrc)
+// BindStageRequest describes one inner-container bind source to stage.
+type BindStageRequest struct {
+	WorkloadPID        int
+	WorkloadStartTicks uint64
+	// BindsDir is the attachment-private staging directory (<privateDir>/binds/<token>).
+	BindsDir string
+	RawSrc   string
+	// StageName overrides the deterministic entry name (used when re-staging a
+	// persisted bind at its recorded location).
+	StageName string
+	// Forbidden lists dynamic container-path prefixes rejected as sources.
+	Forbidden []string
+	// HostForbidden lists host paths the resolved source may never reach.
+	HostForbidden []string
+	// UID/GID are the workload credentials used to create missing directories.
+	UID, GID uint32
+}
+
+// StageContainerBind resolves req.RawSrc strictly inside /proc/<pid>/root via
+// openat2(RESOLVE_IN_ROOT) (creating missing directories as the workload user)
+// and clones the mount across mount namespaces onto <BindsDir>/<key> using
+// setns + open_tree + move_mount. Kernel pseudo-filesystems are rejected by
+// superblock magic, and recursive clones never include forbidden submounts.
+func StageContainerBind(req BindStageRequest) (string, string, bool, error) {
+	cleaned, err := ValidateBindSourcePath(req.RawSrc, req.Forbidden)
 	if err != nil {
 		return "", "", false, err
 	}
-
-	type stageResult struct {
-		bindKey   string
-		stagePath string
-		mounted   bool
-		err       error
+	bindKey := req.StageName
+	if bindKey == "" {
+		bindKey = CanonicalBindKey(cleaned)
 	}
-	resCh := make(chan stageResult, 1)
-
-	// Run on a dedicated locked OS thread that exits without UnlockOSThread so
-	// Go's runtime terminates the thread after CLONE_FS / temporary setns.
-	go func() {
-		runtime.LockOSThread()
-		key, sp, mounted, sErr := stageContainerBindOnLockedThread(devboxPID, containerMountPath, bindsDir, rawSrc, cleaned)
-		resCh <- stageResult{bindKey: key, stagePath: sp, mounted: mounted, err: sErr}
-	}()
-
-	res := <-resCh
-	return res.bindKey, res.stagePath, res.mounted, res.err
+	if strings.ContainsAny(bindKey, "/\x00") || bindKey == "." || bindKey == ".." {
+		return "", "", false, fmt.Errorf("invalid stage name %q", bindKey)
+	}
+	stagePath := filepath.Join(req.BindsDir, bindKey)
+	var mounted bool
+	err = runInNSWorker(func() error {
+		var sErr error
+		mounted, sErr = stageContainerBindOnWorker(req, cleaned, stagePath)
+		return sErr
+	})
+	if err != nil {
+		return "", "", false, err
+	}
+	return bindKey, stagePath, mounted, nil
 }
 
 // StagePodShm clones the workload container's /dev/shm mount onto <privateDir>/shm
 // so `docker run --ipc=host` shares the Pod's /dev/shm without exposing host /dev/shm.
-func StagePodShm(devboxPID int, privateDir string) error {
-	if devboxPID <= 1 || privateDir == "" {
+func StagePodShm(workloadPID int, startTicks uint64, privateDir string) error {
+	if workloadPID <= 1 || privateDir == "" {
 		return nil
 	}
 	shmStage := filepath.Join(privateDir, "shm")
-	if isMP, _ := checkMountPointShared("/proc/self/mountinfo", shmStage); isMP {
+	if isMountPointFast(shmStage) {
 		return nil
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
-		errCh <- stagePodShmOnLockedThread(devboxPID, shmStage)
-	}()
-	return <-errCh
+	return runInNSWorker(func() error {
+		return stagePodShmOnWorker(workloadPID, startTicks, shmStage)
+	})
 }
 
-func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
-	if err := unix.Unshare(unix.CLONE_FS); err != nil {
-		return fmt.Errorf("unshare CLONE_FS: %w", err)
-	}
-	origMntFD, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+func stagePodShmOnWorker(workloadPID int, startTicks uint64, shmStage string) error {
+	origMntFD, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open daemon mntns: %w", err)
 	}
 	defer func() { _ = unix.Close(origMntFD) }()
 
-	ctrMntFD, err := unix.Open(fmt.Sprintf("/proc/%d/ns/mnt", devboxPID), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	h, err := openVerifiedProc(workloadPID, startTicks)
 	if err != nil {
+		return err
+	}
+	ctrMntFD, err := h.open("ns/mnt", unix.O_RDONLY)
+	if err != nil {
+		h.close()
 		return fmt.Errorf("open container mntns: %w", err)
 	}
 	defer func() { _ = unix.Close(ctrMntFD) }()
-
-	rootFD, err := unix.Open(fmt.Sprintf("/proc/%d/root", devboxPID), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	rootFD, err := h.open("root", unix.O_PATH|unix.O_DIRECTORY)
+	h.close()
 	if err != nil {
 		return fmt.Errorf("open container root: %w", err)
 	}
@@ -281,50 +513,101 @@ func stagePodShmOnLockedThread(devboxPID int, shmStage string) error {
 	return nil
 }
 
-func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDir, rawSrc, cleaned string) (string, string, bool, error) {
-	if err := unix.Unshare(unix.CLONE_FS); err != nil {
-		return "", "", false, fmt.Errorf("unshare CLONE_FS: %w", err)
+// forbiddenSubmountFSTypes mirrors ForbiddenBindFSMagic by mountinfo fstype name.
+var forbiddenSubmountFSTypes = map[string]struct{}{
+	"proc": {}, "sysfs": {}, "devpts": {}, "cgroup": {}, "cgroup2": {}, "debugfs": {},
+	"tracefs": {}, "securityfs": {}, "bpf": {}, "pstore": {}, "efivarfs": {}, "nsfs": {},
+}
+
+// checkSubmounts rejects a recursive clone of containerPath whose submounts
+// include a kernel pseudo-filesystem or reach a forbidden prefix (e.g. a
+// ServiceAccount token tmpfs beneath /var).
+func checkSubmounts(mountInfo []byte, containerPath string, forbidden []string) error {
+	for line := range bytes.SplitSeq(mountInfo, []byte{'\n'}) {
+		if len(line) == 0 {
+			continue
+		}
+		_, mp, fsType, _, ok := ParseMountInfoLine(string(line))
+		if !ok || mp == containerPath || !pathHasPrefix(mp, containerPath) && containerPath != "/" {
+			continue
+		}
+		if _, bad := forbiddenSubmountFSTypes[fsType]; bad {
+			return fmt.Errorf("bind source %q contains forbidden %s submount %q", containerPath, fsType, mp)
+		}
+		if _, err := ValidateBindSourcePath(mp, forbidden); err != nil {
+			return fmt.Errorf("bind source %q contains protected submount %q", containerPath, mp)
+		}
 	}
-	origMntFD, err := unix.Open("/proc/self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	return nil
+}
+
+func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string) (bool, error) {
+	// Fast path: already staged (e.g. the same path reused by another inner container).
+	if isMountPointFast(stagePath) {
+		return false, nil
+	}
+	origMntFD, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return "", "", false, fmt.Errorf("open daemon mntns: %w", err)
+		return false, fmt.Errorf("open daemon mntns: %w", err)
 	}
 	defer func() { _ = unix.Close(origMntFD) }()
 
-	ctrMntPath := fmt.Sprintf("/proc/%d/ns/mnt", devboxPID)
-	ctrMntFD, err := unix.Open(ctrMntPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	h, err := openVerifiedProc(req.WorkloadPID, req.WorkloadStartTicks)
 	if err != nil {
-		return "", "", false, fmt.Errorf("open container mntns %s: %w", ctrMntPath, err)
+		return false, err
+	}
+	ctrMntFD, err := h.open("ns/mnt", unix.O_RDONLY)
+	if err != nil {
+		h.close()
+		return false, fmt.Errorf("open container mntns: %w", err)
 	}
 	defer func() { _ = unix.Close(ctrMntFD) }()
-
-	// Open /proc/<devboxPID>/root BEFORE entering container mntns because inside
+	// Open /proc/<pid>/root BEFORE entering container mntns because inside the
 	// container mntns /proc is mounted for the container's child PID namespace.
-	ctrRoot := fmt.Sprintf("/proc/%d/root", devboxPID)
-	ctrRootReal, rootLinkErr := os.Readlink(ctrRoot)
-	rootFD, err := unix.Open(ctrRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	rootFD, err := h.open("root", unix.O_PATH|unix.O_DIRECTORY)
 	if err != nil {
-		return "", "", false, fmt.Errorf("open container root %s: %w", ctrRoot, err)
+		h.close()
+		return false, fmt.Errorf("open container root: %w", err)
 	}
 	defer func() { _ = unix.Close(rootFD) }()
+	var mountInfo []byte
+	if miFD, miErr := h.open("mountinfo", unix.O_RDONLY); miErr == nil {
+		f := os.NewFile(uintptr(miFD), "mountinfo")
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(f)
+		_ = f.Close()
+		mountInfo = buf.Bytes()
+	}
+	ctrRootReal, rootLinkErr := h.readlink("root")
+	h.close()
 
-	// Enter <devboxPID>'s MountNS so check_mnt() in fs/namespace.c permits
+	// Enter the workload MountNS so check_mnt() in fs/namespace.c permits
 	// open_tree(OPEN_TREE_CLONE) on any mount inside the target container.
 	if err := unix.Setns(ctrMntFD, unix.CLONE_NEWNS); err != nil {
-		return "", "", false, fmt.Errorf("enter container mntns: %w", err)
+		return false, fmt.Errorf("enter container mntns: %w", err)
 	}
 
-	targetFD, err := openOrCreateInRoot(rootFD, cleaned)
+	targetFD, err := openOrCreateInRoot(rootFD, cleaned, req.UID, req.GID)
 	if err != nil {
 		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
-		return "", "", false, err
+		return false, err
 	}
 	defer func() { _ = unix.Close(targetFD) }()
+
+	var stfs unix.Statfs_t
+	if err := unix.Fstatfs(targetFD, &stfs); err != nil {
+		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
+		return false, fmt.Errorf("fstatfs bind source %q: %w", req.RawSrc, err)
+	}
+	if name, bad := ForbiddenBindFSMagic[int64(stfs.Type)&0xffffffff]; bad {
+		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
+		return false, fmt.Errorf("bind-mounting %q is forbidden (%s filesystem)", req.RawSrc, name)
+	}
 
 	var st unix.Stat_t
 	if err := unix.Fstat(targetFD, &st); err != nil {
 		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
-		return "", "", false, fmt.Errorf("fstat resolved bind source %q: %w", rawSrc, err)
+		return false, fmt.Errorf("fstat resolved bind source %q: %w", req.RawSrc, err)
 	}
 	isDir := (st.Mode & unix.S_IFMT) == unix.S_IFDIR
 
@@ -339,20 +622,19 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 		openTreeFlags |= uint(unix.AT_RECURSIVE)
 	}
 	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
-	// Always restore daemon MountNS immediately after open_tree so host /proc is active.
+	// Always restore the daemon MountNS immediately after open_tree so host /proc is active.
 	restoreErr := unix.Setns(origMntFD, unix.CLONE_NEWNS)
 	if err != nil {
-		return "", "", false, fmt.Errorf("open_tree %q: %w", rawSrc, err)
+		return false, fmt.Errorf("open_tree %q: %w", req.RawSrc, err)
 	}
 	defer func() { _ = unix.Close(treeFD) }()
 	if restoreErr != nil {
-		return "", "", false, fmt.Errorf("restore daemon mntns: %w", restoreErr)
+		return false, fmt.Errorf("restore daemon mntns: %w", restoreErr)
 	}
 
-	fdProcPath := fmt.Sprintf("/proc/self/fd/%d", targetFD)
-	resolvedLink, lErr := os.Readlink(fdProcPath)
+	resolvedLink, lErr := os.Readlink("/proc/thread-self/fd/" + strconv.Itoa(targetFD))
 	if lErr != nil || rootLinkErr != nil {
-		return "", "", false, fmt.Errorf("verify resolved bind source %q: %w", rawSrc, errors.Join(lErr, rootLinkErr))
+		return false, fmt.Errorf("verify resolved bind source %q: %w", req.RawSrc, errors.Join(lErr, rootLinkErr))
 	}
 	checkPath := resolvedLink
 	if ctrRootReal != "/" {
@@ -363,49 +645,49 @@ func stageContainerBindOnLockedThread(devboxPID int, containerMountPath, bindsDi
 			checkPath = rel
 		}
 	}
-	if _, vErr := ValidateBindSourcePath(containerMountPath, checkPath); vErr != nil {
-		return "", "", false, vErr
+	if _, vErr := ValidateBindSourcePath(checkPath, req.Forbidden); vErr != nil {
+		return false, vErr
 	}
-	runtimeRoot := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Clean(bindsDir))))
-	for _, hostPfx := range []string{runtimeRoot, DefaultHostOptDir, DefaultDataRoot} {
+	if !isContainerRoot && len(mountInfo) > 0 {
+		if sErr := checkSubmounts(mountInfo, checkPath, req.Forbidden); sErr != nil {
+			return false, sErr
+		}
+	}
+	for _, hostPfx := range req.HostForbidden {
 		cleanedPfx := filepath.Clean(hostPfx)
-		if cleanedPfx != "" && cleanedPfx != "/" && (resolvedLink == cleanedPfx || strings.HasPrefix(resolvedLink, cleanedPfx+"/")) {
-			return "", "", false, fmt.Errorf("bind-mounting %q (resolved to %q) is forbidden", rawSrc, resolvedLink)
+		if cleanedPfx != "" && cleanedPfx != "/" && cleanedPfx != "." && pathHasPrefix(resolvedLink, cleanedPfx) {
+			return false, fmt.Errorf("bind-mounting %q (resolved to %q) is forbidden", req.RawSrc, resolvedLink)
 		}
 	}
 
-	// Key by the normalized container path so bindKey stays invariant across
-	// Pod restarts and cross-node block device migrations.
-	bindKey := CanonicalBindKey(cleaned)
-	stagePath := filepath.Join(bindsDir, bindKey)
-
-	if isMP, _ := checkMountPointShared("/proc/self/mountinfo", stagePath); isMP {
-		return bindKey, stagePath, false, nil
-	}
-
-	if err := os.MkdirAll(bindsDir, 0o700); err != nil {
-		return "", "", false, fmt.Errorf("mkdir binds dir: %w", err)
+	if err := os.MkdirAll(req.BindsDir, 0o700); err != nil {
+		return false, fmt.Errorf("mkdir binds dir: %w", err)
 	}
 	if isDir {
 		if err := os.MkdirAll(stagePath, 0o755); err != nil {
-			return "", "", false, fmt.Errorf("mkdir stage target %s: %w", stagePath, err)
+			return false, fmt.Errorf("mkdir stage target %s: %w", stagePath, err)
 		}
 	} else {
 		f, createErr := os.OpenFile(stagePath, os.O_CREATE|os.O_RDWR, 0o644)
 		if createErr != nil {
-			return "", "", false, fmt.Errorf("create stage file %s: %w", stagePath, createErr)
+			return false, fmt.Errorf("create stage file %s: %w", stagePath, createErr)
 		}
 		_ = f.Close()
 	}
 
 	if err := unix.MoveMount(treeFD, "", unix.AT_FDCWD, stagePath, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
 		_ = os.RemoveAll(stagePath)
-		return "", "", false, fmt.Errorf("move_mount %q: %w", rawSrc, err)
+		return false, fmt.Errorf("move_mount %q: %w", req.RawSrc, err)
 	}
-	return bindKey, stagePath, true, nil
+	return true, nil
 }
 
-func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
+// openOrCreateInRoot resolves cleanedAbsPath beneath rootFD, creating missing
+// directory components. For non-root workloads (uid != 0) each mkdirat runs
+// under setfsuid/setfsgid(uid, gid) so the kernel's own DAC checks decide
+// whether the workload user could have created it (EACCES otherwise) and new
+// directories are owned by the workload user, never by host root.
+func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32) (int, error) {
 	rel := strings.TrimPrefix(cleanedAbsPath, "/")
 	if rel == "" {
 		rel = "."
@@ -449,7 +731,7 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 				_ = unix.Close(curFD)
 				return -1, fmt.Errorf("open parent dir for %q: %w", cleanedAbsPath, openDirErr)
 			}
-			mkErr := unix.Mkdirat(dirFD, part, 0o755)
+			mkErr := mkdiratAs(dirFD, part, uid, gid)
 			_ = unix.Close(dirFD)
 			if mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
 				_ = unix.Close(curFD)
@@ -464,6 +746,17 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string) (int, error) {
 		curFD = nextFD
 	}
 	return curFD, nil
+}
+
+func mkdiratAs(dirFD int, name string, uid, gid uint32) error {
+	if uid == 0 {
+		return unix.Mkdirat(dirFD, name, 0o755)
+	}
+	if err := setFSCreds(uid, gid); err != nil {
+		return err
+	}
+	defer restoreFSCreds()
+	return unix.Mkdirat(dirFD, name, 0o755)
 }
 
 // UnmountStagedBind detaches and deletes a single staged bind mount.
@@ -486,19 +779,13 @@ func UnmountSubtree(prefix string) {
 		return
 	}
 	unmountSubtreeFromMountInfo("/proc/self/mountinfo", cleaned)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		if unix.Unshare(unix.CLONE_FS) != nil {
-			return
-		}
-		if setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS) != nil {
-			return
+	_ = runInNSWorker(func() error {
+		if err := setnsByPath("/proc/1/ns/mnt", unix.CLONE_NEWNS); err != nil {
+			return err
 		}
 		unmountSubtreeFromMountInfo("/proc/1/mountinfo", cleaned)
-	}()
-	<-done
+		return nil
+	})
 }
 
 func unmountSubtreeFromMountInfo(mountInfoPath, cleanedPrefix string) {
@@ -519,7 +806,7 @@ func unmountSubtreeFromMountInfo(mountInfoPath, cleanedPrefix string) {
 		if !ok {
 			continue
 		}
-		if mp == cleanedPrefix || strings.HasPrefix(mp, cleanedPrefix+"/") {
+		if pathHasPrefix(mp, cleanedPrefix) {
 			mounts = append(mounts, mp)
 		}
 	}

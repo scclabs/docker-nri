@@ -24,8 +24,8 @@ dataRoot: /var/lib/docker-nri
 lxcfsPath: /var/lib/lxcfs
 
 pluginName: docker-nri
-# Runs after 10-overlay-nri so injected guest mounts and stripped data mounts
-# compose cleanly with persistent container rootfs OverlayFS.
+# Must run after rootfs/volume NRI plugins with index < 20 so injected guest
+# mounts and stripped data mounts compose cleanly with their rootfs changes.
 pluginIdx: "20"
 
 priorityClassName: system-node-critical
@@ -58,14 +58,27 @@ logging:
 audit:
   enabled: false
 
-# Prometheus metrics endpoint (/metrics, /healthz, /readyz), headless Service, and ServiceMonitor.
+# Always-on in-process health endpoint (/healthz liveness, /readyz readiness)
+# used by kubelet httpGet probes. Exposes no metrics.
+health:
+  port: 9091
+
+# Prometheus metrics endpoint (/metrics, plus /healthz and /readyz), headless Service, and ServiceMonitor.
 metrics:
   enabled: true
   port: 9090
+  # Listen address for the metrics port inside the Pod network namespace.
+  bindAddress: "0.0.0.0"
   serviceMonitor:
     enabled: false
     interval: 30s
     labels: {}
+  # Restrict ingress to the metrics port to Prometheus namespaces. The health
+  # port stays reachable so kubelet probes keep working.
+  networkPolicy:
+    enabled: false
+    # Namespaces (by kubernetes.io/metadata.name) allowed to scrape metrics.
+    allowedNamespaces: []
 
 # Per-Pod storage quota defaults and BuildKit garbage collection settings.
 storage:
@@ -81,9 +94,9 @@ storage:
 # Per-Pod dockerd lazy-start, idle-stop, maintenance loop, and crash watchdog settings.
 lifecycle:
   # Defer per-Pod dockerd startup until first Docker API call when Pod annotation is unset.
-  defaultLazyStart: false
+  defaultLazyStart: true
   # Stop idle per-Pod dockerd after inactivity duration (e.g. "30m", empty = disabled).
-  defaultIdleTimeout: ""
+  defaultIdleTimeout: "15m"
   # Background maintenance interval for idle-stop, log rotation, and crash watchdog checks.
   maintenanceInterval: 15s
   # Maximum dockerd restarts allowed within watchdogWindow before halting restarts.
@@ -101,7 +114,8 @@ policy:
   allowedRegistries: []
   # Denylist of registry prefixes/globs (takes precedence over allowedRegistries).
   blockedRegistries: []
-  # Maximum running inner containers allowed per Pod (0 = unlimited).
+  # Maximum inner containers per Pod (0 = unlimited). Counts all containers,
+  # including exited ones; users reclaim slots with `docker container prune -f`.
   maxContainersPerPod: 0
   # Allow inner containers to request --net=host (redirected to the Pod's own NetNS).
   allowHostNetwork: true
@@ -115,6 +129,9 @@ policy:
   extraAllowedCapabilities: []
   # Additional character device glob patterns allowed from devices already present in the outer Pod /dev.
   allowedHostDevices: []
+  # Additional absolute container paths inner containers may never bind-mount
+  # (platform-specific protected directories, e.g. "/run/secrets/platform").
+  forbiddenBindPrefixes: []
 
 # Per-Pod dockerd networking, DNS, registry mirror, proxy, and logging settings.
 daemon:
@@ -151,10 +168,10 @@ daemon:
   logMaxFile: "3"
   # Graceful dockerd shutdown timeout in seconds.
   shutdownTimeout: 5
-  # Maximum concurrent layer downloads per dockerd (0 = dockerd default).
-  maxConcurrentDownloads: 0
-  # Maximum concurrent layer uploads per dockerd (0 = dockerd default).
-  maxConcurrentUploads: 0
+  # Maximum concurrent layer downloads per dockerd (0 = built-in default: 3).
+  maxConcurrentDownloads: 3
+  # Maximum concurrent layer uploads per dockerd (0 = built-in default: 2).
+  maxConcurrentUploads: 2
 
 # Custom registry CA/client TLS certificates mounted under /etc/docker-nri/certs.d/<host>/<file>.
 # Example:

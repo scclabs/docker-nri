@@ -24,6 +24,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 )
 
 const (
@@ -42,10 +44,40 @@ var sensitiveLogPathRedactor = strings.NewReplacer(
 	"/sys/fs/cgroup", "[REDACTED]",
 )
 
+// rotateLocks serializes RotateLogIfOversize per cleaned log path so the
+// spawn path and the periodic sweeper never interleave read/rename/truncate.
+var rotateLocks sync.Map // map[string]*sync.Mutex
+
+func rotateLockKey(logPath string) string {
+	key := filepath.Clean(logPath)
+	if abs, err := filepath.Abs(key); err == nil {
+		return abs
+	}
+	return key
+}
+
+func rotateLockFor(logPath string) *sync.Mutex {
+	mu, _ := rotateLocks.LoadOrStore(rotateLockKey(logPath), &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+// ForgetRotateLock drops the per-path mutex entry once a sandbox's log file has
+// been torn down so rotateLocks stays bounded across 100k+ sandbox lifetimes.
+func ForgetRotateLock(logPath string) {
+	if strings.TrimSpace(logPath) == "" {
+		return
+	}
+	rotateLocks.Delete(rotateLockKey(logPath))
+}
+
 // RotateLogIfOversize checks whether logPath exceeds maxBytes and, if so,
 // atomically archives the trailing keepTailBytes (default 256 KiB when <= 0) to
 // logPath+".1" before truncating logPath in place so open O_APPEND descriptors
 // continue writing cleanly without SIGPIPE.
+//
+// Rotation is serialized per path, and the size check, tail read and
+// truncation all go through a single O_RDWR|O_NOFOLLOW descriptor so a
+// concurrent rename/symlink swap of logPath cannot redirect the truncate.
 func RotateLogIfOversize(logPath string, maxBytes, keepTailBytes int64) (bool, error) {
 	if strings.TrimSpace(logPath) == "" || maxBytes <= 0 {
 		return false, nil
@@ -54,45 +86,32 @@ func RotateLogIfOversize(logPath string, maxBytes, keepTailBytes int64) (bool, e
 		keepTailBytes = defaultRotateKeepTailBytes
 	}
 
-	fi, err := os.Stat(logPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("docker-nri: stat log %s: %w", logPath, err)
-	}
-	if !fi.Mode().IsRegular() || fi.Size() <= maxBytes {
-		return false, nil
-	}
+	mu := rotateLockFor(logPath)
+	mu.Lock()
+	defer mu.Unlock()
 
-	f, err := os.Open(logPath)
+	f, err := os.OpenFile(logPath, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, fmt.Errorf("docker-nri: open log %s: %w", logPath, err)
 	}
-	curInfo, err := f.Stat()
+	defer func() { _ = f.Close() }()
+
+	fi, err := f.Stat()
 	if err != nil {
-		_ = f.Close()
 		return false, fmt.Errorf("docker-nri: stat open log %s: %w", logPath, err)
 	}
-	size := curInfo.Size()
-	if size <= maxBytes {
-		_ = f.Close()
+	size := fi.Size()
+	if !fi.Mode().IsRegular() || size <= maxBytes {
 		return false, nil
 	}
 
 	readSize := min(size, keepTailBytes)
-	offset := size - readSize
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		_ = f.Close()
-		return false, fmt.Errorf("docker-nri: seek log %s: %w", logPath, err)
-	}
 	buf := make([]byte, readSize)
-	n, readErr := io.ReadFull(f, buf)
-	_ = f.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+	n, readErr := f.ReadAt(buf, size-readSize)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return false, fmt.Errorf("docker-nri: read tail of %s: %w", logPath, readErr)
 	}
 	buf = buf[:n]
@@ -103,28 +122,35 @@ func RotateLogIfOversize(logPath string, maxBytes, keepTailBytes int64) (bool, e
 		return false, fmt.Errorf("docker-nri: create temp rotation file for %s: %w", logPath, err)
 	}
 	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
+	fail := func(format string, err error) (bool, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return false, fmt.Errorf(format, backupPath, err)
+	}
 
 	if _, err := tmp.Write(buf); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return false, fmt.Errorf("docker-nri: write rotated log %s: %w", backupPath, err)
+		return fail("docker-nri: write rotated log %s: %w", err)
+	}
+	// Carry over anything appended since the tail snapshot so the window in
+	// which concurrent writes are lost is limited to the final truncate.
+	if cur, sErr := f.Stat(); sErr == nil && cur.Size() > size {
+		if _, err := io.Copy(tmp, io.NewSectionReader(f, size, cur.Size()-size)); err != nil {
+			return fail("docker-nri: write rotated log %s: %w", err)
+		}
 	}
 	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return false, fmt.Errorf("docker-nri: chmod rotated log %s: %w", backupPath, err)
+		return fail("docker-nri: chmod rotated log %s: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		cleanup()
+		_ = os.Remove(tmpName)
 		return false, fmt.Errorf("docker-nri: close rotated log %s: %w", backupPath, err)
 	}
 	if err := os.Rename(tmpName, backupPath); err != nil {
-		cleanup()
+		_ = os.Remove(tmpName)
 		return false, fmt.Errorf("docker-nri: rename rotated log %s: %w", backupPath, err)
 	}
 
-	if err := os.Truncate(logPath, 0); err != nil {
+	if err := f.Truncate(0); err != nil {
 		return false, fmt.Errorf("docker-nri: truncate log %s: %w", logPath, err)
 	}
 	return true, nil

@@ -39,13 +39,12 @@ func TerminateProcess(int, time.Duration) {}
 
 func ProcessAlive(int) bool { return false }
 
+// WatchProcessExit requires pidfd support and is Linux-only.
+func WatchProcessExit(int, uint64, func()) (func(), error) {
+	return nil, errLinuxOnly
+}
+
 func CleanupPodCgroups(string, string) {}
-
-func PurgeContainerdNamespace(string, string, string) {}
-
-func SweepOrphanContainerdNamespaces(string, string, map[string]struct{}) {}
-
-func SweepOrphanContainerdNamespacesCount(string, string, map[string]struct{}) int { return 0 }
 
 func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
 	if dataDir == "" {
@@ -61,8 +60,4 @@ func StatfsVolumeBytes(dataDir string) (int64, int64, int64, bool) {
 	avail := int64(stfs.Bavail) * bsize
 	used := max(limit-free, 0)
 	return used, limit, avail, true
-}
-
-func MeasurePodStorageBytes(_, _, _, dataDir string) int64 {
-	return measureDirDiskBytes(dataDir)
 }

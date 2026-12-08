@@ -195,3 +195,120 @@ func TestMetricsConcurrentUpdatesAndScrapes(t *testing.T) {
 		t.Fatalf("expected 400 quota rejections, got:\n%s", rec.Body.String())
 	}
 }
+
+func TestMetricsProxyDurationHistogramAndMethodClassification(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetrics("0.4.0")
+	m.ObserveProxyRequest("GET", 200, 3*time.Millisecond)
+	m.ObserveProxyRequest(" get ", 404, 2*time.Second)
+	m.ObserveProxyRequest("BREW", 0, time.Millisecond)
+	m.IncPolicyDenial("max_containers")
+	m.IncPolicyDenial("")
+	m.IncDaemonSpawn("watchdog", "error")
+	m.IncDaemonSpawn("custom", "partial")
+	m.ObserveNRICallback("SomeFutureCallback", time.Millisecond, nil)
+
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`docker_nri_proxy_requests_total{method="GET",status_class="2xx"} 1`,
+		`docker_nri_proxy_requests_total{method="GET",status_class="4xx"} 1`,
+		`docker_nri_proxy_requests_total{method="OTHER",status_class="unknown"} 1`,
+		`# TYPE docker_nri_proxy_request_duration_seconds histogram`,
+		`docker_nri_proxy_request_duration_seconds_bucket{method="GET",le="0.005"} 1`,
+		`docker_nri_proxy_request_duration_seconds_bucket{method="GET",le="5"} 2`,
+		`docker_nri_proxy_request_duration_seconds_bucket{method="GET",le="+Inf"} 2`,
+		`docker_nri_proxy_request_duration_seconds_count{method="GET"} 2`,
+		`docker_nri_proxy_request_duration_seconds_sum{method="GET"} 2.003`,
+		`docker_nri_proxy_request_duration_seconds_count{method="OTHER"} 1`,
+		`docker_nri_policy_denials_total{reason="max_containers"} 1`,
+		`docker_nri_policy_denials_total{reason="unknown"} 1`,
+		`docker_nri_daemon_spawns_total{trigger="watchdog",result="error"} 1`,
+		`docker_nri_daemon_spawns_total{trigger="custom",result="partial"} 1`,
+		`docker_nri_nri_callback_total{callback="SomeFutureCallback",result="ok"} 1`,
+		`docker_nri_nri_callback_duration_seconds_count{callback="SomeFutureCallback"} 1`,
+		`docker_nri_quota_rejections_total Docker API storage write requests`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics output missing %q\n---\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `method="POST"`) {
+		t.Fatalf("zero-valued series must not be emitted:\n%s", body)
+	}
+}
+
+func TestMetricsHotPathZeroAllocs(t *testing.T) {
+	m := NewMetrics("0.4.0")
+	cases := map[string]func(){
+		"IncProxyRequest":     func() { m.IncProxyRequest("GET", 200) },
+		"ObserveProxyRequest": func() { m.ObserveProxyRequest("POST", 201, time.Millisecond) },
+		"ObserveNRICallback":  func() { m.ObserveNRICallback("CreateContainer", time.Millisecond, nil) },
+		"IncPolicyDenial":     func() { m.IncPolicyDenial("registry") },
+		"IncDaemonSpawn":      func() { m.IncDaemonSpawn("lazy", "ok") },
+		"ObserveDaemonReady":  func() { m.ObserveDaemonReady(time.Second) },
+	}
+	for name, fn := range cases {
+		if allocs := testing.AllocsPerRun(1000, fn); allocs != 0 {
+			t.Errorf("%s allocates %.1f per op, want 0", name, allocs)
+		}
+	}
+}
+
+func TestNewHealthHandlerServesProbesOnly(t *testing.T) {
+	t.Parallel()
+
+	var ready atomic.Bool
+	probe := func(h http.Handler, p string) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		return rec.Code
+	}
+	h := NewHealthHandler(ready.Load)
+	if c := probe(h, "/healthz"); c != http.StatusOK {
+		t.Fatalf("/healthz = %d, want 200", c)
+	}
+	if c := probe(h, "/readyz"); c != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz (not ready) = %d, want 503", c)
+	}
+	ready.Store(true)
+	if c := probe(h, "/readyz"); c != http.StatusOK {
+		t.Fatalf("/readyz (ready) = %d, want 200", c)
+	}
+	if c := probe(h, "/metrics"); c != http.StatusNotFound {
+		t.Fatalf("/metrics on health-only handler = %d, want 404", c)
+	}
+	if c := probe(NewHealthHandler(nil), "/readyz"); c != http.StatusOK {
+		t.Fatalf("/readyz with nil ready func = %d, want 200", c)
+	}
+}
+
+func BenchmarkMetricsIncProxyRequestParallel(b *testing.B) {
+	m := NewMetrics("bench")
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			m.IncProxyRequest("GET", 200)
+		}
+	})
+}
+
+func BenchmarkMetricsObserveProxyRequestParallel(b *testing.B) {
+	m := NewMetrics("bench")
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			m.ObserveProxyRequest("POST", 201, 3*time.Millisecond)
+		}
+	})
+}
+
+func BenchmarkObserveNRICallback(b *testing.B) {
+	m := NewMetrics("bench")
+	b.ReportAllocs()
+	for b.Loop() {
+		m.ObserveNRICallback("CreateContainer", 12*time.Millisecond, nil)
+	}
+}

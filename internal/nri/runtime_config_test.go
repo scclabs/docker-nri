@@ -45,7 +45,7 @@ func TestLoadRuntimeConfigDefaultsAndPartialOverride(t *testing.T) {
 	if def.EffectiveMaintenanceInterval() != 15*time.Second ||
 		def.EffectiveWatchdogWindow() != 5*time.Minute ||
 		def.EffectiveWatchdogMaxRestarts() != 5 ||
-		def.EffectiveDefaultIdleTimeout() != 0 {
+		def.EffectiveDefaultIdleTimeout() != 15*time.Minute || !def.Lifecycle.DefaultLazyStart {
 		t.Fatalf("unexpected default Lifecycle settings: %+v", def.Lifecycle)
 	}
 	if !def.EffectiveAllowHostNetwork() || !def.EffectiveAllowHostPID() ||
@@ -127,7 +127,9 @@ func TestRuntimeConfigValidationErrors(t *testing.T) {
 		{"bad device path", func(c *RuntimeConfig) { c.Policy.AllowedHostDevices = []string{"/etc/passwd"} }},
 		{"traversal device path", func(c *RuntimeConfig) { c.Policy.AllowedHostDevices = []string{"/dev/../etc/shadow"} }},
 		{"bad ipv4 bip", func(c *RuntimeConfig) { c.Daemon.BIP = "fd00::1/64" }},
-		{"bad pool size", func(c *RuntimeConfig) { c.Daemon.DefaultAddressPools = []DaemonAddressPool{{Base: "198.19.0.0/16", Size: 8}} }},
+		{"bad pool size", func(c *RuntimeConfig) {
+			c.Daemon.DefaultAddressPools = []DaemonAddressPool{{Base: "198.19.0.0/16", Size: 8}}
+		}},
 		{"bad ipv6 cidr", func(c *RuntimeConfig) { c.Daemon.FixedCIDRV6 = "10.0.0.0/8" }},
 		{"bad dns ip", func(c *RuntimeConfig) { c.Daemon.DNS = []string{"not-ip"} }},
 		{"bad mirror url", func(c *RuntimeConfig) { c.Daemon.RegistryMirrors = []string{"ftp://mirror"} }},
@@ -227,7 +229,7 @@ func TestBuildDockerDaemonConfigAndHelpers(t *testing.T) {
 		PrivateDir:        "/run/docker-nri/pod-test/private",
 		DataDir:           "/var/lib/docker-nri/pod-test",
 		StorageLimitBytes: 40 << 30,
-		DaemonTemplate:    rc.ToDaemonTemplate(),
+		Daemon:            &rc.Daemon,
 	}
 	dc := BuildDockerDaemonConfig(pol, "/opt/docker-nri", "/run/containerd/containerd.sock", "/run/docker-nri/pod-test/private/daemon.sock", "/run/docker-nri/pod-test/private/exec", 1450,
 		[]string{"https://mirror-b.local", "http://10.0.0.5:5000"}, []string{"10.0.0.5:5000"})
@@ -248,7 +250,8 @@ func TestBuildDockerDaemonConfigAndHelpers(t *testing.T) {
 	// Persistent mode with BuildKit GC disabled.
 	disabled := false
 	pol.PersistentData = true
-	pol.DaemonTemplate.BuildKitGCEnabled = &disabled
+	_ = disabled
+	pol.BuildKitGCDisabled = true
 	dcPersist := BuildDockerDaemonConfig(pol, "/opt/docker-nri", "/run/containerd/containerd.sock", "/d.sock", "/exec", 1500, nil, nil)
 	if dcPersist.StorageDriver != "overlay2" || dcPersist.Features["containerd-snapshotter"] || dcPersist.Builder != nil {
 		t.Fatalf("unexpected persistent DaemonConfig: %+v", dcPersist)

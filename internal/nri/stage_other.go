@@ -22,19 +22,31 @@ import "errors"
 
 var errLinuxOnly = errors.New("docker-nri mount staging requires linux")
 
+// BindStageRequest describes one inner-container bind source to stage.
+type BindStageRequest struct {
+	WorkloadPID        int
+	WorkloadStartTicks uint64
+	BindsDir           string
+	RawSrc             string
+	StageName          string
+	Forbidden          []string
+	HostForbidden      []string
+	UID, GID           uint32
+}
+
 func EnsureSharedRuntimeRoot(string) error { return errLinuxOnly }
 
 func BindMountDataDisk(string, string) error { return errLinuxOnly }
 
 func PrepareGuestClientMounts(string, string) error { return errLinuxOnly }
 
-func EnforceGuestReadOnlyInContainerNS(int, string) {}
+func EnforceGuestReadOnlyInContainerNS(int, uint64, string) {}
 
-func StageContainerBind(int, string, string, string) (string, string, bool, error) {
+func StageContainerBind(BindStageRequest) (string, string, bool, error) {
 	return "", "", false, errLinuxOnly
 }
 
-func StagePodShm(int, string) error { return nil }
+func StagePodShm(int, uint64, string) error { return nil }
 
 func UnmountStagedBind(string) error { return nil }
 

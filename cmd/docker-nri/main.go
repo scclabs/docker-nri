@@ -17,18 +17,23 @@ limitations under the License.
 // Command docker-nri provides Pod-scoped sandboxed Docker Engine instances
 // via containerd NRI without privileged containers or Kubernetes UserNS.
 //
-// The same static binary serves four modes:
+// The same static binary serves three modes:
 //   - default daemon: installs the host bundle into /opt/docker-nri and serves
 //     containerd NRI events (20-docker-nri) + per-Pod HTTP ReverseProxies.
 //   - docker-nri-runc / runc / buildkit-runc (by argv[0] or --runc-wrapper):
 //     sanitizes OCI config.json / process specs before exec'ing host runc.
 //   - --spawn-daemon: joins the Pod's NetNS, cgroup, and private MountNS before
 //     exec'ing per-Pod dockerd.
-//   - --health-check: verifies NRI socket and readiness file.
+//
+// All policy, logging, audit, metrics, storage, lifecycle, and daemon.json
+// settings come exclusively from the RuntimeConfig file (--config-file); CLI
+// flags only locate host infrastructure.
 package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,10 +47,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/containerd/nri/pkg/api"
 	"github.com/containerd/nri/pkg/stub"
 
 	"github.com/scclabs/docker-nri/internal/nri"
@@ -56,111 +65,67 @@ var version = "dev"
 
 const (
 	defaultSocketPath = "/var/run/nri/nri.sock"
-	defaultReadyFile  = "/tmp/docker-nri.ready"
 	defaultPluginName = "docker-nri"
 	defaultPluginIdx  = "20"
 	defaultBundleSrc  = "/bundle"
+	bundleStampName   = ".bundle-stamp"
 )
 
 type cliOptions struct {
-	spawnDaemon         bool
-	healthCheck         bool
-	showVersion         bool
-	socketPath          string
-	readyFile           string
-	pluginName          string
-	pluginIdx           string
-	optDir              string
-	bundleSrc           string
-	runtimeRoot         string
-	dataRoot            string
-	containerdSock      string
-	lxcfsRoot           string
-	policyFile          string
-	daemonSock          string
-	configFile          string
-	metricsAddr         string
-	logLevel            string
-	logFormat           string
-	auditLog            bool
-	maxStorageLimit     string
-	defaultStorageLimit string
-	registryCertsDir    string
+	spawnDaemon    bool
+	showVersion    bool
+	socketPath     string
+	pluginName     string
+	pluginIdx      string
+	optDir         string
+	bundleSrc      string
+	runtimeRoot    string
+	dataRoot       string
+	containerdSock string
+	lxcfsRoot      string
+	policyFile     string
+	daemonSock     string
+	configFile     string
 }
 
 func main() {
-	// Pin main() to M0 (the TGID leader thread) so disposable goroutines that
-	// call runtime.LockOSThread() + setns(CLONE_NEWNS) never run on M0 and
-	// never mutate /proc/<tgid>/ns/mnt used by kubelet exec probes.
+	// Pin main() to M0 (the TGID leader thread) so namespace worker threads
+	// that call runtime.LockOSThread() + setns(CLONE_NEWNS) never run on M0 and
+	// never mutate /proc/<tgid>/ns/mnt.
 	runtime.LockOSThread()
 	os.Exit(run(os.Args[0], os.Args[1:]))
 }
 
-func parseCLIOptions(args []string) (cliOptions, map[string]bool, error) {
+func parseCLIOptions(args []string) (cliOptions, error) {
 	fsFlags := flag.NewFlagSet("docker-nri", flag.ContinueOnError)
 	var opts cliOptions
 
 	fsFlags.BoolVar(&opts.spawnDaemon, "spawn-daemon", false, "Internal helper: enter Pod namespaces/cgroup and exec dockerd.")
-	fsFlags.BoolVar(&opts.healthCheck, "health-check", false, "Check daemon readiness and exit 0 when healthy.")
 	fsFlags.BoolVar(&opts.showVersion, "version", false, "Print version and exit.")
 	fsFlags.StringVar(&opts.socketPath, "socket-path", defaultSocketPath, "Path to containerd NRI socket.")
-	fsFlags.StringVar(&opts.readyFile, "ready-file", defaultReadyFile, "Local readiness file written while connected to NRI.")
 	fsFlags.StringVar(&opts.pluginName, "plugin-name", defaultPluginName, "NRI plugin name.")
-	fsFlags.StringVar(&opts.pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits, after 10-overlay-nri).")
+	fsFlags.StringVar(&opts.pluginIdx, "plugin-idx", defaultPluginIdx, "NRI plugin index (two digits; must run after rootfs/volume NRI plugins with index < 20).")
 	fsFlags.StringVar(&opts.optDir, "opt-dir", nri.DefaultHostOptDir, "Host directory where dockerd, docker-nri-runc, and static clients are installed.")
-	fsFlags.StringVar(&opts.bundleSrc, "bundle-src", defaultBundleSrc, "In-image bundle directory copied into --opt-dir at startup.")
+	fsFlags.StringVar(&opts.bundleSrc, "bundle-src", defaultBundleSrc, "In-image bundle directory installed into --opt-dir at startup.")
 	fsFlags.StringVar(&opts.runtimeRoot, "runtime-root", nri.DefaultRuntimeRoot, "Host runtime directory for per-Pod sockets and staged mounts.")
 	fsFlags.StringVar(&opts.dataRoot, "data-root", nri.DefaultDataRoot, "Host directory for per-Pod dockerd data-root.")
 	fsFlags.StringVar(&opts.containerdSock, "containerd-sock", nri.DefaultContainerdSock, "Host containerd gRPC socket.")
 	fsFlags.StringVar(&opts.lxcfsRoot, "lxcfs-root", nri.DefaultLXCFSRoot, "Host LXCFS FUSE mountpoint auto-injected when active (\"-\" to disable).")
-	fsFlags.StringVar(&opts.policyFile, "policy-file", "", "Path to policy.json (--spawn-daemon mode).")
-	fsFlags.StringVar(&opts.daemonSock, "daemon-sock", "", "Path to daemon.sock (--spawn-daemon mode).")
-	fsFlags.StringVar(&opts.configFile, "config-file", "", "Path to RuntimeConfig JSON file.")
-	fsFlags.StringVar(&opts.metricsAddr, "metrics-addr", "", "HTTP listen address for /metrics, /healthz, and /readyz (overrides config.json).")
-	fsFlags.StringVar(&opts.logLevel, "log-level", "", "Structured log level: debug, info, warn, error (overrides config.json).")
-	fsFlags.StringVar(&opts.logFormat, "log-format", "", "Structured log format: text or json (overrides config.json).")
-	fsFlags.BoolVar(&opts.auditLog, "audit-log", false, "Enable structured security and lifecycle audit log events.")
-	fsFlags.StringVar(&opts.maxStorageLimit, "max-storage-limit", "", "Maximum allowed ephemeral storage-limit annotation (overrides config.json).")
-	fsFlags.StringVar(&opts.defaultStorageLimit, "default-storage-limit", "", "Default ephemeral storage-limit when annotation is unset (overrides config.json).")
-	fsFlags.StringVar(&opts.registryCertsDir, "registry-certs-dir", "", "Directory containing per-registry TLS certs (overrides config.json).")
+	fsFlags.StringVar(&opts.policyFile, "policy-file", "", "Internal: path to policy.json (--spawn-daemon mode).")
+	fsFlags.StringVar(&opts.daemonSock, "daemon-sock", "", "Internal: path to daemon.sock (--spawn-daemon mode).")
+	fsFlags.StringVar(&opts.configFile, "config-file", "", "Path to the RuntimeConfig JSON file (single source of policy).")
 
 	if err := fsFlags.Parse(args); err != nil {
-		return opts, nil, err
+		return opts, err
 	}
-	visited := make(map[string]bool)
-	fsFlags.Visit(func(f *flag.Flag) {
-		visited[f.Name] = true
-	})
-	return opts, visited, nil
+	return opts, nil
 }
 
-func resolveRuntimeConfig(opts cliOptions, visited map[string]bool) (*nri.RuntimeConfig, error) {
-	rc, err := nri.LoadRuntimeConfig(opts.configFile)
+// loadRuntimeConfig loads and validates the RuntimeConfig from path.
+func loadRuntimeConfig(path string) (*nri.RuntimeConfig, error) {
+	rc, err := nri.LoadRuntimeConfig(path)
 	if err != nil {
 		return nil, err
-	}
-	if visited["metrics-addr"] || opts.metricsAddr != "" {
-		rc.Metrics.Addr = opts.metricsAddr
-	}
-	if visited["log-level"] || opts.logLevel != "" {
-		rc.Logging.Level = opts.logLevel
-	}
-	if visited["log-format"] || opts.logFormat != "" {
-		rc.Logging.Format = opts.logFormat
-	}
-	if visited["audit-log"] {
-		rc.Audit.Enabled = opts.auditLog
-	} else if opts.auditLog {
-		rc.Audit.Enabled = true
-	}
-	if visited["max-storage-limit"] || opts.maxStorageLimit != "" {
-		rc.Storage.MaxLimit = opts.maxStorageLimit
-	}
-	if visited["default-storage-limit"] || opts.defaultStorageLimit != "" {
-		rc.Storage.DefaultLimit = opts.defaultStorageLimit
-	}
-	if visited["registry-certs-dir"] || opts.registryCertsDir != "" {
-		rc.Daemon.RegistryCertsDir = opts.registryCertsDir
 	}
 	if err := rc.Validate(); err != nil {
 		return nil, err
@@ -177,16 +142,13 @@ func run(argv0 string, args []string) int {
 		return runcwrap.Run(args[1:])
 	}
 
-	opts, visited, err := parseCLIOptions(args)
+	opts, err := parseCLIOptions(args)
 	if err != nil {
 		return 2
 	}
 	if opts.showVersion {
 		fmt.Println(version)
 		return 0
-	}
-	if opts.healthCheck {
-		return runHealthCheck(opts.socketPath, opts.readyFile)
 	}
 	if opts.spawnDaemon {
 		if err := nri.RunSpawnDaemon(opts.optDir, opts.containerdSock, opts.policyFile, opts.daemonSock); err != nil {
@@ -195,7 +157,7 @@ func run(argv0 string, args []string) int {
 		}
 		return 0
 	}
-	rc, err := resolveRuntimeConfig(opts, visited)
+	rc, err := loadRuntimeConfig(opts.configFile)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "docker-nri config: %v\n", err)
 		return 1
@@ -203,40 +165,61 @@ func run(argv0 string, args []string) int {
 	return runDaemon(opts, rc)
 }
 
-func runHealthCheck(socketPath, readyFile string) int {
-	if _, err := os.Stat(readyFile); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "docker-nri not ready: %v\n", err)
-		return 1
-	}
-	fi, err := os.Stat(socketPath)
-	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "docker-nri NRI socket missing: %v\n", err)
-		return 1
-	}
-	if fi.Mode()&os.ModeSocket == 0 {
-		_, _ = fmt.Fprintf(os.Stderr, "docker-nri path is not a unix socket: %s\n", socketPath)
-		return 1
-	}
-	return 0
-}
-
-func startMetricsServer(addr string, m *nri.Metrics, logger *slog.Logger) (*http.Server, net.Listener, error) {
+// startHTTPServer serves handler on addr in the background.
+func startHTTPServer(name, addr string, handler http.Handler, logger *slog.Logger) (*http.Server, net.Listener, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, nil, err
 	}
 	srv := &http.Server{
-		Handler:           m.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			if logger != nil {
-				logger.Error("Metrics HTTP server exited", "addr", addr, "error", err)
+				logger.Error("HTTP server exited", "server", name, "addr", addr, "error", err)
 			}
 		}
 	}()
 	return srv, ln, nil
+}
+
+// startMetricsServer serves /metrics, /healthz, and /readyz.
+func startMetricsServer(addr string, m *nri.Metrics, logger *slog.Logger) (*http.Server, net.Listener, error) {
+	return startHTTPServer("metrics", addr, m.Handler(), logger)
+}
+
+// startHealthServer serves only /healthz and /readyz (kubelet httpGet probes).
+func startHealthServer(addr string, ready func() bool, logger *slog.Logger) (*http.Server, net.Listener, error) {
+	return startHTTPServer("health", addr, nri.NewHealthHandler(ready), logger)
+}
+
+func shutdownServer(srv *http.Server) {
+	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = srv.Shutdown(shutCtx)
+	cancel()
+}
+
+// syncReadyPlugin wraps the Plugin so readiness flips true only once the NRI
+// Synchronize of the current connection (re-listening every recovered Pod
+// docker.sock) has completed.
+type syncReadyPlugin struct {
+	*nri.Plugin
+	onSynchronized atomic.Pointer[func()]
+}
+
+func (s *syncReadyPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
+	upd, err := s.Plugin.Synchronize(ctx, pods, containers)
+	if err == nil {
+		if fn := s.onSynchronized.Load(); fn != nil {
+			(*fn)()
+		}
+	}
+	return upd, err
 }
 
 func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
@@ -252,7 +235,9 @@ func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 		logger.Info(fmt.Sprintf(format, args...))
 	}
 
-	if err := installHostBundle(opts.bundleSrc, opts.optDir); err != nil {
+	installStart := time.Now()
+	unchanged, err := installHostBundle(opts.bundleSrc, opts.optDir)
+	if err != nil {
 		logger.Error("Failed to install host bundle", "optDir", opts.optDir, "error", err)
 		return 1
 	}
@@ -270,21 +255,26 @@ func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 		logger.Error("Failed to prepare shared data root", "dataRoot", opts.dataRoot, "error", err)
 		return 1
 	}
-	logger.Info("Installed docker-nri bundle", "optDir", opts.optDir, "runtimeRoot", opts.runtimeRoot, "version", version)
+	logger.Info("Installed docker-nri bundle", "optDir", opts.optDir, "runtimeRoot", opts.runtimeRoot,
+		"version", version, "unchanged", unchanged, "duration", time.Since(installStart).String())
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	defer func() { _ = os.Remove(opts.readyFile) }()
+
+	// B8: in-process readiness, true only after the current NRI connection's
+	// Synchronize completed; false on disconnect or shutdown signal.
+	var nriReady atomic.Bool
+	go func() {
+		<-ctx.Done()
+		nriReady.Store(false)
+	}()
 
 	auditLogger := &nri.AuditLogger{
 		Logger:  logger,
 		Enabled: rc.Audit.Enabled,
 	}
 	metrics := nri.NewMetrics(version)
-	metrics.ReadyFn = func() bool {
-		_, err := os.Stat(opts.readyFile)
-		return err == nil
-	}
+	metrics.ReadyFn = nriReady.Load
 
 	p := &nri.Plugin{
 		HostOptDir:     opts.optDir,
@@ -301,31 +291,49 @@ func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 	}
 	metrics.SnapshotFn = p.MetricsSnapshot
 
-	if rc.Metrics.Addr != "" {
-		metricsSrv, ln, err := startMetricsServer(rc.Metrics.Addr, metrics, logger)
+	healthAddr := rc.EffectiveHealthAddr()
+	metricsAddr := strings.TrimSpace(rc.Metrics.Addr)
+	if metricsAddr != healthAddr {
+		healthSrv, ln, err := startHealthServer(healthAddr, nriReady.Load, logger)
 		if err != nil {
-			logger.Error("Failed to start metrics HTTP server", "addr", rc.Metrics.Addr, "error", err)
+			logger.Error("Failed to start health HTTP server", "addr", healthAddr, "error", err)
 			return 1
 		}
-		logger.Info("Listening for Prometheus metrics and health probes", "addr", ln.Addr().String())
-		defer func() {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = metricsSrv.Shutdown(shutCtx)
-			cancel()
-		}()
+		logger.Info("Listening for health probes", "addr", ln.Addr().String())
+		defer shutdownServer(healthSrv)
+	}
+	if metricsAddr != "" {
+		metricsSrv, ln, err := startMetricsServer(metricsAddr, metrics, logger)
+		if err != nil {
+			logger.Error("Failed to start metrics HTTP server", "addr", metricsAddr, "error", err)
+			return 1
+		}
+		logger.Info("Listening for Prometheus metrics", "addr", ln.Addr().String())
+		defer shutdownServer(metricsSrv)
 	}
 
 	go p.RunMaintenanceLoop(ctx)
 
+	handler := &syncReadyPlugin{Plugin: p}
 	for {
-		_ = os.Remove(opts.readyFile)
+		nriReady.Store(false)
 		closed := make(chan struct{})
 		var closeOnce sync.Once
-		s, err := stub.New(p,
+		var connected atomic.Bool
+		connected.Store(true)
+		onSync := func() {
+			if connected.Load() && ctx.Err() == nil {
+				nriReady.Store(true)
+			}
+		}
+		handler.onSynchronized.Store(&onSync)
+		s, err := stub.New(handler,
 			stub.WithPluginName(opts.pluginName),
 			stub.WithPluginIdx(opts.pluginIdx),
 			stub.WithSocketPath(opts.socketPath),
 			stub.WithOnClose(func() {
+				connected.Store(false)
+				nriReady.Store(false)
 				logger.Warn("NRI connection closed; will reconnect")
 				closeOnce.Do(func() { close(closed) })
 			}),
@@ -347,22 +355,18 @@ func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 			}
 			continue
 		}
-
-		if err := os.WriteFile(opts.readyFile, []byte(version+"\n"), 0o644); err != nil {
-			logger.Warn("Could not write readiness file", "readyFile", opts.readyFile, "error", err)
-		}
 		logger.Info("Connected to containerd NRI", "socket", opts.socketPath, "plugin", opts.pluginIdx+"-"+opts.pluginName)
 
 		select {
 		case <-ctx.Done():
-			_ = os.Remove(opts.readyFile)
+			nriReady.Store(false)
 			s.Stop()
 			s.Wait()
 			p.CloseListenersGracefully()
 			logger.Info("Shut down docker-nri cleanly (live Pod daemons preserved)")
 			return 0
 		case <-closed:
-			_ = os.Remove(opts.readyFile)
+			nriReady.Store(false)
 			s.Wait()
 			if !sleepOrDone(ctx, time.Second) {
 				p.CloseListenersGracefully()
@@ -383,50 +387,179 @@ func sleepOrDone(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func installHostBundle(bundleSrc, optDir string) error {
+// installHostBundle installs the self binary and in-image bundle into optDir.
+// A .bundle-stamp fingerprint (version + self binary identity + bundle tree
+// signature) makes restarts O(1): when it matches and the installed targets
+// exist, nothing is copied. It reports whether installation was skipped.
+func installHostBundle(bundleSrc, optDir string) (bool, error) {
 	if optDir == "" {
-		return nil
+		return true, nil
 	}
 	selfPath, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("locate executable: %w", err)
+		return false, fmt.Errorf("locate executable: %w", err)
+	}
+	selfInfo, err := os.Stat(selfPath)
+	if err != nil {
+		return false, fmt.Errorf("stat executable: %w", err)
 	}
 	binDir := filepath.Join(optDir, "bin")
 	shimDir := filepath.Join(optDir, "shim-bin")
+	daemonDst := filepath.Join(binDir, "docker-nri")
+	runcWrapperDst := filepath.Join(binDir, "docker-nri-runc")
+	stampPath := filepath.Join(optDir, bundleStampName)
+
+	bundleSig, bundleFiles, err := bundleSignature(bundleSrc)
+	if err != nil {
+		return false, err
+	}
+	key := bundleStampKey(selfInfo, bundleSig)
+	if stampMatches(stampPath, key) && bundleInstalled(optDir, daemonDst, selfInfo.Size(), bundleFiles) {
+		return true, nil
+	}
+
 	clientBinDir := filepath.Join(optDir, "client", "bin")
 	clientPluginDir := filepath.Join(optDir, "client", "cli-plugins")
 	for _, d := range []string{binDir, shimDir, clientBinDir, clientPluginDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
-			return fmt.Errorf("mkdir %s: %w", d, err)
+			return false, fmt.Errorf("mkdir %s: %w", d, err)
 		}
 	}
 
-	// Install self as both docker-nri and docker-nri-runc.
-	daemonDst := filepath.Join(binDir, "docker-nri")
-	runcWrapperDst := filepath.Join(binDir, "docker-nri-runc")
+	// Install self once; docker-nri-runc is a relative symlink to it (argv[0]
+	// basename dispatch selects the runc wrapper mode).
 	if err := copyBinaryAtomic(selfPath, daemonDst); err != nil {
-		return err
+		return false, err
 	}
-	if err := copyBinaryAtomic(selfPath, runcWrapperDst); err != nil {
-		return err
+	if err := symlinkAtomic("docker-nri", runcWrapperDst); err != nil {
+		return false, err
 	}
 
 	// Install shim-bin/{runc,buildkit-runc} -> /opt/docker-nri/bin/docker-nri-runc
 	// so BuildKit embedded in dockerd is also routed through docker-nri-runc.
 	for _, shimName := range []string{"runc", "buildkit-runc"} {
 		if err := symlinkAtomic(runcWrapperDst, filepath.Join(shimDir, shimName)); err != nil {
-			return err
+			return false, err
+		}
+	}
+	// Remove the containerd CLI shipped by v0.3 bundles (replaced by native gRPC).
+	_ = os.Remove(filepath.Join(binDir, "ctr"))
+
+	if len(bundleFiles) > 0 {
+		if err := copyTreeBinaries(bundleSrc, optDir); err != nil {
+			return false, err
 		}
 	}
 
-	if bundleSrc != "" {
-		if _, err := os.Stat(bundleSrc); err == nil {
-			if err := copyTreeBinaries(bundleSrc, optDir); err != nil {
-				return err
-			}
+	sum, err := fileSHA256(daemonDst)
+	if err != nil {
+		return false, err
+	}
+	stamp := key + "sha256 " + sum + "\n"
+	if err := writeFileAtomic(stampPath, []byte(stamp), 0o644); err != nil {
+		return false, fmt.Errorf("write bundle stamp: %w", err)
+	}
+	return false, nil
+}
+
+// bundleStampKey identifies the installed content without hashing it.
+func bundleStampKey(selfInfo os.FileInfo, bundleSig string) string {
+	return "version " + version + "\n" +
+		"self " + strconv.FormatInt(selfInfo.Size(), 10) + " " + strconv.FormatInt(selfInfo.ModTime().UnixNano(), 10) + "\n" +
+		"bundle " + bundleSig + "\n"
+}
+
+func stampMatches(stampPath, key string) bool {
+	raw, err := os.ReadFile(stampPath)
+	return err == nil && strings.HasPrefix(string(raw), key)
+}
+
+// bundleSignature fingerprints bundleSrc by relative path, size, mode, and
+// mtime of every non-directory entry (no content reads).
+func bundleSignature(bundleSrc string) (string, []string, error) {
+	if bundleSrc == "" {
+		return "none", nil, nil
+	}
+	if _, err := os.Stat(bundleSrc); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "none", nil, nil
+		}
+		return "", nil, err
+	}
+	h := sha256.New()
+	var files []string
+	err := filepath.WalkDir(bundleSrc, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rErr := filepath.Rel(bundleSrc, p)
+		if rErr != nil || rel == "." || d.IsDir() {
+			return rErr
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return iErr
+		}
+		_, _ = fmt.Fprintf(h, "%s\x00%d\x00%o\x00%d\n", rel, info.Size(), info.Mode(), info.ModTime().UnixNano())
+		files = append(files, rel)
+		return nil
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("scan bundle %s: %w", bundleSrc, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), files, nil
+}
+
+func bundleInstalled(optDir, daemonDst string, selfSize int64, bundleFiles []string) bool {
+	if fi, err := os.Stat(daemonDst); err != nil || fi.Size() != selfSize {
+		return false
+	}
+	for _, rel := range []string{"bin/docker-nri-runc", "shim-bin/runc", "shim-bin/buildkit-runc"} {
+		if _, err := os.Stat(filepath.Join(optDir, rel)); err != nil {
+			return false
 		}
 	}
-	return nil
+	for _, rel := range bundleFiles {
+		if _, err := os.Lstat(filepath.Join(optDir, rel)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func fileSHA256(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeFileAtomic(dst string, data []byte, perm fs.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Chmod(perm)
+	}
+	if cErr := tmp.Close(); err == nil {
+		err = cErr
+	}
+	if err == nil {
+		err = os.Rename(tmpName, dst)
+	}
+	if err != nil {
+		_ = os.Remove(tmpName)
+	}
+	return err
 }
 
 func copyTreeBinaries(srcRoot, dstRoot string) error {
@@ -497,6 +630,9 @@ func copyBinaryAtomic(srcPath, dstPath string) error {
 }
 
 func symlinkAtomic(target, linkPath string) error {
+	if cur, err := os.Readlink(linkPath); err == nil && cur == target {
+		return nil
+	}
 	tmp := linkPath + ".tmp"
 	_ = os.Remove(tmp)
 	if err := os.Symlink(target, tmp); err != nil {
