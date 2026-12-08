@@ -1301,6 +1301,7 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 	if att != nil && att.state.PID > 1 {
 		targetPID = att.state.PID
 	}
+	managedPIDs := attachmentPIDsLocked(entry)
 	entry.mu.Unlock()
 
 	if targetPID > 1 {
@@ -1314,9 +1315,40 @@ func (p *Plugin) UpdateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		}
 	}
 	if podCg != "" {
-		_ = SyncPodCgroupLimitsWithCap(p.cgroupRoot(), podCg, ctrCg, res, p.runtimeConfig().Policy.DefaultInnerPidsLimit)
+		_ = SyncPodCgroupLimitsManaged(p.cgroupRoot(), podCg, ctrCg, p.managedContainerCgroups(managedPIDs), res, p.runtimeConfig().Policy.DefaultInnerPidsLimit)
 	}
 	return nil, nil
+}
+
+// attachmentPIDsLocked returns the workload PIDs of all attached containers
+// (B4: the Pod dockerd's cgroup budget is the sum of their limits).
+// entry.mu must be held.
+func attachmentPIDsLocked(entry *podEntry) []int {
+	pids := make([]int, 0, len(entry.attachments)+1)
+	for _, a := range entry.attachments {
+		if a != nil && a.state.PID > 1 {
+			pids = append(pids, a.state.PID)
+		}
+	}
+	if len(pids) == 0 && entry.state.Policy.WorkloadPID > 1 {
+		pids = append(pids, entry.state.Policy.WorkloadPID)
+	}
+	return pids
+}
+
+// managedContainerCgroups resolves each attached workload PID to its container
+// cgroup; unresolvable (exited) PIDs are skipped.
+func (p *Plugin) managedContainerCgroups(pids []int) []string {
+	if len(pids) < 2 {
+		return nil
+	}
+	out := make([]string, 0, len(pids))
+	for _, pid := range pids {
+		if _, ctrCg, err := ResolvePodCgroupsWithProc(pid, p.procRoot(), p.cgroupRoot()); err == nil && ctrCg != "" {
+			out = append(out, ctrCg)
+		}
+	}
+	return out
 }
 
 // PostUpdateContainer re-converges cgroup limits after containerd finishes
@@ -1356,6 +1388,7 @@ func (p *Plugin) PostUpdateContainer(_ context.Context, pod *api.PodSandbox, ctr
 	if att != nil && att.state.PID > 1 {
 		targetPID = att.state.PID
 	}
+	managedPIDs := attachmentPIDsLocked(entry)
 	entry.mu.Unlock()
 
 	if targetPID > 1 {
@@ -1372,7 +1405,7 @@ func (p *Plugin) PostUpdateContainer(_ context.Context, pod *api.PodSandbox, ctr
 		return nil
 	}
 
-	_ = SyncPodCgroupLimitsWithCap(p.cgroupRoot(), podCg, ctrCg, nil, p.runtimeConfig().Policy.DefaultInnerPidsLimit)
+	_ = SyncPodCgroupLimitsManaged(p.cgroupRoot(), podCg, ctrCg, p.managedContainerCgroups(managedPIDs), nil, p.runtimeConfig().Policy.DefaultInnerPidsLimit)
 	memB, cpuQ, cpuPer, pidsM := ReadEffectivePodLimits(p.cgroupRoot(), podCg, ctrCg)
 
 	type proxyUpdate struct {
