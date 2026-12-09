@@ -21,8 +21,7 @@
 
 ```bash
 helm install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
-  --namespace kube-system \
-  --version 0.4.0
+  --namespace kube-system
 ```
 
 启用 Prometheus `ServiceMonitor`、结构化审计日志与私有镜像仓库 CA 证书：
@@ -30,7 +29,6 @@ helm install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
 ```bash
 helm upgrade --install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
   --namespace kube-system \
-  --version 0.4.0 \
   --set metrics.serviceMonitor.enabled=true \
   --set audit.enabled=true \
   --set-file 'registryCerts.my-harbor\.local.ca\.crt=./harbor-ca.crt'

@@ -44,7 +44,6 @@
 ```bash
 helm upgrade --install docker-nri oci://ghcr.io/scclabs/charts/docker-nri \
   --namespace kube-system \
-  --version 0.4.0 \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.serviceMonitor.interval=30s \
   --set metrics.networkPolicy.enabled=true \
