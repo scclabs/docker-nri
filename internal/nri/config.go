@@ -574,6 +574,13 @@ type DriverMount struct {
 	ContainerPath string `json:"containerPath"`
 }
 
+// ResViewMount describes a read-only host resview-nri FUSE file or directory
+// discovered from the Pod's workload container mount table.
+type ResViewMount struct {
+	HostPath      string `json:"hostPath"`
+	ContainerPath string `json:"containerPath"`
+}
+
 // Policy is persisted at /run/docker-nri/<podKey>/private/policy.json and
 // read by both the HTTP ReverseProxy and docker-nri-runc.
 type Policy struct {
@@ -641,6 +648,18 @@ type Policy struct {
 	OuterCapBnd         *uint64           `json:"outerCapBnd,omitempty"`
 	MinInnerOomScoreAdj *int              `json:"minInnerOomScoreAdj,omitempty"`
 	OuterRlimits        map[string]uint64 `json:"outerRlimits,omitempty"`
+
+	// SingleProcessOOM mirrors memory.oom.group=0 from the outer workload cgroup.
+	SingleProcessOOM bool `json:"singleProcessOom,omitempty"`
+	// ResViewMounts snapshots active resview-nri fuse.resview mounts from the
+	// outer workload container so docker-nri-runc injects the same views via an
+	// OCI CreateContainer hook.
+	ResViewMounts []ResViewMount `json:"resViewMounts,omitempty"`
+
+	// RuntimeHookBin and RuntimePolicyPath are populated in-memory by
+	// docker-nri-runc before calling SanitizeOCISpec.
+	RuntimeHookBin    string `json:"-"`
+	RuntimePolicyPath string `json:"-"`
 }
 
 // UnmarshalJSON decodes a Policy while transparently upgrading v0.3 policy.json

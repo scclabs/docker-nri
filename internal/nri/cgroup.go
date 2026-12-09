@@ -175,6 +175,22 @@ func PreparePodCgroupsWithLimit(cgroupRoot, podCgroup, containerCgroup string, d
 			}
 		}
 	}
+	for _, cpusetFile := range []string{"cpuset.cpus", "cpuset.mems"} {
+		podVal, _ := os.ReadFile(filepath.Join(podDir, cpusetFile))
+		if strings.TrimSpace(string(podVal)) == "" {
+			if ctrVal, err := os.ReadFile(filepath.Join(ctrDir, cpusetFile)); err == nil {
+				if trimmedCtr := strings.TrimSpace(string(ctrVal)); trimmedCtr != "" {
+					payload := []byte(trimmedCtr + "\n")
+					_ = os.WriteFile(filepath.Join(podDir, cpusetFile), payload, 0o644)
+					_ = os.WriteFile(filepath.Join(dockerDir, cpusetFile), payload, 0o644)
+				}
+			}
+		}
+	}
+	if oomVal, err := os.ReadFile(filepath.Join(ctrDir, "memory.oom.group")); err == nil && strings.TrimSpace(string(oomVal)) == "0" {
+		_ = os.WriteFile(filepath.Join(podDir, "memory.oom.group"), []byte("0\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dockerDir, "memory.oom.group"), []byte("0\n"), 0o644)
+	}
 	maxDockerSubtreePids := effectiveMaxDockerSubtreePids(defaultInnerPidsLimit)
 	if curPids := readPositiveInt64File(filepath.Join(dockerDir, "pids.max")); curPids <= 0 || curPids > maxDockerSubtreePids {
 		_ = os.WriteFile(filepath.Join(dockerDir, "pids.max"), []byte(strconv.FormatInt(maxDockerSubtreePids, 10)+"\n"), 0o644)

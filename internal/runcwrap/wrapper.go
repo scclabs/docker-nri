@@ -311,6 +311,7 @@ func loadPolicyStrict(runtimeRoot, procRoot string, env []string, inv ParsedInvo
 	if err := verifyWorkloadIdentity(procRoot, pol); err != nil {
 		return pol, fmt.Errorf("docker-nri-runc: %w", err)
 	}
+	pol.RuntimePolicyPath = policyPath
 	return pol, nil
 }
 
@@ -332,16 +333,24 @@ func verifyWorkloadIdentity(procRoot string, pol nri.Policy) error {
 
 // Run executes the docker-nri-runc wrapper and execs the real host runc binary.
 func Run(args []string) int {
+	runtimeRoot := nri.DefaultRuntimeRoot
+	if rr := strings.TrimSpace(os.Getenv("DOCKER_NRI_RUNTIME_ROOT")); rr != "" && filepath.IsAbs(rr) {
+		runtimeRoot = filepath.Clean(rr)
+	}
+	if len(args) > 0 && args[0] == "--resview-oci-hook" {
+		if err := RunResViewOCIHook(os.Stdin, args[1:], runtimeRoot); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc --resview-oci-hook: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	inv := ParseRuncArgs(args)
 	env := os.Environ()
 	if needsNestedPIDNSStrip(env) {
 		env = stripNestedPIDNSEnv(env)
 	}
 
-	runtimeRoot := nri.DefaultRuntimeRoot
-	if rr := strings.TrimSpace(os.Getenv("DOCKER_NRI_RUNTIME_ROOT")); rr != "" && filepath.IsAbs(rr) {
-		runtimeRoot = filepath.Clean(rr)
-	}
 	optDir := nri.DefaultHostOptDir
 	if od := strings.TrimSpace(os.Getenv("DOCKER_NRI_OPT_DIR")); od != "" && filepath.IsAbs(od) {
 		optDir = filepath.Clean(od)
@@ -354,6 +363,7 @@ func Run(args []string) int {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
+		pol.RuntimeHookBin = filepath.Join(optDir, "bin", "docker-nri-runc")
 		useNestedPIDNS, err := SanitizeBundleWithNestedPIDNS(inv.BundleDir, pol, inv.ContainerID)
 		if err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: %v\n", err)
@@ -902,17 +912,26 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	leaf := sanitizeCgroupLeaf(containerID)
 	spec.Linux.CgroupsPath = path.Join(pol.PodCgroup, "docker", leaf)
 	clampContainerResources(spec.Linux, pol)
+	if pol.SingleProcessOOM {
+		if spec.Linux.Resources.Unified == nil {
+			spec.Linux.Resources.Unified = map[string]string{}
+		}
+		spec.Linux.Resources.Unified["memory.oom.group"] = "0"
+	}
 
 	// 3. Devices & Device cgroup rules: allow only safe pseudo-devices + Pod GPUs / allowed devices.
 	hasGPU := sanitizeDevices(spec.Linux, pol)
 
-	// 4. Inject Pod NVIDIA driver mounts into OCI config.json when GPUs are present,
-	// or mask /proc/driver/nvidia when no GPUs are requested; then validate all mounts.
+	// 4. Strip any untrusted OCI hooks, inject Pod NVIDIA driver mounts and
+	// resview-nri / LXCFS virtualization views, then validate all mounts.
+	spec.Hooks = nil
 	if hasGPU {
 		injectDriverMounts(spec, pol.DriverMounts)
 		ensureDriverLibraryPath(spec.Process, pol.DriverMounts)
 	}
-	if pol.LXCFSProcDir != "" {
+	if len(pol.ResViewMounts) > 0 {
+		injectResViewHook(spec, pol)
+	} else if pol.LXCFSProcDir != "" {
 		injectLXCFSMounts(spec, pol.LXCFSProcDir)
 	}
 	if err := sanitizeMounts(spec, pol, procRoot); err != nil {
@@ -1611,6 +1630,43 @@ func ensureNoSuidNodevOpts(opts []string) []string {
 		out = append(out, "nodev")
 	}
 	return out
+}
+
+func injectResViewHook(spec *specs.Spec, pol nri.Policy) {
+	hasProcOrSys := false
+	for _, m := range spec.Mounts {
+		dst := path.Clean(m.Destination)
+		if dst == "/proc" || dst == "/sys" {
+			hasProcOrSys = true
+			break
+		}
+	}
+	if !hasProcOrSys {
+		return
+	}
+	hookBin := pol.RuntimeHookBin
+	if hookBin == "" {
+		hookBin = filepath.Join(nri.DefaultHostOptDir, "bin", "docker-nri-runc")
+	}
+	policyPath := pol.RuntimePolicyPath
+	if policyPath == "" && pol.PrivateDir != "" {
+		policyPath = filepath.Join(pol.PrivateDir, "policy.json")
+	}
+	if policyPath == "" {
+		return
+	}
+	timeout := 10
+	spec.Hooks = &specs.Hooks{
+		CreateContainer: []specs.Hook{{
+			Path: hookBin,
+			Args: []string{
+				"docker-nri-runc",
+				"--resview-oci-hook",
+				"--policy-file=" + policyPath,
+			},
+			Timeout: &timeout,
+		}},
+	}
 }
 
 func injectLXCFSMounts(spec *specs.Spec, lxcfsProcDir string) {
