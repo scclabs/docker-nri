@@ -77,7 +77,6 @@ spec:
 - [可观测性与监控（docs/observability.md）](docs/observability.md)：Prometheus 指标参考、健康检查与指标监听端口、`ServiceMonitor` / `NetworkPolicy` 集成与审计日志说明
 - [系统架构（docs/architecture.md）](docs/architecture.md)：核心组件、容器准入流程、Per-Pod 生命周期与代次状态机、磁盘目录布局、Bind Staging 引擎、PID 回绕防护与稀疏维护循环
 - [安全模型（docs/security.md）](docs/security.md)：威胁模型、可信计算基（TCB）、纵深防御矩阵与审计事件
-- [v0.4.0 实施方案（docs/implementation-plan.md）](docs/implementation-plan.md)：架构解耦、性能/规模优化与安全加固设计文档
 
 ## 许可证
 
