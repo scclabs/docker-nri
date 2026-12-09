@@ -62,18 +62,20 @@ func runtimeConfigKeys() []string {
 }
 
 // C7: every RuntimeConfig field is rendered by the Helm ConfigMap and
-// documented in the README; every Pod annotation the code parses is documented.
-func TestConfigDriftChartAndREADME(t *testing.T) {
+// documented in docs/configuration.md; every Pod annotation the code parses
+// is documented in both README.md and docs/configuration.md.
+func TestConfigDriftChartAndDocs(t *testing.T) {
 	configmap := readRepoFile(t, "charts/docker-nri/templates/configmap.yaml")
 	readme := readRepoFile(t, "README.md")
+	configDoc := readRepoFile(t, "docs/configuration.md")
 
 	for _, key := range runtimeConfigKeys() {
 		field := key[strings.Index(key, ".")+1:]
 		if !strings.Contains(configmap, `"`+field+`"`) {
 			t.Errorf("RuntimeConfig %s is not rendered by charts/docker-nri/templates/configmap.yaml", key)
 		}
-		if !strings.Contains(readme, field) {
-			t.Errorf("RuntimeConfig %s is not documented in README.md", key)
+		if !strings.Contains(configDoc, field) {
+			t.Errorf("RuntimeConfig %s is not documented in docs/configuration.md", key)
 		}
 	}
 
@@ -102,6 +104,9 @@ func TestConfigDriftChartAndREADME(t *testing.T) {
 	for ann := range seen {
 		if !strings.Contains(readme, "docker.nri.scclabs.dev/"+ann+".") {
 			t.Errorf("annotation docker.nri.scclabs.dev/%s.<name> is not documented in README.md", ann)
+		}
+		if !strings.Contains(configDoc, "docker.nri.scclabs.dev/"+ann+".") {
+			t.Errorf("annotation docker.nri.scclabs.dev/%s.<name> is not documented in docs/configuration.md", ann)
 		}
 	}
 }
