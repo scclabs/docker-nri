@@ -73,7 +73,10 @@ func TestSanitizeOCISpecInjectsResViewHookAndStripsUntrustedHooks(t *testing.T) 
 			{Destination: "/sys", Type: "sysfs", Source: "sysfs"},
 		},
 		Hooks: &specs.Hooks{
-			Prestart:        []specs.Hook{{Path: "/evil/prestart"}},
+			Prestart: []specs.Hook{
+				{Path: "/evil/prestart", Args: []string{"evil"}},
+				{Path: "/proc/12345/exe", Args: []string{"libnetwork-setkey", "-exec-root=/run/docker-nri/pod1/private/exec", "ctr123", "netctlr"}},
+			},
 			CreateContainer: []specs.Hook{{Path: "/evil/create"}},
 		},
 	}
@@ -82,8 +85,8 @@ func TestSanitizeOCISpecInjectsResViewHookAndStripsUntrustedHooks(t *testing.T) 
 		t.Fatalf("SanitizeOCISpec: %v", err)
 	}
 
-	// Untrusted hooks must be stripped; only our trusted resview hook remains.
-	if spec.Hooks == nil || len(spec.Hooks.Prestart) != 0 || len(spec.Hooks.CreateContainer) != 1 {
+	// Untrusted hooks must be stripped; libnetwork-setkey Prestart and our trusted resview hook remain.
+	if spec.Hooks == nil || len(spec.Hooks.Prestart) != 1 || spec.Hooks.Prestart[0].Args[0] != "libnetwork-setkey" || len(spec.Hooks.CreateContainer) != 1 {
 		t.Fatalf("unexpected spec.Hooks: %+v", spec.Hooks)
 	}
 	h := spec.Hooks.CreateContainer[0]

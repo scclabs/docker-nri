@@ -922,9 +922,11 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	// 3. Devices & Device cgroup rules: allow only safe pseudo-devices + Pod GPUs / allowed devices.
 	hasGPU := sanitizeDevices(spec.Linux, pol)
 
-	// 4. Strip any untrusted OCI hooks, inject Pod NVIDIA driver mounts and
-	// resview-nri / LXCFS virtualization views, then validate all mounts.
-	spec.Hooks = nil
+	// 4. Filter untrusted OCI hooks (preserving dockerd's libnetwork-setkey
+	// Prestart hook required for bridge veth/route setup), inject Pod NVIDIA
+	// driver mounts and resview-nri / LXCFS virtualization views, then validate
+	// all mounts.
+	sanitizeHooks(spec)
 	if hasGPU {
 		injectDriverMounts(spec, pol.DriverMounts)
 		ensureDriverLibraryPath(spec.Process, pol.DriverMounts)
@@ -1632,6 +1634,47 @@ func ensureNoSuidNodevOpts(opts []string) []string {
 	return out
 }
 
+// sanitizeHooks strips untrusted OCI hooks while preserving dockerd's internal
+// libnetwork-setkey Prestart hook that attaches bridge veth interfaces and routes.
+func sanitizeHooks(spec *specs.Spec) {
+	if spec.Hooks == nil {
+		return
+	}
+	var keptPrestart []specs.Hook
+	for _, h := range spec.Hooks.Prestart {
+		if len(h.Args) > 0 && h.Args[0] == "libnetwork-setkey" && isTrustedDockerdHookPath(h.Path) {
+			keptPrestart = append(keptPrestart, h)
+		}
+	}
+	if len(keptPrestart) == 0 {
+		spec.Hooks = nil
+		return
+	}
+	spec.Hooks = &specs.Hooks{
+		Prestart: keptPrestart,
+	}
+}
+
+func isTrustedDockerdHookPath(p string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "/proc/self/exe" || filepath.Base(cleaned) == "dockerd" {
+		return true
+	}
+	// Moby sets libnetwork-setkey hook path to /proc/<dockerdPid>/exe.
+	if rest, ok := strings.CutPrefix(cleaned, "/proc/"); ok {
+		if pidStr, ok := strings.CutSuffix(rest, "/exe"); ok {
+			if pid, err := strconv.Atoi(pidStr); err == nil && pid > 1 {
+				if target, lErr := os.Readlink(cleaned); lErr == nil {
+					base := filepath.Base(strings.TrimSuffix(target, " (deleted)"))
+					return base == "dockerd"
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func injectResViewHook(spec *specs.Spec, pol nri.Policy) {
 	hasProcOrSys := false
 	for _, m := range spec.Mounts {
@@ -1656,17 +1699,18 @@ func injectResViewHook(spec *specs.Spec, pol nri.Policy) {
 		return
 	}
 	timeout := 10
-	spec.Hooks = &specs.Hooks{
-		CreateContainer: []specs.Hook{{
-			Path: hookBin,
-			Args: []string{
-				"docker-nri-runc",
-				"--resview-oci-hook",
-				"--policy-file=" + policyPath,
-			},
-			Timeout: &timeout,
-		}},
+	if spec.Hooks == nil {
+		spec.Hooks = &specs.Hooks{}
 	}
+	spec.Hooks.CreateContainer = append(spec.Hooks.CreateContainer, specs.Hook{
+		Path: hookBin,
+		Args: []string{
+			"docker-nri-runc",
+			"--resview-oci-hook",
+			"--policy-file=" + policyPath,
+		},
+		Timeout: &timeout,
+	})
 }
 
 func injectLXCFSMounts(spec *specs.Spec, lxcfsProcDir string) {
