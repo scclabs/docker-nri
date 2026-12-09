@@ -182,3 +182,9 @@ daemon:
 #       ...
 #       -----END CERTIFICATE-----
 registryCerts: {}
+
+admissionPolicy:
+  enabled: false
+  exemptGroups:
+    - system:masters
+  exemptServiceAccounts: []

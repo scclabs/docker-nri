@@ -1,0 +1,41 @@
+{{- if .Values.admissionPolicy.enabled }}
+{{- $prefix := default "docker.nri.scclabs.dev/" .Values.annotationPrefix -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-annotations
+  labels:
+    app.kubernetes.io/name: docker-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: hasDockerAnnotations
+      expression: "has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('{{ $prefix }}'))"
+    - name: isExempt
+      expression: >-
+        request.userInfo.groups.exists(g, g in [{{- range $i, $g := .Values.admissionPolicy.exemptGroups }}{{ if $i }}, {{ end }}'{{ $g }}'{{- end }}])
+        {{- if .Values.admissionPolicy.exemptServiceAccounts }}
+        || request.userInfo.username in [{{- range $i, $sa := .Values.admissionPolicy.exemptServiceAccounts }}{{ if $i }}, {{ end }}'{{ $sa }}'{{- end }}]
+        {{- end }}
+  validations:
+    - expression: "!variables.hasDockerAnnotations || variables.isExempt"
+      message: "Direct use of {{ $prefix }} Pod annotations is restricted to authorized controllers and cluster administrators."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-annotations
+  labels:
+    app.kubernetes.io/name: docker-nri
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ .Release.Name }}-annotations
+  validationActions: [Deny]
+{{- end }}

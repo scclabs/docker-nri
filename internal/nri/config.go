@@ -637,17 +637,21 @@ type Policy struct {
 	// WorkloadStartTicks is /proc/<WorkloadPID>/stat field 22 (starttime) captured
 	// together with WorkloadPID so every consumer can reject recycled PIDs.
 	WorkloadStartTicks uint64 `json:"workloadStartTicks,omitempty"`
-	// ContainerUID/ContainerGID are the outer workload container's process
-	// credentials used to create missing bind-source directories with
-	// setfsuid/setfsgid (never as host root) for non-root workloads.
-	ContainerUID uint32 `json:"containerUid,omitempty"`
-	ContainerGID uint32 `json:"containerGid,omitempty"`
+	// ContainerUID/ContainerGID/ContainerGroups are the outer workload container's
+	// process credentials used to create missing bind-source directories with
+	// setfsuid/setfsgid/setgroups (never as host root) for non-root workloads.
+	ContainerUID    uint32   `json:"containerUid,omitempty"`
+	ContainerGID    uint32   `json:"containerGid,omitempty"`
+	ContainerGroups []uint32 `json:"containerGroups,omitempty"`
 
 	// Immutable outer-process boundary invariants snapshotted once by
 	// preparePodEnvironment so the proxy and docker-nri-runc never re-read /proc.
-	OuterCapBnd         *uint64           `json:"outerCapBnd,omitempty"`
-	MinInnerOomScoreAdj *int              `json:"minInnerOomScoreAdj,omitempty"`
-	OuterRlimits        map[string]uint64 `json:"outerRlimits,omitempty"`
+	OuterCapBnd          *uint64           `json:"outerCapBnd,omitempty"`
+	OuterCapPrm          *uint64           `json:"outerCapPrm,omitempty"`
+	OuterAppArmorProfile string            `json:"outerAppArmorProfile,omitempty"`
+	OuterSELinuxLabel    string            `json:"outerSELinuxLabel,omitempty"`
+	MinInnerOomScoreAdj  *int              `json:"minInnerOomScoreAdj,omitempty"`
+	OuterRlimits         map[string]uint64 `json:"outerRlimits,omitempty"`
 
 	// SingleProcessOOM mirrors memory.oom.group=0 from the outer workload cgroup.
 	SingleProcessOOM bool `json:"singleProcessOom,omitempty"`
@@ -949,6 +953,15 @@ var ForbiddenBindFSMagic = map[int64]string{
 
 // ReadProcessCapBnd parses CapBnd from <procRoot>/<pid>/status as a 64-bit mask.
 func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
+	return readProcessStatusCapField(procRoot, pid, "CapBnd:")
+}
+
+// ReadProcessCapPrm parses CapPrm from <procRoot>/<pid>/status as a 64-bit mask.
+func ReadProcessCapPrm(procRoot string, pid int) (uint64, bool) {
+	return readProcessStatusCapField(procRoot, pid, "CapPrm:")
+}
+
+func readProcessStatusCapField(procRoot string, pid int, prefix string) (uint64, bool) {
 	if pid <= 0 {
 		return 0, false
 	}
@@ -960,7 +973,7 @@ func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
 		return 0, false
 	}
 	for line := range strings.SplitSeq(string(raw), "\n") {
-		if after, ok := strings.CutPrefix(line, "CapBnd:"); ok {
+		if after, ok := strings.CutPrefix(line, prefix); ok {
 			hexStr := strings.TrimSpace(after)
 			mask, pErr := strconv.ParseUint(hexStr, 16, 64)
 			if pErr == nil {
@@ -969,6 +982,75 @@ func ReadProcessCapBnd(procRoot string, pid int) (uint64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// ReadProcessGroups parses supplementary group IDs from <procRoot>/<pid>/status.
+func ReadProcessGroups(procRoot string, pid int) []uint32 {
+	if pid <= 0 {
+		return nil
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return nil
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if after, ok := strings.CutPrefix(line, "Groups:"); ok {
+			fields := strings.Fields(after)
+			if len(fields) == 0 {
+				return nil
+			}
+			groups := make([]uint32, 0, len(fields))
+			for _, f := range fields {
+				if g, pErr := strconv.ParseUint(f, 10, 32); pErr == nil {
+					groups = append(groups, uint32(g))
+				}
+			}
+			return groups
+		}
+	}
+	return nil
+}
+
+// ReadProcessSecurityLabels reads the outer workload's non-empty AppArmor
+// profile and SELinux label from <procRoot>/<pid>/attr/*.
+func ReadProcessSecurityLabels(procRoot string, pid int) (appArmor, selinux string) {
+	if pid <= 0 {
+		return "", ""
+	}
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	pidStr := strconv.Itoa(pid)
+	if raw, err := os.ReadFile(filepath.Join(procRoot, pidStr, "attr", "apparmor", "current")); err == nil {
+		appArmor = parseAppArmorAttr(string(raw))
+	}
+	if raw, err := os.ReadFile(filepath.Join(procRoot, pidStr, "attr", "current")); err == nil {
+		val := strings.TrimRight(string(raw), "\x00\r\n ")
+		if strings.Count(val, ":") >= 2 && !strings.EqualFold(val, "unconfined") {
+			selinux = val
+		} else if appArmor == "" {
+			appArmor = parseAppArmorAttr(val)
+		}
+	}
+	return appArmor, selinux
+}
+
+func parseAppArmorAttr(raw string) string {
+	s := strings.TrimRight(raw, "\x00\r\n ")
+	if s == "" || strings.EqualFold(s, "unconfined") {
+		return ""
+	}
+	// Strip mode suffix such as " (enforce)" or " (complain)".
+	if idx := strings.IndexByte(s, ' '); idx > 0 {
+		s = s[:idx]
+	}
+	if strings.EqualFold(s, "unconfined") {
+		return ""
+	}
+	return s
 }
 
 // MinInnerOomScoreAdj returns the minimum allowed oom_score_adj for inner
@@ -1281,6 +1363,15 @@ func (p *Policy) BoundaryCapBnd(procRoot string) (uint64, bool) {
 	return ReadProcessCapBnd(procRoot, p.WorkloadPID)
 }
 
+// BoundaryCapPrm returns the outer workload's permitted capability set, using
+// the immutable snapshot captured at environment preparation when present.
+func (p *Policy) BoundaryCapPrm(procRoot string) (uint64, bool) {
+	if p.OuterCapPrm != nil {
+		return *p.OuterCapPrm, true
+	}
+	return ReadProcessCapPrm(procRoot, p.WorkloadPID)
+}
+
 // BoundaryMinOomScoreAdj returns the inner-container oom_score_adj floor.
 func (p *Policy) BoundaryMinOomScoreAdj(procRoot string) int {
 	if p.MinInnerOomScoreAdj != nil {
@@ -1298,15 +1389,24 @@ func (p *Policy) BoundaryRlimits(procRoot string) map[string]uint64 {
 }
 
 // SnapshotProcessBoundary captures the immutable process boundary invariants
-// (CapBnd, oom_score_adj floor, hard rlimits) of p.WorkloadPID into p.
+// (CapBnd, CapPrm, AppArmor/SELinux labels, supplementary groups, oom_score_adj
+// floor, hard rlimits) of p.WorkloadPID into p.
 func (p *Policy) SnapshotProcessBoundary(procRoot string) {
-	p.OuterCapBnd, p.MinInnerOomScoreAdj, p.OuterRlimits = nil, nil, nil
+	p.OuterCapBnd, p.OuterCapPrm, p.MinInnerOomScoreAdj, p.OuterRlimits = nil, nil, nil, nil
+	p.OuterAppArmorProfile, p.OuterSELinuxLabel = "", ""
 	if p.WorkloadPID <= 1 {
 		return
 	}
 	if mask, ok := ReadProcessCapBnd(procRoot, p.WorkloadPID); ok {
 		p.OuterCapBnd = &mask
 	}
+	if prm, ok := ReadProcessCapPrm(procRoot, p.WorkloadPID); ok {
+		p.OuterCapPrm = &prm
+	}
+	if groups := ReadProcessGroups(procRoot, p.WorkloadPID); len(groups) > 0 {
+		p.ContainerGroups = groups
+	}
+	p.OuterAppArmorProfile, p.OuterSELinuxLabel = ReadProcessSecurityLabels(procRoot, p.WorkloadPID)
 	minOom := MinInnerOomScoreAdj(procRoot, p.WorkloadPID)
 	p.MinInnerOomScoreAdj = &minOom
 	p.OuterRlimits = ReadProcessRlimits(procRoot, p.WorkloadPID)

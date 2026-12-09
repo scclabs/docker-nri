@@ -166,7 +166,7 @@ func ParseRuncArgs(args []string) ParsedInvocation {
 			inv.RootDir = val
 			continue
 		}
-		for _, gf := range []string{"--log", "--log-format", "--criu"} {
+		for _, gf := range []string{"--log", "--log-format", "--criu", "--rootless"} {
 			if _, ok := cutFlagValue(args, &i, gf); ok {
 				goto nextGlobal
 			}
@@ -346,6 +346,10 @@ func Run(args []string) int {
 	}
 
 	inv := ParseRuncArgs(args)
+	if !isAllowedRuncSubcommand(inv.Subcommand) {
+		_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: subcommand %q is forbidden by policy\n", inv.Subcommand)
+		return 1
+	}
 	env := os.Environ()
 	if needsNestedPIDNSStrip(env) {
 		env = stripNestedPIDNSEnv(env)
@@ -926,7 +930,7 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 	// Prestart hook required for bridge veth/route setup), inject Pod NVIDIA
 	// driver mounts and resview-nri / LXCFS virtualization views, then validate
 	// all mounts.
-	sanitizeHooks(spec)
+	sanitizeHooks(spec, pol)
 	if hasGPU {
 		injectDriverMounts(spec, pol.DriverMounts)
 		ensureDriverLibraryPath(spec.Process, pol.DriverMounts)
@@ -956,8 +960,18 @@ func SanitizeOCISpec(spec *specs.Spec, pol nri.Policy, containerID, procRoot, cg
 }
 
 // effectivePolicyCapabilities intersects baseline + extra capabilities with the
-// workload CapBnd snapshot recorded in pol (falling back to /proc).
+// outer workload's capability boundary: for non-root outer workloads
+// (ContainerUID != 0), inner capabilities are bounded by OuterCapPrm (failing
+// closed to empty when unavailable) so non-root workloads cannot escalate via
+// CapBnd; for root outer workloads, OuterCapBnd is used.
 func effectivePolicyCapabilities(procRoot string, pol *nri.Policy) []string {
+	if pol.ContainerUID != 0 {
+		mask, ok := pol.BoundaryCapPrm(procRoot)
+		if !ok {
+			return nil
+		}
+		return intersectCapabilities(pol.ExtraAllowedCapabilities, mask, true)
+	}
 	mask, ok := pol.BoundaryCapBnd(procRoot)
 	return intersectCapabilities(pol.ExtraAllowedCapabilities, mask, ok)
 }
@@ -1078,6 +1092,12 @@ func sanitizeProcess(proc *specs.Process, allowedCaps []string, minOom int, oute
 	proc.NoNewPrivileges = true
 	if strings.EqualFold(proc.ApparmorProfile, "unconfined") {
 		proc.ApparmorProfile = ""
+	}
+	if pol.OuterAppArmorProfile != "" && proc.ApparmorProfile == "" {
+		proc.ApparmorProfile = pol.OuterAppArmorProfile
+	}
+	if pol.OuterSELinuxLabel != "" && proc.SelinuxLabel == "" {
+		proc.SelinuxLabel = pol.OuterSELinuxLabel
 	}
 	if proc.OOMScoreAdj == nil || *proc.OOMScoreAdj < minOom {
 		v := minOom
@@ -1571,10 +1591,12 @@ func sanitizeMounts(spec *specs.Spec, pol nri.Policy, procRoot string) error {
 			if sameHostRootInode(src) {
 				return fmt.Errorf("forbidden host root inode at staged mount source %q", m.Source)
 			}
+			m.Options = ensureNoSuidNodevOpts(m.Options)
 		case pol.DataDir != "" && hasPathPrefix(src, cleanDataDir):
 			if err := validateDataDirMountSource(src, cleanDataDir, pol.PersistentData, procRoot); err != nil {
 				return err
 			}
+			m.Options = ensureNoSuidNodevOpts(m.Options)
 		case isAllowedContainerdSnapshotSource(src):
 			// containerd / BuildKit snapshot mounts.
 		case isAllowedDriverSource(src, allowedDrivers):
@@ -1634,15 +1656,28 @@ func ensureNoSuidNodevOpts(opts []string) []string {
 	return out
 }
 
+// isAllowedRuncSubcommand enforces an explicit allowlist of runc subcommands.
+func isAllowedRuncSubcommand(sub string) bool {
+	switch sub {
+	case "", "create", "run", "start", "exec", "kill", "delete",
+		"state", "list", "events", "ps", "pause", "resume",
+		"update", "features", "spec":
+		return true
+	default:
+		return false
+	}
+}
+
 // sanitizeHooks strips untrusted OCI hooks while preserving dockerd's internal
 // libnetwork-setkey Prestart hook that attaches bridge veth interfaces and routes.
-func sanitizeHooks(spec *specs.Spec) {
+func sanitizeHooks(spec *specs.Spec, pol nri.Policy) {
 	if spec.Hooks == nil {
 		return
 	}
+	optDir := resolveOptDirForPolicy(pol)
 	var keptPrestart []specs.Hook
 	for _, h := range spec.Hooks.Prestart {
-		if len(h.Args) > 0 && h.Args[0] == "libnetwork-setkey" && isTrustedDockerdHookPath(h.Path) {
+		if len(h.Args) > 0 && h.Args[0] == "libnetwork-setkey" && isTrustedDockerdHookPath(h.Path, optDir) {
 			keptPrestart = append(keptPrestart, h)
 		}
 	}
@@ -1655,24 +1690,40 @@ func sanitizeHooks(spec *specs.Spec) {
 	}
 }
 
-func isTrustedDockerdHookPath(p string) bool {
-	cleaned := filepath.Clean(strings.TrimSpace(p))
-	if cleaned == "/proc/self/exe" || filepath.Base(cleaned) == "dockerd" {
-		return true
-	}
-	// Moby sets libnetwork-setkey hook path to /proc/<dockerdPid>/exe.
-	if rest, ok := strings.CutPrefix(cleaned, "/proc/"); ok {
-		if pidStr, ok := strings.CutSuffix(rest, "/exe"); ok {
-			if pid, err := strconv.Atoi(pidStr); err == nil && pid > 1 {
-				if target, lErr := os.Readlink(cleaned); lErr == nil {
-					base := filepath.Base(strings.TrimSuffix(target, " (deleted)"))
-					return base == "dockerd"
-				}
-				return true
-			}
+func resolveOptDirForPolicy(pol nri.Policy) string {
+	if pol.RuntimeHookBin != "" {
+		// RuntimeHookBin is <optDir>/bin/docker-nri-runc
+		dir := filepath.Dir(filepath.Dir(filepath.Clean(pol.RuntimeHookBin)))
+		if dir != "" && dir != "." && dir != "/" {
+			return dir
 		}
 	}
-	return false
+	if od := strings.TrimSpace(os.Getenv("DOCKER_NRI_OPT_DIR")); od != "" && filepath.IsAbs(od) {
+		return filepath.Clean(od)
+	}
+	return nri.DefaultHostOptDir
+}
+
+// isTrustedDockerdHookPath verifies via os.SameFile that p resolves to the
+// exact <optDir>/bin/dockerd binary installed by docker-nri. Any stat error or
+// mismatch fails closed (returns false).
+func isTrustedDockerdHookPath(p, optDir string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" || cleaned == "." {
+		return false
+	}
+	if optDir == "" {
+		optDir = nri.DefaultHostOptDir
+	}
+	expectedFI, err := os.Stat(filepath.Join(optDir, "bin", "dockerd"))
+	if err != nil {
+		return false
+	}
+	actualFI, err := os.Stat(cleaned)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(expectedFI, actualFI)
 }
 
 func injectResViewHook(spec *specs.Spec, pol nri.Policy) {

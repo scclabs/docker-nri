@@ -508,6 +508,35 @@ func (c *ContainerdClient) ListContent(ctx context.Context, ns string) ([]string
 	return out, err
 }
 
+// ListContentTotalBytes streams ListContentRequest{} ->
+// ListContentResponse{repeated Info info = 1}, Info{digest = 1, size = 2} and
+// returns the total size in bytes of all blobs in namespace ns.
+func (c *ContainerdClient) ListContentTotalBytes(ctx context.Context, ns string) (int64, error) {
+	var total int64
+	var inner error
+	err := c.serverStream(ctx, ns, svcContent+"List", nil, func(msg []byte) {
+		e := walkFields(msg, func(num protowire.Number, typ protowire.Type, val []byte, _ uint64) {
+			if num != 1 || typ != protowire.BytesType {
+				return
+			}
+			if e := walkFields(val, func(n protowire.Number, t protowire.Type, _ []byte, v uint64) {
+				if n == 2 && t == protowire.VarintType && v > 0 {
+					total += int64(v)
+				}
+			}); e != nil {
+				inner = e
+			}
+		})
+		if e != nil {
+			inner = e
+		}
+	})
+	if err == nil {
+		err = inner
+	}
+	return total, err
+}
+
 // DeleteContent -> DeleteContentRequest{digest = 1}.
 func (c *ContainerdClient) DeleteContent(ctx context.Context, ns, digest string) error {
 	_, err := c.unary(ctx, ns, svcContent+"Delete", appendStringField(nil, 1, digest))
@@ -678,8 +707,8 @@ func (c *ContainerdClient) purgeOneNamespace(ns string) {
 }
 
 // MeasurePodStorageBytes returns the allocated disk usage of dataDir
-// (deduplicating hardlinks and sparse holes) plus the snapshot usage of every
-// snapshot in containerd namespace docker-nri-<podKey>.
+// (deduplicating hardlinks and sparse holes) plus the snapshot usage and
+// content store blob sizes in containerd namespace docker-nri-<podKey>.
 func MeasurePodStorageBytes(containerdSock, podKey, dataDir string) int64 {
 	total := measureDirDiskBytes(dataDir)
 	if containerdSock == "" || podKey == "" {
@@ -693,14 +722,15 @@ func MeasurePodStorageBytes(containerdSock, podKey, dataDir string) int64 {
 	ctx, cancel := context.WithTimeout(context.Background(), containerdListTimeout)
 	defer cancel()
 	const sn = "overlayfs"
-	infos, err := c.ListSnapshots(ctx, ns, sn)
-	if err != nil {
-		return total
-	}
-	for _, si := range infos {
-		if b, uErr := c.SnapshotUsage(ctx, ns, sn, si.Name); uErr == nil && b > 0 {
-			total += b
+	if infos, err := c.ListSnapshots(ctx, ns, sn); err == nil {
+		for _, si := range infos {
+			if b, uErr := c.SnapshotUsage(ctx, ns, sn, si.Name); uErr == nil && b > 0 {
+				total += b
+			}
 		}
+	}
+	if contentBytes, err := c.ListContentTotalBytes(ctx, ns); err == nil && contentBytes > 0 {
+		total += contentBytes
 	}
 	return total
 }

@@ -324,12 +324,120 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		return fmt.Errorf("write daemon.json: %w", err)
 	}
 
+	// Harden dockerd's private mount namespace: isolate /run/docker-nri and
+	// /var/lib/docker-nri to this Pod's <podKey> subtree, mask sensitive host
+	// directories, and remount host system trees and '/' read-only.
+	if err := jailDockerdMountNS(hostOptDir, hostRuntimeRoot, hostDataRoot, policy); err != nil {
+		return fmt.Errorf("jail dockerd mountns: %w", err)
+	}
+
 	dockerdBin := filepath.Join(hostOptDir, "bin", "dockerd")
 	env := buildDockerdEnv(os.Environ(), policy, policyFile, hostRuntimeRoot, hostOptDir)
 	// Never leak DaemonSet/helper descriptors beyond stdio into the long-lived
 	// per-Pod dockerd.
 	closeExtraFDsOnExec()
 	return unix.Exec(dockerdBin, []string{"dockerd", "--config-file=" + cfgPath}, env)
+}
+
+// jailDockerdMountNS restricts the per-Pod dockerd's private mount namespace so
+// it can only see its own <podKey> runtime/data directories, cannot read
+// sensitive host paths, and cannot write to host system trees or '/'.
+func jailDockerdMountNS(hostOptDir, hostRuntimeRoot, hostDataRoot string, policy Policy) error {
+	// Ensure parent mounts of runtime/data/sensitive dirs are slave so our
+	// private masking and isolation mounts never propagate back to the host.
+	for _, parent := range []string{"/run", "/var", "/var/lib", "/opt"} {
+		_ = unix.Mount("", parent, "", unix.MS_SLAVE, "")
+	}
+
+	// 1. Isolate /run/docker-nri to only this Pod's <podKey> directory.
+	podRuntimeDir := filepath.Dir(policy.PrivateDir)
+	if filepath.Clean(filepath.Dir(podRuntimeDir)) == filepath.Clean(hostRuntimeRoot) {
+		if err := isolateParentDirToSubdir(hostRuntimeRoot, podRuntimeDir); err != nil {
+			return fmt.Errorf("isolate runtime root %s: %w", hostRuntimeRoot, err)
+		}
+	}
+
+	// 2. Isolate /var/lib/docker-nri to only this Pod's data directory.
+	if filepath.Clean(filepath.Dir(policy.DataDir)) == filepath.Clean(hostDataRoot) {
+		if err := isolateParentDirToSubdir(hostDataRoot, policy.DataDir); err != nil {
+			return fmt.Errorf("isolate data root %s: %w", hostDataRoot, err)
+		}
+	}
+
+	// 3. Mask sensitive host directories with an empty, mode-000 read-only tmpfs.
+	for _, maskPath := range []string{
+		"/var/lib/kubelet",
+		"/root",
+		"/etc/kubernetes",
+		"/opt/overlay-nri",
+	} {
+		fi, err := os.Lstat(maskPath)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if err := unix.Mount("tmpfs", maskPath, "tmpfs",
+			unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC|unix.MS_RDONLY,
+			"size=4k,nr_inodes=1,mode=000"); err != nil {
+			return fmt.Errorf("mask %s: %w", maskPath, err)
+		}
+	}
+
+	// 4. Bind-remount host system directories and docker-nri optDir read-only.
+	roTargets := []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32"}
+	if hostOptDir != "" {
+		roTargets = append(roTargets, filepath.Clean(hostOptDir))
+	}
+	for _, target := range roTargets {
+		fi, err := os.Lstat(target)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if err := unix.Mount(target, target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind %s read-only: %w", target, err)
+		}
+		if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+			return fmt.Errorf("remount %s read-only: %w", target, err)
+		}
+	}
+
+	// 5. Remount the '/' vfsmount read-only in dockerd's private mountns only
+	// (MS_BIND|MS_REMOUNT|MS_RDONLY sets the per-mount RO flag without altering
+	// the host superblock).
+	if err := unix.Mount("", "/", "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+		return fmt.Errorf("remount / read-only: %w", err)
+	}
+	return nil
+}
+
+// isolateParentDirToSubdir replaces parentDir in the current mount namespace
+// with a minimal read-only tmpfs containing only subdir, preserving subdir's
+// existing MS_SHARED mount propagation peer group via open_tree + move_mount.
+func isolateParentDirToSubdir(parentDir, subdir string) error {
+	cleanParent := filepath.Clean(parentDir)
+	cleanSub := filepath.Clean(subdir)
+	if cleanParent == "" || cleanParent == "/" || cleanSub == "" || cleanSub == "/" || cleanSub == cleanParent {
+		return nil
+	}
+	treeFD, err := unix.OpenTree(unix.AT_FDCWD, cleanSub,
+		uint(unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_RECURSIVE))
+	if err != nil {
+		return fmt.Errorf("open_tree %s: %w", cleanSub, err)
+	}
+	defer func() { _ = unix.Close(treeFD) }()
+
+	if err := unix.Mount("tmpfs", cleanParent, "tmpfs",
+		unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64k,nr_inodes=32,mode=0755"); err != nil {
+		return fmt.Errorf("mount isolating tmpfs on %s: %w", cleanParent, err)
+	}
+	if err := os.MkdirAll(cleanSub, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s in isolated tmpfs: %w", cleanSub, err)
+	}
+	if err := unix.MoveMount(treeFD, "", unix.AT_FDCWD, cleanSub, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+		return fmt.Errorf("move_mount %s: %w", cleanSub, err)
+	}
+	// Lock the parent tmpfs read-only so dockerd cannot create sibling entries.
+	_ = unix.Mount("", cleanParent, "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "")
+	return nil
 }
 
 // dockerdGoMemLimitPercent is the share of the Pod memory limit handed to
