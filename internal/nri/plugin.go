@@ -563,6 +563,10 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 				st.Policy.CPUPeriod = cpuPer
 				st.Policy.PidsLimit = pidsM
 			}
+			if resViewMounts, singleOOM := DiscoverPodResView(p.procRoot(), p.hostRoot(), p.cgroupRoot(), st.Policy.ContainerCgroup, st.Policy.WorkloadPID); len(resViewMounts) > 0 || singleOOM {
+				st.Policy.ResViewMounts = resViewMounts
+				st.Policy.SingleProcessOOM = singleOOM
+			}
 			for _, att := range st.Attachments {
 				pid, ticks := att.PID, att.StartTicks
 				if pid <= 1 {
@@ -1046,7 +1050,7 @@ func (p *Plugin) CreateContainer(
 			Options:     []string{"bind", "ro", "nosuid", "nodev", "noexec"},
 		})
 	}
-	if lxcfsProcDir != "" && len(lxcfsFiles) > 0 {
+	if lxcfsProcDir != "" && len(lxcfsFiles) > 0 && !HasResViewOCIHook(ctr.GetHooks()) {
 		existingMounts := make(map[string]bool, len(ctr.GetMounts()))
 		for _, m := range ctr.GetMounts() {
 			existingMounts[path.Clean(m.GetDestination())] = true
@@ -1894,6 +1898,7 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 	}
 
 	gpus, driverMounts, extraDevs := p.discoverPodDevices(entry, pol, rc.Policy.AllowedHostDevices)
+	resViewMounts, singleProcessOOM := DiscoverPodResView(p.procRoot(), p.hostRoot(), p.cgroupRoot(), ctrCg, pol.WorkloadPID)
 	_ = StagePodShm(pol.WorkloadPID, pol.WorkloadStartTicks, pol.PrivateDir)
 	hostsBytes, _ := os.ReadFile(filepath.Join(p.procRoot(), strconv.Itoa(pol.WorkloadPID), "root", "etc", "hosts"))
 	extraHosts := ParsePodExtraHosts(hostsBytes, podName)
@@ -1925,6 +1930,8 @@ func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy,
 	entry.state.Policy.DriverMounts = driverMounts
 	entry.state.Policy.AllowedDevices = extraDevs
 	entry.state.Policy.PodExtraHosts = extraHosts
+	entry.state.Policy.ResViewMounts = resViewMounts
+	entry.state.Policy.SingleProcessOOM = singleProcessOOM
 	if entry.state.Policy.LXCFSProcDir == "" && lxcfsProcDir != "" {
 		entry.state.Policy.LXCFSProcDir = lxcfsProcDir
 	}

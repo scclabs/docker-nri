@@ -278,6 +278,11 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 	if err := unix.Mount("", "/", "", unix.MS_SLAVE, ""); err != nil {
 		return fmt.Errorf("make / slave: %w", err)
 	}
+	if fuseRoot := ResViewFuseRoot(policy.ResViewMounts); fuseRoot != "" {
+		// Keep resview-nri's runtime directory one-way slave so host FUSE remounts
+		// propagate into dockerd's mountns without ever propagating back to host.
+		_ = unix.Mount("", filepath.Dir(fuseRoot), "", unix.MS_SLAVE|unix.MS_REC, "")
+	}
 	ovlOpts := fmt.Sprintf("lowerdir=/etc,upperdir=%s,workdir=%s", etcUpper, etcWork)
 	if err := unix.Mount("overlay", "/etc", "overlay", 0, ovlOpts); err != nil {
 		if !errors.Is(err, unix.EBUSY) {
