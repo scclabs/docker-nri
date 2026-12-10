@@ -405,6 +405,17 @@ func jailDockerdMountNS(hostOptDir, hostRuntimeRoot, hostDataRoot string, policy
 		}
 	}
 
+	// 4b. Mount a private writable tmpfs on /tmp so host /tmp is isolated and
+	// dockerd/containerd can create temporary mountpoints (e.g. containerd-mount*)
+	// after '/' is remounted read-only below.
+	if fi, err := os.Lstat("/tmp"); err == nil && fi.IsDir() {
+		_ = unix.Mount("", "/tmp", "", unix.MS_SLAVE|unix.MS_REC, "")
+		if err := unix.Mount("tmpfs", "/tmp", "tmpfs",
+			unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64m,mode=1777"); err != nil {
+			return fmt.Errorf("mount private /tmp: %w", err)
+		}
+	}
+
 	// 5. Remount the '/' vfsmount read-only in dockerd's private mountns only
 	// (MS_BIND|MS_REMOUNT|MS_RDONLY sets the per-mount RO flag without altering
 	// the host superblock).
