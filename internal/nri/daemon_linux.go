@@ -416,6 +416,20 @@ func jailDockerdMountNS(hostOptDir, hostRuntimeRoot, hostDataRoot string, policy
 		}
 	}
 
+	// 4c. In ephemeral mode (containerd-snapshotter), dockerd mounts overlayfs
+	// snapshots whose upperdir/workdir live under containerd's snapshotter root.
+	// Bind-mount it as a separate writable vfsmount before remounting '/' RO so
+	// overlayfs mount(2) does not fail with EINVAL on a read-only upperdir.
+	if !policy.PersistentData {
+		const snapDir = "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs"
+		if fi, err := os.Lstat(snapDir); err == nil && fi.IsDir() {
+			_ = unix.Mount("", snapDir, "", unix.MS_SLAVE|unix.MS_REC, "")
+			if err := unix.Mount(snapDir, snapDir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+				return fmt.Errorf("bind %s writable: %w", snapDir, err)
+			}
+		}
+	}
+
 	// 5. Remount the '/' vfsmount read-only in dockerd's private mountns only
 	// (MS_BIND|MS_REMOUNT|MS_RDONLY sets the per-mount RO flag without altering
 	// the host superblock).
