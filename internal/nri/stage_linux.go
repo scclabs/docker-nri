@@ -138,9 +138,15 @@ func restoreWorkerThread(origMntFD int) bool {
 // setFSCreds switches the calling thread's filesystem UID/GID (and supplementary
 // groups) so subsequent VFS permission checks run as the workload user. Only
 // the calling thread is affected (raw syscalls bypass Go's allthreads setuid).
-func setFSCreds(uid, gid uint32) error {
-	if _, _, e := unix.RawSyscall(unix.SYS_SETGROUPS, 0, 0, 0); e != 0 {
-		return fmt.Errorf("setgroups: %w", e)
+func setFSCreds(uid, gid uint32, groups []uint32) error {
+	if len(groups) > 0 {
+		if _, _, e := unix.RawSyscall(unix.SYS_SETGROUPS, uintptr(len(groups)), uintptrOf(&groups[0]), 0); e != 0 {
+			return fmt.Errorf("setgroups: %w", e)
+		}
+	} else {
+		if _, _, e := unix.RawSyscall(unix.SYS_SETGROUPS, 0, 0, 0); e != 0 {
+			return fmt.Errorf("setgroups: %w", e)
+		}
 	}
 	_, _, _ = unix.RawSyscall(unix.SYS_SETFSGID, uintptr(gid), 0, 0)
 	_, _, _ = unix.RawSyscall(unix.SYS_SETFSUID, uintptr(uid), 0, 0)
@@ -264,6 +270,17 @@ func bindMountDataDiskInHostNS(hostSrc, hostDst string) error {
 	if err := unix.Stat(hostSrc, &srcSt); err != nil {
 		return fmt.Errorf("stat kubelet data mount %s: %w", hostSrc, err)
 	}
+	// Require the persistent data-mount source to live on a separate filesystem
+	// device from kubelet root so an emptyDir on the node root disk cannot
+	// bypass ephemeral storage quotas.
+	var kubeletSt unix.Stat_t
+	kubeletErr := unix.Stat("/var/lib/kubelet", &kubeletSt)
+	if kubeletErr != nil {
+		kubeletErr = unix.Stat("/", &kubeletSt)
+	}
+	if kubeletErr == nil && srcSt.Dev == kubeletSt.Dev {
+		return fmt.Errorf("data-mount source %s shares filesystem device (%d) with kubelet root; persistent data-mount requires a dedicated volume", hostSrc, srcSt.Dev)
+	}
 	if err := os.MkdirAll(hostDst, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", hostDst, err)
 	}
@@ -287,13 +304,21 @@ func bindMountDataDiskInHostNS(hostSrc, hostDst string) error {
 	return nil
 }
 
-// PrepareGuestClientMounts validates the host static Docker CLI and CLI plugin
-// directories and creates the read-only mountpoint target directories inside guestDir.
+// PrepareGuestClientMounts mounts a dedicated size-bounded tmpfs onto guestDir
+// (isolating host /run capacity from container-writable guest mounts), validates
+// the host static Docker CLI and CLI plugin directories, and creates the
+// read-only mountpoint target directories inside guestDir.
 // CreateContainer injects explicit read-only OCI mounts onto <mount>/bin and
 // <mount>/cli-plugins so runc enforces MS_RDONLY inside the container MountNS.
 func PrepareGuestClientMounts(hostOptDir, guestDir string) error {
 	if err := os.MkdirAll(guestDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir guest dir %s: %w", guestDir, err)
+	}
+	if !isMountPointFast(guestDir) {
+		if err := unix.Mount("tmpfs", guestDir, "tmpfs",
+			unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64k,nr_inodes=16,mode=0755"); err != nil {
+			return fmt.Errorf("mount dedicated tmpfs on guest dir %s: %w", guestDir, err)
+		}
 	}
 	pairs := [][2]string{
 		{filepath.Join(hostOptDir, "client", "bin"), filepath.Join(guestDir, "bin")},
@@ -407,8 +432,9 @@ type BindStageRequest struct {
 	Forbidden []string
 	// HostForbidden lists host paths the resolved source may never reach.
 	HostForbidden []string
-	// UID/GID are the workload credentials used to create missing directories.
+	// UID/GID/Groups are the workload credentials used to create missing directories.
 	UID, GID uint32
+	Groups   []uint32
 }
 
 // StageContainerBind resolves req.RawSrc strictly inside /proc/<pid>/root via
@@ -587,7 +613,7 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 		return false, fmt.Errorf("enter container mntns: %w", err)
 	}
 
-	targetFD, err := openOrCreateInRoot(rootFD, cleaned, req.UID, req.GID)
+	targetFD, err := openOrCreateInRoot(rootFD, cleaned, req.UID, req.GID, req.Groups)
 	if err != nil {
 		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
 		return false, err
@@ -679,6 +705,18 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 		_ = os.RemoveAll(stagePath)
 		return false, fmt.Errorf("move_mount %q: %w", req.RawSrc, err)
 	}
+	// Enforce MS_NOSUID|MS_NODEV on every staged bind mount (preserving MS_RDONLY
+	// if the source mount is read-only).
+	remountFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_NOSUID | unix.MS_NODEV)
+	var stagedFS unix.Statfs_t
+	if unix.Statfs(stagePath, &stagedFS) == nil && stagedFS.Flags&unix.ST_RDONLY != 0 {
+		remountFlags |= unix.MS_RDONLY
+	}
+	if err := unix.Mount("", stagePath, "", remountFlags, ""); err != nil {
+		_ = unix.Unmount(stagePath, unix.MNT_DETACH)
+		_ = os.RemoveAll(stagePath)
+		return false, fmt.Errorf("remount nosuid,nodev on staged bind %q: %w", req.RawSrc, err)
+	}
 	return true, nil
 }
 
@@ -687,7 +725,7 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 // under setfsuid/setfsgid(uid, gid) so the kernel's own DAC checks decide
 // whether the workload user could have created it (EACCES otherwise) and new
 // directories are owned by the workload user, never by host root.
-func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32) (int, error) {
+func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32, groups []uint32) (int, error) {
 	rel := strings.TrimPrefix(cleanedAbsPath, "/")
 	if rel == "" {
 		rel = "."
@@ -731,7 +769,7 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32) (int
 				_ = unix.Close(curFD)
 				return -1, fmt.Errorf("open parent dir for %q: %w", cleanedAbsPath, openDirErr)
 			}
-			mkErr := mkdiratAs(dirFD, part, uid, gid)
+			mkErr := mkdiratAs(dirFD, part, uid, gid, groups)
 			_ = unix.Close(dirFD)
 			if mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
 				_ = unix.Close(curFD)
@@ -748,11 +786,11 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32) (int
 	return curFD, nil
 }
 
-func mkdiratAs(dirFD int, name string, uid, gid uint32) error {
+func mkdiratAs(dirFD int, name string, uid, gid uint32, groups []uint32) error {
 	if uid == 0 {
 		return unix.Mkdirat(dirFD, name, 0o755)
 	}
-	if err := setFSCreds(uid, gid); err != nil {
+	if err := setFSCreds(uid, gid, groups); err != nil {
 		return err
 	}
 	defer restoreFSCreds()

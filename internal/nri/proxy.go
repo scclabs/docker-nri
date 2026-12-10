@@ -250,25 +250,9 @@ func (p *PodProxy) ListenAndServeGuestSocket() error {
 		uln.SetUnlinkOnClose(false)
 	}
 	pol := p.PolicySnapshot()
-	mode := os.FileMode(0o660)
-	if pol.SocketMode == 0o600 || pol.SocketMode == 0o660 {
-		mode = pol.SocketMode
-	}
-	if err := os.Chmod(p.guestSock, mode); err != nil {
+	if err := p.applyGuestSocketPermissions(pol); err != nil {
 		_ = ln.Close()
-		return fmt.Errorf("chmod %s: %w", p.guestSock, err)
-	}
-	if pol.SocketUID != nil || pol.SocketGID != nil {
-		uid, gid := -1, -1
-		if pol.SocketUID != nil {
-			uid = *pol.SocketUID
-		}
-		if pol.SocketGID != nil {
-			gid = *pol.SocketGID
-		}
-		if err := os.Chown(p.guestSock, uid, gid); err != nil {
-			p.logf("Warning: chown guest socket %s (%d:%d) pod=%s: %v", p.guestSock, uid, gid, pol.PodKey, err)
-		}
+		return err
 	}
 	p.mu.Lock()
 	p.listener = ln
@@ -294,7 +278,11 @@ func (p *PodProxy) UpdatePolicy(pol Policy) {
 	p.policy = pol
 	p.storageLimitBytes.Store(pol.StorageLimitBytes)
 	p.stagedByRaw = nil
+	hasListener := p.listener != nil
 	p.mu.Unlock()
+	if hasListener {
+		_ = p.applyGuestSocketPermissions(pol)
+	}
 }
 
 // PolicySnapshot returns a copy of the current Pod policy.
@@ -574,13 +562,21 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isStorageWriteEndpoint(r.Method, normPath) {
-		if exceeded, used, limit := p.checkQuotaExceeded(); exceeded {
+		exceeded, used, limit := p.checkQuotaExceeded()
+		if exceeded {
 			p.Metrics.IncQuotaRejection()
 			p.Audit.Log("storage_write", "deny", "quota_exceeded", "path", normPath, "used", used, "limit", limit)
 			writeDockerError(sw, http.StatusInsufficientStorage, fmt.Sprintf(
 				"docker-nri: Docker storage quota exceeded (%d MiB / %d MiB); run 'docker system prune -af' to reclaim space",
 				used/(1<<20), limit/(1<<20)))
 			return
+		}
+		if limit > 0 && !p.PolicySnapshot().PersistentData && r.Body != nil {
+			rem := limit - used
+			if rem < 0 {
+				rem = 0
+			}
+			r.Body = http.MaxBytesReader(sw, r.Body, rem)
 		}
 		defer p.triggerAsyncQuotaRefresh()
 	}
@@ -615,8 +611,32 @@ func (p *PodProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if cid, ok := isContainerArchiveEndpoint(r.Method, normPath); ok {
+		p.handleContainerArchive(sw, r, cid)
+		return
+	}
+
+	if r.Method == http.MethodPost && normPath == "/grpc" {
+		pol := p.PolicySnapshot()
+		if len(pol.AllowedRegistries) > 0 || len(pol.BlockedRegistries) > 0 {
+			p.Metrics.IncPolicyDenial("grpc_registry_policy")
+			p.Audit.Log("buildkit_grpc", "deny", "grpc_registry_policy", "path", normPath)
+			writeDockerError(sw, http.StatusForbidden,
+				"docker-nri: BuildKit /grpc is disabled while registry allowlist/blocklist policy is active")
+			return
+		}
+	}
+
 	if r.Method == http.MethodPost && normPath == "/build" {
-		if err := checkImageBuildQuery(p.PolicySnapshot(), r.URL.Query()); err != nil {
+		pol := p.PolicySnapshot()
+		if err := checkImageBuildQuery(pol, r.URL.Query()); err != nil {
+			reason := extractPolicyReason(err, "build_denied")
+			p.Metrics.IncPolicyDenial(reason)
+			p.Audit.Log("image_build", "deny", reason, "error", err.Error())
+			writeDockerError(sw, extractPolicyStatus(err, http.StatusForbidden), err.Error())
+			return
+		}
+		if err := inspectBuildContextRegistryPolicy(pol, r); err != nil {
 			reason := extractPolicyReason(err, "build_denied")
 			p.Metrics.IncPolicyDenial(reason)
 			p.Audit.Log("image_build", "deny", reason, "error", err.Error())
@@ -699,6 +719,10 @@ func isBlockedEndpoint(normPath string) bool {
 }
 
 func isStorageWriteEndpoint(method, normPath string) bool {
+	if method == http.MethodPut {
+		_, ok := isContainerArchiveEndpoint(method, normPath)
+		return ok
+	}
 	if method != http.MethodPost {
 		return false
 	}
@@ -1635,6 +1659,15 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 			if bErr != nil {
 				return nil, stagedKeys, http.StatusBadRequest, newPolicyError(http.StatusBadRequest, "forbidden_bind", bErr)
 			}
+			if pol.ContainerUID != 0 {
+				rawSrc, rest, hasColon := strings.Cut(specStr, ":")
+				if hasColon && strings.HasPrefix(rawSrc, "/") {
+					_, rawOpts, _ := strings.Cut(rest, ":")
+					if err := isNonRootForbiddenRWBind(pol, rawSrc, bindOptsHasRO(rawOpts)); err != nil {
+						return nil, stagedKeys, extractPolicyStatus(err, http.StatusForbidden), err
+					}
+				}
+			}
 			rewrittenBinds = append(rewrittenBinds, newSpec)
 		}
 	}
@@ -1688,6 +1721,10 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 				if !strings.HasPrefix(src, "/") {
 					return nil, stagedKeys, http.StatusBadRequest, newPolicyError(http.StatusBadRequest, "forbidden_bind",
 						fmt.Errorf("docker-nri: bind mount source %q must be an absolute path", src))
+				}
+				ro, _ := m["ReadOnly"].(bool)
+				if err := isNonRootForbiddenRWBind(pol, src, ro); err != nil {
+					return nil, stagedKeys, extractPolicyStatus(err, http.StatusForbidden), err
 				}
 				stagedPath, sErr := stageOne(src)
 				if sErr != nil {
@@ -2207,6 +2244,10 @@ func rewritePIDMode(pol Policy, payload, hc map[string]any) error {
 		delete(hc, "PidMode")
 		return nil
 	case strings.EqualFold(mode, "host"):
+		if pol.ContainerUID != 0 {
+			return newPolicyError(http.StatusForbidden, "nonroot_host_pid",
+				errors.New("docker-nri: host PID namespace (--pid=host) is forbidden for non-root workloads"))
+		}
 		if pol.AllowHostPID != nil && !*pol.AllowHostPID {
 			return newPolicyError(http.StatusForbidden, "host_pid",
 				errors.New("docker-nri: host PID namespace (--pid=host) is forbidden by policy"))
@@ -2865,6 +2906,7 @@ func bindStageRequest(pol Policy, rawSrc, stageName string) BindStageRequest {
 		HostForbidden:      hostForbidden,
 		UID:                pol.ContainerUID,
 		GID:                pol.ContainerGID,
+		Groups:             pol.ContainerGroups,
 	}
 }
 

@@ -276,6 +276,7 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 	}
 	syncPodCPULimit(podDir, ctrDir, dockerDir,
 		hasSiblingPositiveLimit(podDir, ctrBase, "cpu.max"), resCPU)
+	syncPodCpusetLimits(podDir, ctrDir, dockerDir, resCPU)
 
 	var resPids int64
 	var hasResPids, unlimitResPids bool
@@ -297,6 +298,38 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 		aggregateDockerCPUMax(podDir, dockerDir, ctrDir, dirs, resCPU)
 	}
 	return nil
+}
+
+// syncPodCpusetLimits propagates cpuset.cpus and cpuset.mems updates onto
+// <podCgroup> (when unset) and <podCgroup>/docker.
+func syncPodCpusetLimits(podDir, ctrDir, dockerDir string, resCPU *api.LinuxCPU) {
+	pairs := [2]struct {
+		file string
+		val  string
+	}{
+		{file: "cpuset.cpus"},
+		{file: "cpuset.mems"},
+	}
+	if resCPU != nil {
+		pairs[0].val = strings.TrimSpace(resCPU.GetCpus())
+		pairs[1].val = strings.TrimSpace(resCPU.GetMems())
+	}
+	for _, p := range pairs {
+		v := p.val
+		if v == "" && ctrDir != "" {
+			if raw, err := os.ReadFile(filepath.Join(ctrDir, p.file)); err == nil {
+				v = strings.TrimSpace(string(raw))
+			}
+		}
+		if v == "" {
+			continue
+		}
+		payload := []byte(v + "\n")
+		if podRaw, err := os.ReadFile(filepath.Join(podDir, p.file)); err == nil && strings.TrimSpace(string(podRaw)) == "" {
+			_ = os.WriteFile(filepath.Join(podDir, p.file), payload, 0o644)
+		}
+		_ = os.WriteFile(filepath.Join(dockerDir, p.file), payload, 0o644)
+	}
 }
 
 // managedContainerDirs returns the deduplicated absolute cgroup dirs of the

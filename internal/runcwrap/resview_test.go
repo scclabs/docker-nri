@@ -65,6 +65,20 @@ func TestSanitizeOCISpecInjectsResViewHookAndStripsUntrustedHooks(t *testing.T) 
 		},
 	}
 
+	optDir := t.TempDir()
+	fakeDockerd := filepath.Join(optDir, "bin", "dockerd")
+	if err := os.MkdirAll(filepath.Dir(fakeDockerd), 0o755); err != nil {
+		t.Fatalf("mkdir fake bin: %v", err)
+	}
+	if err := os.WriteFile(fakeDockerd, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake dockerd: %v", err)
+	}
+	fakeProcExe := filepath.Join(t.TempDir(), "exe")
+	if err := os.Symlink(fakeDockerd, fakeProcExe); err != nil {
+		t.Fatalf("symlink fake exe: %v", err)
+	}
+	pol.RuntimeHookBin = filepath.Join(optDir, "bin", "docker-nri-runc")
+
 	spec := &specs.Spec{
 		Process: &specs.Process{},
 		Linux:   &specs.Linux{},
@@ -75,7 +89,7 @@ func TestSanitizeOCISpecInjectsResViewHookAndStripsUntrustedHooks(t *testing.T) 
 		Hooks: &specs.Hooks{
 			Prestart: []specs.Hook{
 				{Path: "/evil/prestart", Args: []string{"evil"}},
-				{Path: "/proc/12345/exe", Args: []string{"libnetwork-setkey", "-exec-root=/run/docker-nri/pod1/private/exec", "ctr123", "netctlr"}},
+				{Path: fakeProcExe, Args: []string{"libnetwork-setkey", "-exec-root=/run/docker-nri/pod1/private/exec", "ctr123", "netctlr"}},
 			},
 			CreateContainer: []specs.Hook{{Path: "/evil/create"}},
 		},
@@ -90,8 +104,8 @@ func TestSanitizeOCISpecInjectsResViewHookAndStripsUntrustedHooks(t *testing.T) 
 		t.Fatalf("unexpected spec.Hooks: %+v", spec.Hooks)
 	}
 	h := spec.Hooks.CreateContainer[0]
-	if h.Path != "/opt/docker-nri/bin/docker-nri-runc" {
-		t.Fatalf("hook path = %q", h.Path)
+	if h.Path != pol.RuntimeHookBin {
+		t.Fatalf("hook path = %q, want %q", h.Path, pol.RuntimeHookBin)
 	}
 	if len(h.Args) != 3 || h.Args[1] != "--resview-oci-hook" || h.Args[2] != "--policy-file="+pol.RuntimePolicyPath {
 		t.Fatalf("unexpected hook args: %v", h.Args)
