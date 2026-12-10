@@ -87,6 +87,9 @@ const (
 	QuotaFilename = "quota.json"
 	// StatusFilename is written inside GuestDir to expose live daemon lifecycle status.
 	StatusFilename = "status.json"
+	// ActivityFilename is written inside GuestDir to expose sibling docker/docker-daemon
+	// cgroup CPU & IO counters and active Docker API activity for workload idle monitors.
+	ActivityFilename = "activity.json"
 
 	// DefaultInnerPidsLimit bounds per-container tasks when --pids-limit is unset,
 	// preventing inner fork bombs from starving the Pod or node PID space.
@@ -717,6 +720,18 @@ type DaemonStatus struct {
 	LastError    string `json:"lastError,omitempty"`
 	LastLogTail  string `json:"lastLogTail,omitempty"`
 	UpdatedAt    string `json:"updatedAt"`
+}
+
+// DockerActivity is written periodically to <guestDir>/activity.json while the
+// Pod's dockerd is active, enabling unprivileged workload-side idle monitors
+// (such as devbox-init) to account for sibling docker/docker-daemon cgroup
+// CPU & IO load and active Docker API sessions.
+type DockerActivity struct {
+	CPUUsec        int64  `json:"cpuUsec"`
+	IOBytes        uint64 `json:"ioBytes"`
+	ActiveRequests int64  `json:"activeRequests"`
+	LastAPIAt      string `json:"lastApiAt,omitempty"`
+	UpdatedAt      string `json:"updatedAt"`
 }
 
 // ContainerAttachmentState records an individual opted-in container sharing a

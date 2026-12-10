@@ -835,3 +835,62 @@ func isLXCFSMounted(mountInfoPath, targetMountPoint string) bool {
 	}
 	return found
 }
+
+// ReadDockerCgroupActivity aggregates cumulative cgroup v2 CPU usage_usec and
+// io.stat read+write bytes across <podCgroup>/docker and <podCgroup>/docker-daemon.
+// Missing or unreadable files are treated as zero so callers degrade gracefully.
+func ReadDockerCgroupActivity(cgroupRoot, podCgroup string) (cpuUsec int64, ioBytes uint64) {
+	if podCgroup == "" {
+		return 0, 0
+	}
+	if cgroupRoot == "" {
+		cgroupRoot = "/sys/fs/cgroup"
+	}
+	podDir := filepath.Join(cgroupRoot, strings.TrimPrefix(podCgroup, "/"))
+	for _, sub := range []string{"docker", "docker-daemon"} {
+		dir := filepath.Join(podDir, sub)
+		cpuUsec += readCgroupCPUUsageUsec(filepath.Join(dir, "cpu.stat"))
+		ioBytes += readCgroupIOStatBytes(filepath.Join(dir, "io.stat"))
+	}
+	return cpuUsec, ioBytes
+}
+
+func readCgroupCPUUsageUsec(path string) int64 {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "usage_usec" {
+			v, err := strconv.ParseInt(fields[1], 10, 64)
+			if err == nil && v > 0 {
+				return v
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func readCgroupIOStatBytes(path string) uint64 {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var total uint64
+	for _, line := range strings.Split(string(raw), "\n") {
+		for _, f := range strings.Fields(line) {
+			if v, ok := strings.CutPrefix(f, "rbytes="); ok {
+				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+					total += n
+				}
+			} else if v, ok := strings.CutPrefix(f, "wbytes="); ok {
+				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+					total += n
+				}
+			}
+		}
+	}
+	return total
+}

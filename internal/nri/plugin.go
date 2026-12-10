@@ -2144,6 +2144,56 @@ func (p *Plugin) writePodStatusFiles(entry *podEntry) {
 	}
 }
 
+func (p *Plugin) writePodActivityFiles(entry *podEntry, now time.Time) {
+	if entry == nil {
+		return
+	}
+	entry.mu.Lock()
+	pol := entry.state.Policy
+	activeReqs := totalActiveRequestsLocked(entry)
+	lastAPI := maxAttachmentActivityLocked(entry)
+	guestDirs := make([]string, 0, len(entry.attachments)+1)
+	seen := make(map[string]struct{}, len(entry.attachments)+1)
+	addDir := func(d string) {
+		if d == "" {
+			return
+		}
+		cleaned := filepath.Clean(d)
+		if _, ok := seen[cleaned]; ok {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		guestDirs = append(guestDirs, cleaned)
+	}
+	for _, att := range entry.attachments {
+		addDir(att.state.GuestDir)
+	}
+	addDir(pol.GuestDir)
+	entry.mu.Unlock()
+
+	if len(guestDirs) == 0 {
+		return
+	}
+	cpuUsec, ioBytes := ReadDockerCgroupActivity(p.cgroupRoot(), pol.PodCgroup)
+	act := DockerActivity{
+		CPUUsec:        cpuUsec,
+		IOBytes:        ioBytes,
+		ActiveRequests: activeReqs,
+		UpdatedAt:      now.UTC().Format(time.RFC3339Nano),
+	}
+	if !lastAPI.IsZero() {
+		act.LastAPIAt = lastAPI.UTC().Format(time.RFC3339Nano)
+	}
+	raw, err := json.Marshal(act)
+	if err != nil {
+		return
+	}
+	payload := append(raw, '\n')
+	for _, dir := range guestDirs {
+		_ = writeFileAtomic(filepath.Join(dir, ActivityFilename), payload, 0o644)
+	}
+}
+
 func podLifecycleStateLocked(entry *podEntry, alive bool) string {
 	switch {
 	case entry.idleStopped:
@@ -2310,6 +2360,15 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 		return
 	}
 
+	// Publish live sibling docker/docker-daemon cgroup CPU & IO counters and
+	// active API request state to <guestDir>/activity.json so workload-side idle
+	// monitors (e.g. devbox-init) observe activity inside inner containers.
+	if entry.started && !entry.spawning && !entry.stopping && !entry.idleStopped {
+		entry.mu.Unlock()
+		p.writePodActivityFiles(entry, now)
+		entry.mu.Lock()
+	}
+
 	// Idle Auto-Stop check.
 	idleTimeout := effectivePodIdleTimeoutLocked(entry)
 	if entry.started && !entry.spawning && !entry.stopping && !entry.idleStopped && idleTimeout > 0 {
@@ -2399,12 +2458,17 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 }
 
 func hasActiveRequestsLocked(entry *podEntry) bool {
+	return totalActiveRequestsLocked(entry) > 0
+}
+
+func totalActiveRequestsLocked(entry *podEntry) int64 {
+	var total int64
 	for _, att := range entry.attachments {
-		if att.proxy != nil && att.proxy.ActiveRequests() > 0 {
-			return true
+		if att.proxy != nil {
+			total += att.proxy.ActiveRequests()
 		}
 	}
-	return false
+	return total
 }
 
 func maxAttachmentActivityLocked(entry *podEntry) time.Time {
