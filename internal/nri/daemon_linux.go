@@ -375,6 +375,10 @@ func jailDockerdMountNS(hostOptDir, hostRuntimeRoot, hostDataRoot string, policy
 		if err != nil || !fi.IsDir() {
 			continue
 		}
+		// Ensure maskPath itself is slave in case it is its own MS_SHARED
+		// mountpoint on the host (e.g. /var/lib/kubelet), so the masking
+		// tmpfs never propagates back to the host.
+		_ = unix.Mount("", maskPath, "", unix.MS_SLAVE|unix.MS_REC, "")
 		if err := unix.Mount("tmpfs", maskPath, "tmpfs",
 			unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC|unix.MS_RDONLY,
 			"size=4k,nr_inodes=1,mode=000"); err != nil {
@@ -392,6 +396,7 @@ func jailDockerdMountNS(hostOptDir, hostRuntimeRoot, hostDataRoot string, policy
 		if err != nil || !fi.IsDir() {
 			continue
 		}
+		_ = unix.Mount("", target, "", unix.MS_SLAVE|unix.MS_REC, "")
 		if err := unix.Mount(target, target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 			return fmt.Errorf("bind %s read-only: %w", target, err)
 		}
@@ -424,6 +429,16 @@ func isolateParentDirToSubdir(parentDir, subdir string) error {
 		return fmt.Errorf("open_tree %s: %w", cleanSub, err)
 	}
 	defer func() { _ = unix.Close(treeFD) }()
+
+	// Detach cleanParent from the host MS_SHARED peer group BEFORE mounting
+	// the isolating tmpfs on top of it, otherwise the tmpfs mount and its
+	// subsequent MS_RDONLY remount would propagate back to the host!
+	// treeFD was already cloned above while cleanSub was MS_SHARED, so moving
+	// treeFD back onto cleanSub preserves bidirectional propagation for this
+	// Pod's subtree alone.
+	if err := unix.Mount("", cleanParent, "", unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("make %s private before isolating: %w", cleanParent, err)
+	}
 
 	if err := unix.Mount("tmpfs", cleanParent, "tmpfs",
 		unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=64k,nr_inodes=32,mode=0755"); err != nil {
