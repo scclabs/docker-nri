@@ -38,3 +38,15 @@ helm-lint:
 		--set metrics.serviceMonitor.enabled=true \
 		--set audit.enabled=true \
 		--set-string 'registryCerts.my-harbor\.local:5000.ca\.crt=-----BEGIN CERTIFICATE-----' >/dev/null
+	helm lint charts/docker-nri \
+		--set-string 'daemon.registryMirrors.docker\.io=cr.example.com/proxy/docker.io' \
+		--set-string 'daemon.registryMirrors.nvcr\.io=cr.example.com/proxy/nvcr.io' \
+		--set daemon.registryMirrorFallback=false \
+		--set daemon.registryMirrorAuthSecret=harbor-mirror-pull
+	helm template docker-nri charts/docker-nri \
+		--set-string 'daemon.registryMirrors.docker\.io=cr.example.com/proxy/docker.io' \
+		--set-string 'daemon.registryMirrors.nvcr\.io=cr.example.com/proxy/nvcr.io' \
+		--set daemon.registryMirrorFallback=false \
+		--set daemon.registryMirrorAuthSecret=harbor-mirror-pull >/dev/null
+	helm template docker-nri charts/docker-nri \
+		--set 'daemon.registryMirrors={https://mirror.example.com}' >/dev/null

@@ -136,6 +136,36 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		return fmt.Errorf("stage hosts: %w", err)
 	}
 
+	// Resolve per-host registry mirrors and read any DaemonSet-mounted mirror
+	// auth Secret BEFORE setns("/proc/1/ns/mnt") so container-scoped secret
+	// paths never need to exist on the host filesystem.
+	var mirrorTargets map[string]MirrorTarget
+	var mirrorAuthJSON []byte
+	var mirrorCACertPEM, mirrorCAKeyPEM []byte
+	if policy.Daemon != nil && policy.Daemon.RegistryMirrors.HasHostMirrors() {
+		var mErr error
+		mirrorTargets, mErr = policy.Daemon.RegistryMirrors.NormalizeAndValidate(policy.Daemon.InsecureRegistries)
+		if mErr != nil {
+			return fmt.Errorf("validate registry mirrors: %w", mErr)
+		}
+		if authPath := strings.TrimSpace(policy.Daemon.RegistryMirrorAuthFile); authPath != "" {
+			rawAuth, aErr := readLimitedFile(authPath, 1<<20)
+			if aErr != nil {
+				return fmt.Errorf("read registryMirrorAuthFile %q: %w", authPath, aErr)
+			}
+			mirrorAuthJSON = rawAuth
+		}
+		mirrorCACertPEM, mirrorCAKeyPEM, mErr = GenerateEphemeralMirrorCA(mirrorTargets)
+		if mErr != nil {
+			clear(mirrorAuthJSON)
+			return mErr
+		}
+		defer func() {
+			clear(mirrorCAKeyPEM)
+			clear(mirrorAuthJSON)
+		}()
+	}
+
 	// Stage explicit user RegistryCertsDir BEFORE setns("/proc/1/ns/mnt") so paths
 	// inside the DaemonSet container (e.g. /etc/docker-nri/certs.d) resolve cleanly;
 	// defer host-only paths (missing in container or prefixed with /proc/1/root) to
@@ -203,7 +233,10 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 
 	// Now "/" IS the host rootfs: discover host mirrors and best-effort stage
 	// host /etc/docker/certs.d and /etc/containerd/certs.d without /proc/1/root collapse.
-	mirrors := discoverHostDockerMirrors("/etc/containerd/certs.d/docker.io/hosts.toml")
+	var mirrors []string
+	if policy.Daemon == nil || !policy.Daemon.RegistryMirrors.HasDockerHubMirror() {
+		mirrors = discoverHostDockerMirrors("/etc/containerd/certs.d/docker.io/hosts.toml")
+	}
 	if err := StageRegistryCertsBestEffort(
 		[]string{"/etc/docker/certs.d", "/etc/containerd/certs.d"},
 		etcUpper,
@@ -238,6 +271,17 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 			}
 		}
 		_ = os.RemoveAll(userCertsStage)
+	}
+	var mirrorCABundlePath string
+	if len(mirrorTargets) > 0 && len(mirrorCACertPEM) > 0 {
+		if err := StageEphemeralMirrorCA(etcUpper, mirrorCACertPEM, mirrorTargets); err != nil {
+			return fmt.Errorf("stage ephemeral mirror CA: %w", err)
+		}
+		var bErr error
+		mirrorCABundlePath, bErr = StageDockerdMirrorCABundle(etcUpper, mirrorCACertPEM, "")
+		if bErr != nil {
+			return fmt.Errorf("stage dockerd mirror CA bundle: %w", bErr)
+		}
 	}
 
 	// Ensure both the runtime root (/run/docker-nri) and data root
@@ -333,6 +377,40 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 
 	dockerdBin := filepath.Join(hostOptDir, "bin", "dockerd")
 	env := buildDockerdEnv(os.Environ(), policy, policyFile, hostRuntimeRoot, hostOptDir)
+	if len(mirrorTargets) > 0 {
+		proxyToken, tokErr := GenerateRandomHexToken(32)
+		if tokErr != nil {
+			return fmt.Errorf("generate mirror proxy token: %w", tokErr)
+		}
+		fallback := true
+		if policy.Daemon != nil && policy.Daemon.RegistryMirrorFallback != nil {
+			fallback = *policy.Daemon.RegistryMirrorFallback
+		}
+		selfPID := os.Getpid()
+		selfTicks, _ := ReadProcessStartTicks("/proc", selfPID)
+		mirrorBin := filepath.Join(hostOptDir, "bin", "docker-nri")
+		mirrorPort, mpErr := SpawnMirrorProxy(mirrorBin, MirrorProxyConfig{
+			CACertPEM:         mirrorCACertPEM,
+			CAKeyPEM:          mirrorCAKeyPEM,
+			ProxyToken:        proxyToken,
+			Mirrors:           mirrorTargets,
+			Fallback:          fallback,
+			CertsDir:          "/etc/docker/certs.d",
+			MirrorAuthJSON:    mirrorAuthJSON,
+			UpstreamProxyEnv:  policy.ProxyEnv,
+			AllowedRegistries: policy.AllowedRegistries,
+			BlockedRegistries: policy.BlockedRegistries,
+			ParentPID:         selfPID,
+			ParentStartTicks:  selfTicks,
+		})
+		clear(mirrorCAKeyPEM)
+		clear(mirrorAuthJSON)
+		if mpErr != nil {
+			return fmt.Errorf("start per-Pod mirror proxy: %w", mpErr)
+		}
+		localProxyURL := fmt.Sprintf("http://%s:%s@127.0.0.1:%d", mirrorProxyUsername, proxyToken, mirrorPort)
+		env = overrideDockerdProxyEnv(env, localProxyURL, mirrorCABundlePath)
+	}
 	// Never leak DaemonSet/helper descriptors beyond stdio into the long-lived
 	// per-Pod dockerd.
 	closeExtraFDsOnExec()
@@ -775,6 +853,12 @@ func resolveReachableMirrors(rawMirrors []string) (mirrors []string, insecure []
 		// Host-loopback mirrors (e.g. a node-local mirror proxy) are unreachable
 		// from the Pod netns dockerd runs in; skip them instead of resolving.
 		if isLoopbackMirror(m) || strings.Contains(m, "registry-1.docker.io") {
+			continue
+		}
+		// Docker's native daemon.json registry-mirrors cannot consume path-prefixed
+		// containerd hosts.toml endpoints (e.g. Harbor override_path=/v2/proxy/...);
+		// skip non-root paths to avoid generating broken /v2/.../v2/... requests.
+		if u, err := url.Parse(m); err != nil || (u.Path != "" && u.Path != "/") {
 			continue
 		}
 		addMirror(m)

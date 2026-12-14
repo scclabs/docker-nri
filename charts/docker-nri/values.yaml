@@ -151,8 +151,26 @@ daemon:
   dnsSearch: []
   # Default /dev/shm size for inner containers (e.g. "256m", empty = dockerd default).
   defaultShmSize: ""
-  # Registry mirrors configured for per-Pod dockerd (merged with host containerd mirrors).
-  registryMirrors: []
+  # Registry mirrors configured for per-Pod dockerd & embedded BuildKit.
+  # Preferred map format (aligned 1:1 with devbox defaults.registryMirrors),
+  # supporting multi-upstream pull-through proxies such as Harbor Proxy Cache:
+  #   docker.io: cr.example.com/proxy/docker.io
+  #   nvcr.io: cr.example.com/proxy/nvcr.io
+  #   ghcr.io: cr.example.com/proxy/ghcr.io
+  # Legacy v0.4 list format (["https://mirror.example.com"]) remains supported
+  # for Docker Hub-only daemon.json registry-mirrors.
+  # Kept null by default so Helm accepts either a map or a legacy list without
+  # type-overwrite warnings.
+  registryMirrors: null
+  # Fall back to direct anonymous upstream pulls when a configured map mirror
+  # fails (5xx/404/network error). Set false in strict air-gapped clusters to
+  # fail fast without waiting on blocked upstream registries.
+  registryMirrorFallback: true
+  # Optional Secret name in the release namespace (type
+  # kubernetes.io/dockerconfigjson) holding credentials used ONLY when pulling
+  # from private mirror target hosts (e.g. non-public Harbor Proxy Cache
+  # projects). Never mounted into workload containers or sent to upstreams.
+  registryMirrorAuthSecret: ""
   # Insecure HTTP/self-signed registries allowed for per-Pod dockerd.
   insecureRegistries: []
   # Path to registry TLS certs directory (auto-set to /etc/docker-nri/certs.d when registryCerts is non-empty).

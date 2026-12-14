@@ -135,11 +135,16 @@ func BuildDockerDaemonConfig(
 	}
 
 	var configuredMirrors, configuredInsecure []string
+	var suppressDockerHubMirrors bool
 	if tmpl != nil {
-		configuredMirrors = tmpl.RegistryMirrors
+		configuredMirrors = tmpl.RegistryMirrors.LegacyURLs
 		configuredInsecure = tmpl.InsecureRegistries
+		suppressDockerHubMirrors = tmpl.RegistryMirrors.HasDockerHubMirror()
 	}
-	mirrors := mergeUniqueStrings(configuredMirrors, discoveredMirrors)
+	var mirrors []string
+	if !suppressDockerHubMirrors {
+		mirrors = mergeUniqueStrings(configuredMirrors, discoveredMirrors)
+	}
 	insecure := mergeUniqueStrings(configuredInsecure, discoveredInsecure)
 
 	cfg := DaemonConfig{

@@ -120,6 +120,11 @@ spec:
               mountPath: /etc/docker-nri/certs.d
               readOnly: true
             {{- end }}
+            {{- if .Values.daemon.registryMirrorAuthSecret }}
+            - name: mirror-auth
+              mountPath: /etc/docker-nri/mirror-auth
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
@@ -162,6 +167,15 @@ spec:
                 path: {{ printf "%s/%s" $host $file | quote }}
               {{- end }}
               {{- end }}
+        {{- end }}
+        {{- if .Values.daemon.registryMirrorAuthSecret }}
+        - name: mirror-auth
+          secret:
+            secretName: {{ .Values.daemon.registryMirrorAuthSecret | quote }}
+            defaultMode: 0400
+            items:
+              - key: .dockerconfigjson
+                path: .dockerconfigjson
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

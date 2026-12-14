@@ -146,9 +146,11 @@ type RuntimeDaemonConfig struct {
 	FixedCIDRV6            string              `json:"fixedCidrV6"`
 	DNS                    []string            `json:"dns"`
 	DNSSearch              []string            `json:"dnsSearch"`
-	DefaultShmSize         string              `json:"defaultShmSize"`
-	RegistryMirrors        []string            `json:"registryMirrors"`
-	InsecureRegistries     []string            `json:"insecureRegistries"`
+	DefaultShmSize           string                `json:"defaultShmSize"`
+	RegistryMirrors          RegistryMirrorsConfig `json:"registryMirrors"`
+	RegistryMirrorFallback   *bool                 `json:"registryMirrorFallback,omitempty"`
+	RegistryMirrorAuthFile   string                `json:"registryMirrorAuthFile,omitempty"`
+	InsecureRegistries       []string              `json:"insecureRegistries"`
 	RegistryCertsDir       string              `json:"registryCertsDir"`
 	HTTPProxy              string              `json:"httpProxy"`
 	HTTPSProxy             string              `json:"httpsProxy"`
@@ -196,7 +198,8 @@ func DefaultRuntimeConfig() *RuntimeConfig {
 			DefaultAddressPools: []DaemonAddressPool{
 				{Base: "198.19.0.0/16", Size: 24},
 			},
-			InheritPodProxy: boolPtr(true),
+			RegistryMirrorFallback: boolPtr(true),
+			InheritPodProxy:        boolPtr(true),
 			LogMaxSize:      "50m",
 			LogMaxFile:      "3",
 			ShutdownTimeout: 5,
@@ -380,14 +383,12 @@ func (c *RuntimeConfig) Validate() error {
 			return fmt.Errorf("docker-nri: invalid daemon.defaultShmSize %q: %w", c.Daemon.DefaultShmSize, err)
 		}
 	}
-	for _, m := range c.Daemon.RegistryMirrors {
-		trimmed := strings.TrimSpace(m)
-		if trimmed == "" {
-			continue
-		}
-		u, err := url.Parse(trimmed)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("docker-nri: invalid daemon.registryMirrors URL %q", m)
+	if _, err := c.Daemon.RegistryMirrors.NormalizeAndValidate(c.Daemon.InsecureRegistries); err != nil {
+		return err
+	}
+	if authFile := strings.TrimSpace(c.Daemon.RegistryMirrorAuthFile); authFile != "" {
+		if !isCleanProxyValue(authFile) || !strings.HasPrefix(authFile, "/") || hasDotDotSegment(authFile) {
+			return fmt.Errorf("docker-nri: invalid daemon.registryMirrorAuthFile %q (normalized absolute path required)", c.Daemon.RegistryMirrorAuthFile)
 		}
 	}
 	if err := validateProxyURLConfig("daemon.httpProxy", c.Daemon.HTTPProxy); err != nil {
@@ -590,6 +591,15 @@ func (c *RuntimeConfig) EffectiveInheritPodProxy() bool {
 		return true
 	}
 	return *c.Daemon.InheritPodProxy
+}
+
+// EffectiveRegistryMirrorFallback reports whether anonymous pulls through
+// daemon.registryMirrors fall back to direct upstream on mirror failure.
+func (c *RuntimeConfig) EffectiveRegistryMirrorFallback() bool {
+	if c == nil || c.Daemon.RegistryMirrorFallback == nil {
+		return true
+	}
+	return *c.Daemon.RegistryMirrorFallback
 }
 
 // IsNamespaceAllowed evaluates namespace allow/deny policy (denied wins over allowed;
