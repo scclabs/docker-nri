@@ -73,6 +73,7 @@ const (
 
 type cliOptions struct {
 	spawnDaemon    bool
+	mirrorProxy    bool
 	showVersion    bool
 	socketPath     string
 	pluginName     string
@@ -101,6 +102,7 @@ func parseCLIOptions(args []string) (cliOptions, error) {
 	var opts cliOptions
 
 	fsFlags.BoolVar(&opts.spawnDaemon, "spawn-daemon", false, "Internal helper: enter Pod namespaces/cgroup and exec dockerd.")
+	fsFlags.BoolVar(&opts.mirrorProxy, "mirror-proxy", false, "Internal helper: per-Pod transparent OCI registry mirror proxy.")
 	fsFlags.BoolVar(&opts.showVersion, "version", false, "Print version and exit.")
 	fsFlags.StringVar(&opts.socketPath, "socket-path", defaultSocketPath, "Path to containerd NRI socket.")
 	fsFlags.StringVar(&opts.pluginName, "plugin-name", defaultPluginName, "NRI plugin name.")
@@ -153,6 +155,13 @@ func run(argv0 string, args []string) int {
 	if opts.spawnDaemon {
 		if err := nri.RunSpawnDaemon(opts.optDir, opts.containerdSock, opts.policyFile, opts.daemonSock); err != nil {
 			_, _ = fmt.Fprintf(os.Stderr, "docker-nri --spawn-daemon: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	if opts.mirrorProxy {
+		if err := nri.RunMirrorProxy(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "docker-nri --mirror-proxy: %v\n", err)
 			return 1
 		}
 		return 0

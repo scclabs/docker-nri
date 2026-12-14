@@ -16,6 +16,16 @@
 {{- if and (not $registryCertsDir) $hasCertFiles }}
 {{- $registryCertsDir = "/etc/docker-nri/certs.d" }}
 {{- end }}
+{{- $registryMirrors := dict }}
+{{- if kindIs "slice" .Values.daemon.registryMirrors }}
+{{- $registryMirrors = .Values.daemon.registryMirrors }}
+{{- else if kindIs "map" .Values.daemon.registryMirrors }}
+{{- $registryMirrors = .Values.daemon.registryMirrors }}
+{{- end }}
+{{- $registryMirrorAuthFile := "" }}
+{{- if .Values.daemon.registryMirrorAuthSecret }}
+{{- $registryMirrorAuthFile = "/etc/docker-nri/mirror-auth/.dockerconfigjson" }}
+{{- end }}
 {{- $cfg := dict
   "logging" (dict
     "level" .Values.logging.level
@@ -65,7 +75,9 @@
     "dns" (default (list) .Values.daemon.dns)
     "dnsSearch" (default (list) .Values.daemon.dnsSearch)
     "defaultShmSize" .Values.daemon.defaultShmSize
-    "registryMirrors" (default (list) .Values.daemon.registryMirrors)
+    "registryMirrors" $registryMirrors
+    "registryMirrorFallback" (ternary .Values.daemon.registryMirrorFallback true (hasKey .Values.daemon "registryMirrorFallback"))
+    "registryMirrorAuthFile" $registryMirrorAuthFile
     "insecureRegistries" (default (list) .Values.daemon.insecureRegistries)
     "registryCertsDir" $registryCertsDir
     "httpProxy" .Values.daemon.httpProxy

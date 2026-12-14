@@ -34,6 +34,7 @@ func TestResolveReachableMirrorsSkipsLoopback(t *testing.T) {
 		"http://localhost:5000",
 		"http://[::1]:5000",
 		"https://registry-1.docker.io",
+		"https://cr.example.com/v2/proxy/docker.io",
 		"http://10.0.0.5:5000",
 		"https://mirror.example.com",
 		"ftp://bad.example.com",

@@ -41,6 +41,7 @@
 | `--config-file` | —（Chart 通过 ConfigMap `<release>-config` 传入 `/etc/docker-nri/config.json`） | `""`（内置默认值） | `RuntimeConfig` JSON 配置文件路径（日志、审计、指标、存储、生命周期、策略与 daemon 设置的唯一配置源） |
 | `--version` | — | — | 打印版本信息并退出 |
 | `--spawn-daemon` | — | `false` | 内部参数：每 Pod `dockerd` 启动辅助模式（请勿直接调用） |
+| `--mirror-proxy` | — | `false` | 内部参数：每 Pod 透明 OCI 镜像代理辅助模式，由 `--spawn-daemon` 在启用 map 形态 `daemon.registryMirrors` 时自动拉起（请勿直接调用） |
 | `--policy-file` | — | `""` | 内部参数：供 `--spawn-daemon` 使用的 Pod `policy.json` 路径 |
 | `--daemon-sock` | — | `""` | 内部参数：供 `--spawn-daemon` 使用的 `dockerd` API Socket 路径 |
 
@@ -89,7 +90,9 @@ Helm Chart 会渲染 `<release>-config`（挂载到 `/etc/docker-nri/config.json
 | `daemon.ipv6` / `daemon.fixedCidrV6` | `false` / `""` | 启用 IPv6 并配置 IPv6 子网 CIDR |
 | `daemon.dns` / `daemon.dnsSearch` | `[]` / `[]` | 自定义 DNS 服务器与搜索域 |
 | `daemon.defaultShmSize` | `""` | 内部容器默认的 `/dev/shm` 大小 |
-| `daemon.registryMirrors` | `[]` | 额外镜像仓库加速地址列表 |
+| `daemon.registryMirrors` | `{}` | 镜像仓库代理映射（推荐 map 形态，与 `devbox` `defaults.registryMirrors` 对齐，如 `{"docker.io": "cr.example.com/proxy/docker.io", "nvcr.io": "cr.example.com/proxy/nvcr.io"}`；向后兼容旧版 `[]string` Docker Hub URL 列表） |
+| `daemon.registryMirrorFallback` | `true` | map 形态镜像代理失败（网络错误、`5xx`/`404`）时是否对匿名拉取回退直连上游（纯离线环境建议设 `false` 快速失败） |
+| `daemon.registryMirrorAuthSecret` | `""` | 可选：释放命名空间内 `kubernetes.io/dockerconfigjson` Secret 名，仅用于拉取非公开的镜像代理目标仓库（渲染为 `daemon.registryMirrorAuthFile` 并只读挂载至 `/etc/docker-nri/mirror-auth/.dockerconfigjson`，绝不暴露至工作负载或上游） |
 | `daemon.insecureRegistries` | `[]` | 非安全 HTTP 或自签名镜像仓库列表 |
 | `daemon.registryCertsDir` | `""` | 宿主机/容器内证书目录（当 `registryCerts` 非空时自动设为 `/etc/docker-nri/certs.d`） |
 | `daemon.httpProxy` / `httpsProxy` / `noProxy` | `""` | 面向 `dockerd` 的集群级代理配置 |
@@ -111,7 +114,11 @@ Helm Chart 会渲染 `<release>-config`（挂载到 `/etc/docker-nri/config.json
 
 ### 镜像加速、TLS 证书与出向代理
 
-- **镜像加速与 TLS 证书**：自动合并宿主机 containerd 镜像配置（`hosts.toml`）与 `daemon.registryMirrors`、`daemon.insecureRegistries`，并从 `registryCerts`（挂载在 `/etc/docker-nri/certs.d`）或 `daemon.registryCertsDir`（含 containerd `hosts.toml` 中的 `ca = "..."` 条目）暂存按仓库隔离的 CA/客户端证书。
+- **多上游镜像代理（map 形态 `daemon.registryMirrors`）**：与 `devbox` 的 `defaults.registryMirrors` 保持 1:1 语义一致，支持将 `docker.io`、`nvcr.io`、`ghcr.io`、`quay.io`、`registry.k8s.io` 等上游仓库映射至内网 Harbor Proxy Cache 路径前缀（如 `cr.example.com/proxy/nvcr.io`）。启用后，`--spawn-daemon` 会为该 Pod 的 `dockerd` 在 `<podCgroup>/docker-daemon` 与 Pod 网络命名空间内拉起伴生 `--mirror-proxy`：
+  - 同时透明覆盖临时模式（`containerd-snapshotter`）、持久化模式（`overlay2`）及内嵌 BuildKit（`docker build` / `docker buildx`），保留容器内原始镜像名与摘要，无需改写 Dockerfile 或 Compose；
+  - 匿名公网拉取直接命中内网代理（零公网依赖）；携带 `docker login` 凭据的私有镜像拉取与 `docker push` 自动绕过公共代理直连真实上游；
+  - 未配置代理的仓库走纯 TCP `CONNECT` 盲透传，自动级联 `daemon.httpProxy`/`httpsProxy`/`noProxy` 与 `inheritPodProxy`。
+- **兼容模式与 TLS 证书**：仍兼容旧版 `daemon.registryMirrors: ["https://..."]` 数组形态（合并宿主机 containerd 根路径 `hosts.toml` 写入 `daemon.json`）；并从 `registryCerts`（挂载在 `/etc/docker-nri/certs.d`）或 `daemon.registryCertsDir`（含 containerd `hosts.toml` 中的 `ca = "..."` 条目）暂存按仓库隔离的 CA/客户端证书，供 `dockerd` 与 `--mirror-proxy` 共同信任。
 - **出向代理**：支持集群级 `daemon.httpProxy`、`daemon.httpsProxy`、`daemon.noProxy`，并支持安全继承 Pod 代理环境变量（`daemon.inheritPodProxy`）。
 
 ## 容器内挂载布局

@@ -7,7 +7,8 @@
 | 组件 | 运行方式 | 职责 |
 | --- | --- | --- |
 | `docker-nri`（DaemonSet） | 特权宿主机容器，`hostPID` | 接入 containerd NRI Socket 的 NRI 插件（名称 `docker-nri`，索引 `20`）。负责纳管带注解的容器、维护每 Pod 状态、通过进程内代理服务所有容器内 `docker.sock` 以及运行维护循环。启动时将 `--bundle-src` 安装至 `--opt-dir`（`.bundle-stamp` 匹配时跳过）。 |
-| `docker-nri --spawn-daemon` | 插件的短生命周期子进程 | 准备每 Pod `dockerd` 的运行环境（Pod cgroup、Pod 网络/UTS 命名空间、私有挂载命名空间、`/etc` overlay、`daemon.json`、白名单环境变量）并 `exec` 启动 `dockerd`，通过 `setsid` 脱离会话。 |
+| `docker-nri --spawn-daemon` | 插件的短生命周期子进程 | 准备每 Pod `dockerd` 的运行环境（Pod cgroup、Pod 网络/UTS 命名空间、私有挂载命名空间、`/etc` overlay、`daemon.json`、白名单环境变量），在配置 map 形态 `daemon.registryMirrors` 时拉起伴生 `--mirror-proxy`，再 `exec` 启动 `dockerd`，通过 `setsid` 脱离会话。 |
+| `docker-nri --mirror-proxy` | `dockerd` 的同 cgroup 轻量伴生子进程 | 仅在启用 map 形态 `daemon.registryMirrors` 时运行于 `<podCgroup>/docker-daemon` 与 Pod 网络命名空间内（`Pdeathsig=SIGTERM` + `pidfd` 退出同步），为 `dockerd` 与内嵌 BuildKit 提供多上游透明 OCI 镜像代理（非代理主机纯 TCP 透传，私有拉取与推送直连上游）。 |
 | Per-Pod `dockerd` | 运行于 `<podCgroup>/docker-daemon` 的宿主机进程 | 拥有独立 `data-root` 的上游 Docker Engine：临时模式下使用宿主机 containerd 的独立命名空间 `docker-nri-<podKey>`；持久化模式下在数据卷上使用原生 `overlay2`。仅监听私有 `daemon.sock`。 |
 | PodProxy | 插件内的 Goroutine | 每个附加容器对应一个 HTTP 反向代理，监听该容器的 `docker.sock`，在完成策略校验、请求改写、绑定挂载暂存与配额检查后转发至 `daemon.sock`。 |
 | `docker-nri-runc` | 指向 `docker-nri` 二进制的符号链接（多入口二进制） | 配置为 `dockerd` 的运行时（同时在 `shim-bin/` 中安装为 `runc` / `buildkit-runc`）。依据 Pod 策略对每个 OCI Bundle 进行净化校验后再调用 `runc-real`；也可通过 `docker-nri --runc-wrapper` 触发。 |

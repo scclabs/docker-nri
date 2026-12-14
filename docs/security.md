@@ -29,6 +29,7 @@
 | --- | --- | --- |
 | `docker-nri` DaemonSet 进程 | 特权容器、`hostPID`、只读根文件系统、不挂载 ServiceAccount Token | 负责解析 Pod 注解、准入决策、写入策略、暂存绑定挂载以及代理全部 API 请求。 |
 | `docker-nri --spawn-daemon` | 宿主机 root，短生命周期 | 加入 Pod 命名空间与 cgroup，并依据持久化策略构造 `dockerd` 运行环境。 |
+| `docker-nri --mirror-proxy` | 受限于硬化只读挂载命名空间、Pod 网络命名空间及 `<podCgroup>/docker-daemon` | 仅在配置 map 形态 `daemon.registryMirrors` 时随 `dockerd` 伴生运行（`Pdeathsig=SIGTERM` + `pidfd` 退出同步）；经匿名管道接收内存态临时 CA 私钥与随机 `Proxy-Authorization` Token，零落盘凭据，仅对白名单上游域名签发叶子证书，非代理主机纯 TCP 透传，私有拉取与推送直连上游。 |
 | Per-Pod `dockerd` | 宿主机 root，受限于 Pod 网络/UTS 命名空间、私有挂载命名空间及 `<podCgroup>/docker-daemon` | 永不直接暴露给工作负载，仅监听只能经由代理访问的私有 `daemon.sock`。 |
 | `docker-nri-runc` | 宿主机 root | 最终强制执行点：无论 `dockerd` 生成何种配置，所有 OCI Bundle 在到达 `runc` 前均会依据 `policy.json` 重写净化。 |
 | `runc-real`、`docker-nri-reaper` | 宿主机 root（reaper 自限沙箱） | 执行经过净化的 OCI Bundle。 |
@@ -52,7 +53,8 @@ Proxy 是**第一道**防线；`docker-nri-runc` 会独立复核策略，因此�
 | 逃逸 Pod cgroup / 资源限额 | 移除 `CgroupParent`、`Cgroup`、`OomKillDisable` 及内核内存字段；钳制 `ShmSize`、`OomScoreAdj`、`Ulimits` | `cgroupsPath` 锁定至 `<podCgroup>/docker/<id>`；内存、CPU 与 pids 钳制在 Pod 限额内；OOM 分数与 rlimits 钳制在工作负载范围内 | `dockerd` 运行于 `<podCgroup>/docker-daemon`；销毁时执行 `cgroup.kill` |
 | 插件、Swarm、Secrets/Configs | `/plugins`、`/swarm`、`/nodes`、`/services`、`/secrets`、`/configs` 直接返回 `403` | — | — |
 | 卷驱动 / 日志驱动滥用 | 拒绝非 `local` 卷驱动及选项；日志驱动仅限 `json-file`、`local`、`none` 且参数受限 | — | — |
-| 非受控镜像仓库 | 在拉取、创建与构建时校验 `policy.allowedRegistries` / `blockedRegistries`；配置仓库策略时拒绝远程构建上下文 | — | — |
+| 非受控镜像仓库 | 在拉取、创建与构建时校验 `policy.allowedRegistries` / `blockedRegistries`；配置仓库策略时拒绝远程构建上下文 | — | `--mirror-proxy` 在 OCI 令牌与拉取路径上按原始逻辑仓库名复核白/黑名单 |
+| 同 Pod 探测或滥用镜像代理 | — | — | `--mirror-proxy` 强制恒定时间 `Proxy-Authorization` 校验（无令牌返回 `407`），面向内嵌 BuildKit 提供的回环令牌端点路径嵌入仅经已认证 TLS 隧道下发的 256-bit 随机 capability secret（恒定时间比对，不匹配返回 `407`）；所有出向连接均在工作负载 Pod NetNS 内发起（100% 受租户 `NetworkPolicy` 约束）；临时 CA 嵌入关键 RFC 5280 X.509 Name Constraints（`PermittedDNSDomainsCritical=true` 严格限定为 `daemon.registryMirrors` 白名单上游域名，且在无 IP 镜像目标时排除全部 IPv4/IPv6 地址段），仅写入 `dockerd` 私有 `/etc` overlay 并通过 `SSL_CERT_FILE` 仅向 `dockerd` 自身生效，绝不影响工作负载容器或宿主机全局信任库；禁止镜像目标自环/回环/链式映射；跨域 Blob 重定向自动剥离 `Authorization` 头 |
 | 存储耗尽 | 临时模式超限时对受控写接口返回 `507`（见 [配置参考 — 存储配额强制执行](configuration.md#存储配额强制执行)）；`policy.maxContainersPerPod` 返回 `429` | — | 持久化模式由 PVC 限制容量；内置 BuildKit GC |
 | PID 回绕 / 陈旧身份 | — | 使用 `/proc/<pid>` 前重新核验工作负载 PID 与启动时间戳 | 对 `dockerd` 与工作负载均实施启动时间戳校验与 `pidfd` 发信号（见 [系统架构 — PID 回绕防护](architecture.md#pid-回绕防护)） |
 | 节点密钥泄露给 `dockerd` | — | — | `dockerd` 仅获得白名单环境变量与 `/etc` overlay；`exec` 前关闭继承的文件描述符；DaemonSet 不挂载 ServiceAccount Token；ServiceAccount 路径禁止绑定挂载 |
