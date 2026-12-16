@@ -178,3 +178,46 @@ func TestHasResViewOCIHook(t *testing.T) {
 		t.Fatal("expected HasResViewOCIHook=true")
 	}
 }
+
+func TestResViewFuseRootFromPartitionsAndSysMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mounts []ResViewMount
+		want   string
+	}{
+		{
+			name: "proc partitions per-container mount",
+			mounts: []ResViewMount{
+				{HostPath: "/run/resview-nri/fuse/c/c-0123456789abcdef/partitions", ContainerPath: "/proc/partitions"},
+			},
+			want: "/run/resview-nri/fuse",
+		},
+		{
+			name: "sys cpu under c/<key>",
+			mounts: []ResViewMount{
+				{HostPath: "/run/resview-nri/fuse/c/c-0123456789abcdef/sys-cpu", ContainerPath: "/sys/devices/system/cpu"},
+			},
+			want: "/run/resview-nri/fuse",
+		},
+		{
+			name: "sys cpu under .sys/<key>",
+			mounts: []ResViewMount{
+				{HostPath: "/run/resview-nri/fuse/.sys/c-0123456789abcdef/sys-cpu", ContainerPath: "/sys/devices/system/cpu"},
+			},
+			want: "/run/resview-nri/fuse",
+		},
+		{
+			name: "sys cpu under fuse/.sys/<key>",
+			mounts: []ResViewMount{
+				{HostPath: "/var/run/resview-nri/fuse/.sys/c-fedcba9876543210/sys-node", ContainerPath: "/sys/devices/system/node"},
+			},
+			want: "/var/run/resview-nri/fuse",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResViewFuseRoot(tc.mounts); got != tc.want {
+				t.Fatalf("ResViewFuseRoot(%+v) = %q, want %q", tc.mounts, got, tc.want)
+			}
+		})
+	}
+}

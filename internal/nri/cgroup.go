@@ -161,6 +161,12 @@ func PreparePodCgroupsWithLimit(cgroupRoot, podCgroup, containerCgroup string, d
 	enableSubtreeControllers(podDir)
 	enableSubtreeControllers(dockerDir)
 
+	var ctrBase string
+	if strings.TrimSpace(containerCgroup) != "" && containerCgroup != "/" {
+		ctrBase = filepath.Base(ctrDir)
+	}
+	hasSibling := hasSiblingContainerCgroup(podDir, ctrBase)
+
 	for _, limitFile := range []string{"memory.max", "cpu.max", "pids.max"} {
 		podVal, _ := os.ReadFile(filepath.Join(podDir, limitFile))
 		trimmedPod := strings.TrimSpace(string(podVal))
@@ -169,7 +175,9 @@ func PreparePodCgroupsWithLimit(cgroupRoot, podCgroup, containerCgroup string, d
 				trimmedCtr := strings.TrimSpace(string(ctrVal))
 				if trimmedCtr != "" && trimmedCtr != "max" && !strings.HasPrefix(trimmedCtr, "max ") {
 					payload := []byte(trimmedCtr + "\n")
-					_ = os.WriteFile(filepath.Join(podDir, limitFile), payload, 0o644)
+					if !hasSibling {
+						_ = os.WriteFile(filepath.Join(podDir, limitFile), payload, 0o644)
+					}
 					_ = os.WriteFile(filepath.Join(dockerDir, limitFile), payload, 0o644)
 				}
 			}
@@ -254,6 +262,8 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 		ctrBase = filepath.Base(ctrDir)
 	}
 
+	hasSibling := hasSiblingContainerCgroup(podDir, ctrBase)
+
 	var resMem int64
 	var hasResMem, unlimitResMem bool
 	if res != nil && res.GetMemory() != nil && res.GetMemory().GetLimit() != nil {
@@ -267,15 +277,13 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 		}
 	}
 	syncPodScalarLimit(podDir, ctrDir, dockerDir, "memory.max",
-		hasSiblingPositiveLimit(podDir, ctrBase, "memory.max"),
-		resMem, hasResMem, unlimitResMem, 0)
+		hasSibling, resMem, hasResMem, unlimitResMem, 0)
 
 	var resCPU *api.LinuxCPU
 	if res != nil {
 		resCPU = res.GetCpu()
 	}
-	syncPodCPULimit(podDir, ctrDir, dockerDir,
-		hasSiblingPositiveLimit(podDir, ctrBase, "cpu.max"), resCPU)
+	syncPodCPULimit(podDir, ctrDir, dockerDir, hasSibling, resCPU)
 	syncPodCpusetLimits(podDir, ctrDir, dockerDir, resCPU)
 
 	var resPids int64
@@ -290,8 +298,7 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 		}
 	}
 	syncPodScalarLimit(podDir, ctrDir, dockerDir, "pids.max",
-		hasSiblingPositiveLimit(podDir, ctrBase, "pids.max"),
-		resPids, hasResPids, unlimitResPids, effectiveMaxDockerSubtreePids(defaultInnerPidsLimit))
+		hasSibling, resPids, hasResPids, unlimitResPids, effectiveMaxDockerSubtreePids(defaultInnerPidsLimit))
 
 	if dirs := managedContainerDirs(cgroupRoot, podDir, ctrDir, managedCgroups); len(dirs) > 1 {
 		aggregateDockerMemoryMax(podDir, dockerDir, ctrDir, dirs, resMem, hasResMem, unlimitResMem)
@@ -480,12 +487,15 @@ func extractNRIResPidsLimit(res *api.LinuxResources) (int64, bool) {
 	return 0, false
 }
 
-func hasSiblingPositiveLimit(podDir, ctrBase, limitFile string) bool {
+// hasSiblingContainerCgroup reports whether podDir contains any sibling
+// container cgroup directory other than ctrBase (excluding docker and
+// docker-daemon), regardless of whether the sibling's limit is numeric or "max".
+func hasSiblingContainerCgroup(podDir, ctrBase string) bool {
 	entries, err := os.ReadDir(podDir)
 	if err != nil {
 		return false
 	}
-	otherConstrained := 0
+	other := 0
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -497,19 +507,12 @@ func hasSiblingPositiveLimit(podDir, ctrBase, limitFile string) bool {
 		if ctrBase != "" && name == ctrBase {
 			continue
 		}
-		p := filepath.Join(podDir, name, limitFile)
-		if limitFile == "cpu.max" {
-			if q, per := readCPUMaxFile(p); q > 0 && per > 0 {
-				otherConstrained++
-			}
-		} else if readPositiveInt64File(p) > 0 {
-			otherConstrained++
-		}
+		other++
 	}
 	if ctrBase == "" {
-		return otherConstrained > 1
+		return other > 1
 	}
-	return otherConstrained > 0
+	return other > 0
 }
 
 func readCgroupScalarLimit(p string) (val int64, exists bool) {
@@ -594,26 +597,31 @@ func syncPodScalarLimit(
 		if unlimitRes {
 			if !hasSibling && podExists {
 				writeCgroupScalar(podDir, file, 0)
+				curPod = 0
 			}
-			writeCgroupScalar(dockerDir, file, clampDocker(0))
+			if hasSibling && curPod > 0 {
+				writeCgroupScalar(dockerDir, file, clampDocker(curPod))
+			} else {
+				writeCgroupScalar(dockerDir, file, clampDocker(0))
+			}
 			return
 		}
 		if resVal > 0 {
-			if curPod > 0 && curPod < resVal {
-				writeCgroupScalar(podDir, file, resVal)
-			} else if !hasSibling && (curPod <= 0 || curPod > resVal || !podExists) {
+			if !hasSibling && (!podExists || curPod <= 0 || curPod != resVal) {
 				writeCgroupScalar(podDir, file, resVal)
 			}
-			writeCgroupScalar(dockerDir, file, clampDocker(resVal))
+			dockerVal := resVal
+			if hasSibling && curPod > 0 && curPod < dockerVal {
+				dockerVal = curPod
+			}
+			writeCgroupScalar(dockerDir, file, clampDocker(dockerVal))
 			return
 		}
 	}
 
 	if ctrExists {
 		if curCtr > 0 {
-			if curPod > 0 && curPod < curCtr {
-				writeCgroupScalar(podDir, file, curCtr)
-			} else if !hasSibling && (curPod <= 0 || curPod > curCtr) {
+			if !hasSibling && (!podExists || curPod <= 0 || curPod != curCtr) {
 				writeCgroupScalar(podDir, file, curCtr)
 			}
 			dockerVal := curCtr
@@ -695,18 +703,25 @@ func syncPodCPULimit(podDir, ctrDir, dockerDir string, hasSibling bool, cpu *api
 		if q < 0 {
 			if !hasSibling && podExists {
 				writeCgroupCPUMax(podDir, 0, effPer)
+				podUnlimited = true
 			}
-			writeCgroupCPUMax(dockerDir, 0, effPer)
+			if hasSibling && !podUnlimited && podQ > 0 && podPer > 0 {
+				writeCgroupCPUMax(dockerDir, podQ, podPer)
+			} else {
+				writeCgroupCPUMax(dockerDir, 0, effPer)
+			}
 			return
 		}
 		if q > 0 {
 			newRatio := float64(q) / float64(effPer)
-			if !podUnlimited && podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) < newRatio {
-				writeCgroupCPUMax(podDir, q, effPer)
-			} else if !hasSibling && (podUnlimited || !podExists || (podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) > newRatio)) {
+			if !hasSibling && (podUnlimited || !podExists || (podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) != newRatio)) {
 				writeCgroupCPUMax(podDir, q, effPer)
 			}
-			writeCgroupCPUMax(dockerDir, q, effPer)
+			dQ, dPer := q, effPer
+			if hasSibling && !podUnlimited && podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) < newRatio {
+				dQ, dPer = podQ, podPer
+			}
+			writeCgroupCPUMax(dockerDir, dQ, dPer)
 			return
 		}
 	}
@@ -714,9 +729,7 @@ func syncPodCPULimit(podDir, ctrDir, dockerDir string, hasSibling bool, cpu *api
 	if ctrExists {
 		if !ctrUnlimited && ctrQ > 0 && ctrPer > 0 {
 			ctrRatio := float64(ctrQ) / float64(ctrPer)
-			if !podUnlimited && podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) < ctrRatio {
-				writeCgroupCPUMax(podDir, ctrQ, ctrPer)
-			} else if !hasSibling && (podUnlimited || !podExists || (podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) > ctrRatio)) {
+			if !hasSibling && (podUnlimited || !podExists || (podQ > 0 && podPer > 0 && float64(podQ)/float64(podPer) != ctrRatio)) {
 				writeCgroupCPUMax(podDir, ctrQ, ctrPer)
 			}
 			dQ, dPer := ctrQ, ctrPer

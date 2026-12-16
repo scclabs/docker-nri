@@ -153,4 +153,49 @@ func TestSyncPodCgroupLimitsManagedAggregatesSiblings(t *testing.T) {
 			t.Fatalf("docker memory.max = %s, want main container 2Gi", got)
 		}
 	})
+
+	t.Run("unbounded sibling prevents podDir clamp in Prepare and Sync", func(t *testing.T) {
+		t.Parallel()
+		cgRoot, podDir, dockerDir := setup(t, "max", "max 100000")
+		writeCgFile(t, podDir, "pids.max", "max")
+		writeCgFile(t, filepath.Join(podDir, "main.scope"), "pids.max", "2048")
+		// Sibling container exists with "max" (unbounded) limits; podDir must never be clamped
+		// to main.scope's single-container limits, whereas dockerDir receives main's fallback cap.
+		writeCgFile(t, filepath.Join(podDir, "side.scope"), "memory.max", "max")
+		writeCgFile(t, filepath.Join(podDir, "side.scope"), "cpu.max", "max 100000")
+		writeCgFile(t, filepath.Join(podDir, "side.scope"), "pids.max", "max")
+
+		if _, err := PreparePodCgroupsWithLimit(cgRoot, podRel, mainCg, 4096); err != nil {
+			t.Fatalf("PreparePodCgroupsWithLimit: %v", err)
+		}
+		if got := readCgFile(t, podDir, "memory.max"); got != "max" {
+			t.Fatalf("Prepare clamped podDir memory.max = %s, want max when sibling exists", got)
+		}
+		if got := readCgFile(t, podDir, "cpu.max"); !strings.HasPrefix(got, "max") {
+			t.Fatalf("Prepare clamped podDir cpu.max = %q, want max when sibling exists", got)
+		}
+		if got := readCgFile(t, podDir, "pids.max"); got != "max" {
+			t.Fatalf("Prepare clamped podDir pids.max = %s, want max when sibling exists", got)
+		}
+		if got := readCgFile(t, dockerDir, "memory.max"); got != "2147483648" {
+			t.Fatalf("Prepare dockerDir memory.max = %s, want 2147483648", got)
+		}
+
+		res := newTestLinuxResources(3*gi, 300000, 100000, 1024)
+		if err := SyncPodCgroupLimitsWithCap(cgRoot, podRel, mainCg, res, 4096); err != nil {
+			t.Fatalf("SyncPodCgroupLimitsWithCap: %v", err)
+		}
+		if got := readCgFile(t, podDir, "memory.max"); got != "max" {
+			t.Fatalf("Sync clamped podDir memory.max = %s, want max when sibling exists", got)
+		}
+		if got := readCgFile(t, podDir, "cpu.max"); !strings.HasPrefix(got, "max") {
+			t.Fatalf("Sync clamped podDir cpu.max = %q, want max when sibling exists", got)
+		}
+		if got := readCgFile(t, podDir, "pids.max"); got != "max" {
+			t.Fatalf("Sync clamped podDir pids.max = %s, want max when sibling exists", got)
+		}
+		if got := readCgFile(t, dockerDir, "memory.max"); got != "3221225472" {
+			t.Fatalf("Sync dockerDir memory.max = %s, want 3221225472", got)
+		}
+	})
 }

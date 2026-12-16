@@ -270,7 +270,7 @@ func benchmarkMeasurePodStorageBytes(b *testing.B, numFiles int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = MeasurePodStorageBytes("", "pod-bench", dataDir)
+		_, _ = MeasurePodStorageBytes("", "pod-bench", dataDir)
 	}
 }
 

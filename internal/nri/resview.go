@@ -33,20 +33,20 @@ import (
 const resViewFSType = "fuse.resview"
 
 var allowedResViewContainerPaths = map[string]struct{}{
-	"/proc/meminfo":           {},
-	"/proc/cpuinfo":           {},
-	"/proc/stat":              {},
-	"/proc/uptime":            {},
-	"/proc/loadavg":           {},
-	"/proc/diskstats":         {},
-	"/proc/swaps":             {},
-	"/proc/partitions":        {},
-	"/proc/pressure/cpu":      {},
-	"/proc/pressure/memory":   {},
-	"/proc/pressure/io":       {},
-	"/sys/devices/system/cpu": {},
+	"/proc/meminfo":            {},
+	"/proc/cpuinfo":            {},
+	"/proc/stat":               {},
+	"/proc/uptime":             {},
+	"/proc/loadavg":            {},
+	"/proc/diskstats":          {},
+	"/proc/swaps":              {},
+	"/proc/partitions":         {},
+	"/proc/pressure/cpu":       {},
+	"/proc/pressure/memory":    {},
+	"/proc/pressure/io":        {},
+	"/sys/devices/system/cpu":  {},
 	"/sys/devices/system/node": {},
-	"/sys/block":              {},
+	"/sys/block":               {},
 }
 
 // IsAllowedResViewContainerPath reports whether dst is one of the canonical
@@ -202,15 +202,41 @@ func ParseResViewMounts(hostMountInfo, ctrMountInfo io.Reader, hostRoot string) 
 }
 
 // ResViewFuseRoot derives the common host FUSE root directory (e.g.
-// "/run/resview-nri/fuse") from a slice of discovered ResViewMounts.
+// "/run/resview-nri/fuse") from a slice of discovered ResViewMounts, supporting
+// both global /proc/* files (<fuseRoot>/<leaf>) and per-container
+// /proc/partitions or /sys/* mounts (<fuseRoot>/c/<key>/<leaf> or
+// <fuseRoot>/.sys/<key>/<leaf>).
 func ResViewFuseRoot(mounts []ResViewMount) string {
 	for _, m := range mounts {
 		if strings.HasPrefix(m.ContainerPath, "/proc/") && m.ContainerPath != "/proc/partitions" {
-			dir := filepath.Dir(filepath.Clean(m.HostPath))
-			if dir != "" && dir != "/" && dir != "." {
-				return dir
+			if root := deriveResViewFuseRootFromHostPath(m.HostPath, true); root != "" {
+				return root
 			}
 		}
+	}
+	for _, m := range mounts {
+		if m.ContainerPath == "/proc/partitions" || strings.HasPrefix(m.ContainerPath, "/sys/") {
+			if root := deriveResViewFuseRootFromHostPath(m.HostPath, false); root != "" {
+				return root
+			}
+		}
+	}
+	return ""
+}
+
+func deriveResViewFuseRootFromHostPath(hostPath string, allowDirectChild bool) string {
+	cleaned := filepath.Clean(strings.TrimSpace(hostPath))
+	if cleaned == "" || cleaned == "/" || cleaned == "." {
+		return ""
+	}
+	d1 := filepath.Dir(cleaned)
+	d2 := filepath.Dir(d1)
+	d3 := filepath.Dir(d2)
+	if (filepath.Base(d2) == "c" || filepath.Base(d2) == ".sys") && d3 != "" && d3 != "/" && d3 != "." {
+		return d3
+	}
+	if allowDirectChild && d1 != "" && d1 != "/" && d1 != "." {
+		return d1
 	}
 	return ""
 }

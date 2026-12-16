@@ -572,11 +572,17 @@ func appendNestedPIDNSEnv(env []string, pol nri.Policy, optDir, runtimeRoot stri
 	if _, err := os.Stat(reaperBin); err != nil {
 		return env
 	}
-	emptyDir := filepath.Join(runtimeRoot, "empty")
-	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
-		return env
+	emptyBase := runtimeRoot
+	if strings.TrimSpace(pol.PrivateDir) != "" {
+		emptyBase = pol.PrivateDir
 	}
-	_ = os.Chmod(emptyDir, 0o555)
+	emptyDir := filepath.Join(emptyBase, "empty")
+	if fi, err := os.Stat(emptyDir); err != nil || !fi.IsDir() {
+		if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+			return env
+		}
+		_ = os.Chmod(emptyDir, 0o555)
+	}
 	parentNS := filepath.Join("/proc", strconv.Itoa(pol.WorkloadPID), "ns", "pid")
 	return append(env,
 		envParentPIDNS+"="+parentNS,

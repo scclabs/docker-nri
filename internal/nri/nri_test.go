@@ -1031,17 +1031,17 @@ func TestMeasurePodStorageBytesDeduplicatesHardlinksAndSparseFiles(t *testing.T)
 	if err := os.WriteFile(realFile, payload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	singleBytes := MeasurePodStorageBytes("", "pod-x", dataDir)
-	if singleBytes <= 0 {
-		t.Fatalf("expected positive allocated bytes, got %d", singleBytes)
+	singleBytes, err := MeasurePodStorageBytes("", "pod-x", dataDir)
+	if err != nil || singleBytes <= 0 {
+		t.Fatalf("expected positive allocated bytes, got (%d, %v)", singleBytes, err)
 	}
 
 	if err := os.Link(realFile, filepath.Join(dataDir, "layer-hardlink.bin")); err != nil {
 		t.Fatal(err)
 	}
-	afterHardlink := MeasurePodStorageBytes("", "pod-x", dataDir)
-	if afterHardlink != singleBytes {
-		t.Fatalf("hardlink double-counted: got %d, want %d", afterHardlink, singleBytes)
+	afterHardlink, err := MeasurePodStorageBytes("", "pod-x", dataDir)
+	if err != nil || afterHardlink != singleBytes {
+		t.Fatalf("hardlink double-counted: got (%d, %v), want %d", afterHardlink, err, singleBytes)
 	}
 
 	sparseFile, err := os.Create(filepath.Join(dataDir, "sparse.img"))
@@ -1053,9 +1053,9 @@ func TestMeasurePodStorageBytesDeduplicatesHardlinksAndSparseFiles(t *testing.T)
 		t.Fatal(err)
 	}
 	_ = sparseFile.Close()
-	afterSparse := MeasurePodStorageBytes("", "pod-x", dataDir)
-	if afterSparse >= 50<<20 {
-		t.Fatalf("sparse file apparent size counted instead of allocated blocks: got %d", afterSparse)
+	afterSparse, err := MeasurePodStorageBytes("", "pod-x", dataDir)
+	if err != nil || afterSparse >= 50<<20 {
+		t.Fatalf("sparse file apparent size counted instead of allocated blocks: got (%d, %v)", afterSparse, err)
 	}
 }
 

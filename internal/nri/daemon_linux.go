@@ -273,7 +273,17 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		_ = os.RemoveAll(userCertsStage)
 	}
 	var mirrorCABundlePath string
+	var mirrorCustomCertsDir string
 	if len(mirrorTargets) > 0 && len(mirrorCACertPEM) > 0 {
+		preMirrorCerts := filepath.Join(etcUpper, "docker", "certs.d")
+		if fi, sErr := os.Stat(preMirrorCerts); sErr == nil && fi.IsDir() {
+			if cpErr := copyDirTree(preMirrorCerts, filepath.Join(etcUpper, "docker-nri", "certs.d")); cpErr != nil {
+				return fmt.Errorf("preserve custom registry certs for mirror proxy: %w", cpErr)
+			}
+			mirrorCustomCertsDir = "/etc/docker-nri/certs.d"
+		} else if policy.Daemon != nil && strings.TrimSpace(policy.Daemon.RegistryCertsDir) != "" {
+			mirrorCustomCertsDir = "/etc/docker-nri/certs.d"
+		}
 		if err := StageEphemeralMirrorCA(etcUpper, mirrorCACertPEM, mirrorTargets); err != nil {
 			return fmt.Errorf("stage ephemeral mirror CA: %w", err)
 		}
@@ -354,6 +364,11 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 			return fmt.Errorf("mkdir %s: %w", d, err)
 		}
 	}
+	emptyDir := filepath.Join(policy.PrivateDir, "empty")
+	if err := os.MkdirAll(emptyDir, 0o555); err != nil {
+		return fmt.Errorf("mkdir %s: %w", emptyDir, err)
+	}
+	_ = os.Chmod(emptyDir, 0o555)
 	_ = os.Remove(daemonSock)
 	_ = os.Remove(filepath.Join(policy.PrivateDir, "dockerd.pid"))
 
@@ -390,18 +405,20 @@ func RunSpawnDaemon(hostOptDir, containerdSock, policyFile, daemonSock string) e
 		selfTicks, _ := ReadProcessStartTicks("/proc", selfPID)
 		mirrorBin := filepath.Join(hostOptDir, "bin", "docker-nri")
 		mirrorPort, mpErr := SpawnMirrorProxy(mirrorBin, MirrorProxyConfig{
-			CACertPEM:         mirrorCACertPEM,
-			CAKeyPEM:          mirrorCAKeyPEM,
-			ProxyToken:        proxyToken,
-			Mirrors:           mirrorTargets,
-			Fallback:          fallback,
-			CertsDir:          "/etc/docker/certs.d",
-			MirrorAuthJSON:    mirrorAuthJSON,
-			UpstreamProxyEnv:  policy.ProxyEnv,
-			AllowedRegistries: policy.AllowedRegistries,
-			BlockedRegistries: policy.BlockedRegistries,
-			ParentPID:         selfPID,
-			ParentStartTicks:  selfTicks,
+			CACertPEM:          mirrorCACertPEM,
+			CAKeyPEM:           mirrorCAKeyPEM,
+			ProxyToken:         proxyToken,
+			Mirrors:            mirrorTargets,
+			Fallback:           fallback,
+			CertsDir:           "/etc/docker/certs.d",
+			CustomCertsDir:     mirrorCustomCertsDir,
+			InsecureRegistries: cfg.InsecureRegistries,
+			MirrorAuthJSON:     mirrorAuthJSON,
+			UpstreamProxyEnv:   policy.ProxyEnv,
+			AllowedRegistries:  policy.AllowedRegistries,
+			BlockedRegistries:  policy.BlockedRegistries,
+			ParentPID:          selfPID,
+			ParentStartTicks:   selfTicks,
 		})
 		clear(mirrorCAKeyPEM)
 		clear(mirrorAuthJSON)

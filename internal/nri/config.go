@@ -1369,6 +1369,27 @@ func measureDirDiskBytes(root string) int64 {
 	return total
 }
 
+// EffectiveClientUID returns the effective outer client UID accessing the guest
+// Docker socket: when SocketUID overrides socket ownership to a non-root UID
+// (> 0, e.g. a root init wrapper running user workloads as UID 1000), that
+// non-root UID defines the outer privilege boundary; otherwise ContainerUID.
+func (p Policy) EffectiveClientUID() uint32 {
+	if p.SocketUID != nil && *p.SocketUID > 0 {
+		return uint32(*p.SocketUID)
+	}
+	return p.ContainerUID
+}
+
+// EffectiveClientGID returns the effective outer client GID accessing the guest
+// Docker socket: when SocketGID overrides socket ownership to a non-root GID
+// (> 0), that GID is returned; otherwise ContainerGID.
+func (p Policy) EffectiveClientGID() uint32 {
+	if p.SocketGID != nil && *p.SocketGID > 0 {
+		return uint32(*p.SocketGID)
+	}
+	return p.ContainerGID
+}
+
 // BoundaryCapBnd returns the outer workload's capability bounding set, using
 // the immutable snapshot captured at environment preparation when present.
 func (p *Policy) BoundaryCapBnd(procRoot string) (uint64, bool) {
