@@ -264,6 +264,9 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 
 	hasSibling := hasSiblingContainerCgroup(podDir, ctrBase)
 
+	dirs := managedContainerDirs(cgroupRoot, podDir, ctrDir, managedCgroups)
+	multiManaged := len(dirs) > 1
+
 	var resMem int64
 	var hasResMem, unlimitResMem bool
 	if res != nil && res.GetMemory() != nil && res.GetMemory().GetLimit() != nil {
@@ -276,14 +279,22 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 			unlimitResMem = true
 		}
 	}
-	syncPodScalarLimit(podDir, ctrDir, dockerDir, "memory.max",
-		hasSibling, resMem, hasResMem, unlimitResMem, 0)
+	if multiManaged {
+		aggregateDockerMemoryMax(podDir, dockerDir, ctrDir, dirs, resMem, hasResMem, unlimitResMem)
+	} else {
+		syncPodScalarLimit(podDir, ctrDir, dockerDir, "memory.max",
+			hasSibling, resMem, hasResMem, unlimitResMem, 0)
+	}
 
 	var resCPU *api.LinuxCPU
 	if res != nil {
 		resCPU = res.GetCpu()
 	}
-	syncPodCPULimit(podDir, ctrDir, dockerDir, hasSibling, resCPU)
+	if multiManaged {
+		aggregateDockerCPUMax(podDir, dockerDir, ctrDir, dirs, resCPU)
+	} else {
+		syncPodCPULimit(podDir, ctrDir, dockerDir, hasSibling, resCPU)
+	}
 	syncPodCpusetLimits(podDir, ctrDir, dockerDir, resCPU)
 
 	var resPids int64
@@ -299,11 +310,6 @@ func SyncPodCgroupLimitsManaged(cgroupRoot, podCgroup, containerCgroup string, m
 	}
 	syncPodScalarLimit(podDir, ctrDir, dockerDir, "pids.max",
 		hasSibling, resPids, hasResPids, unlimitResPids, effectiveMaxDockerSubtreePids(defaultInnerPidsLimit))
-
-	if dirs := managedContainerDirs(cgroupRoot, podDir, ctrDir, managedCgroups); len(dirs) > 1 {
-		aggregateDockerMemoryMax(podDir, dockerDir, ctrDir, dirs, resMem, hasResMem, unlimitResMem)
-		aggregateDockerCPUMax(podDir, dockerDir, ctrDir, dirs, resCPU)
-	}
 	return nil
 }
 

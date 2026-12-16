@@ -385,19 +385,9 @@ func Run(args []string) int {
 			return 1
 		}
 	case "update":
-		policyPath, err := ResolvePolicyPath(runtimeRoot, env, inv)
+		pol, err := loadPolicyStrict(runtimeRoot, "/proc", env, inv)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		rawPol, err := os.ReadFile(policyPath)
-		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: read policy %s: %v\n", policyPath, err)
-			return 1
-		}
-		var pol nri.Policy
-		if err := json.Unmarshal(rawPol, &pol); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "docker-nri-runc: parse policy %s: %v\n", policyPath, err)
 			return 1
 		}
 		args, err = sanitizeUpdateInvocation(args, inv, pol)
@@ -532,9 +522,11 @@ func SanitizeBundleWithNestedPIDNS(bundleDir string, pol nri.Policy, containerID
 	}
 	tmp := cfgPath + ".nri.tmp"
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return false, fmt.Errorf("write %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, cfgPath); err != nil {
+		_ = os.Remove(tmp)
 		return false, err
 	}
 	return ShouldUseNestedPIDNS(&spec, pol), nil
@@ -735,6 +727,7 @@ func SanitizeUpdateResources(res *specs.LinuxResources, pol nri.Policy) {
 	res.BlockIO = nil
 	res.Rdma = nil
 	res.HugepageLimits = nil
+	res.Unified = nil
 
 	if res.Memory != nil {
 		res.Memory.DisableOOMKiller = nil
@@ -1029,6 +1022,7 @@ func clampContainerResources(linuxSpec *specs.Linux, pol nri.Policy) {
 		linuxSpec.Resources = &specs.LinuxResources{}
 	}
 	res := linuxSpec.Resources
+	res.Unified = nil
 	if res.Memory != nil {
 		res.Memory.DisableOOMKiller = nil
 		res.Memory.Kernel = nil    //nolint:staticcheck // strip deprecated OCI field defensively

@@ -2,10 +2,16 @@ IMG ?= ghcr.io/scclabs/docker-nri:latest
 GOARCH ?= amd64
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: test vet build docker-build docker-push helm-lint
+.PHONY: test e2e e2e-k8s vet build docker-build docker-push helm-lint
 
 test:
 	go test -race ./...
+
+e2e:
+	go test -v -race ./e2e/...
+
+e2e-k8s:
+	go test -v -tags=e2e_k8s -timeout=15m ./e2e/... -run TestK8SE2E
 
 vet:
 	go vet ./...
@@ -50,3 +56,9 @@ helm-lint:
 		--set daemon.registryMirrorAuthSecret=harbor-mirror-pull >/dev/null
 	helm template docker-nri charts/docker-nri \
 		--set 'daemon.registryMirrors={https://mirror.example.com}' >/dev/null
+	helm lint charts/docker-nri \
+		--set admissionPolicy.enabled=true \
+		--set 'admissionPolicy.exemptServiceAccounts={system:serviceaccount:devbox-system:devbox-controller}'
+	helm template docker-nri charts/docker-nri \
+		--set admissionPolicy.enabled=true \
+		--set 'admissionPolicy.exemptServiceAccounts={system:serviceaccount:devbox-system:devbox-controller}' >/dev/null
