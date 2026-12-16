@@ -272,10 +272,15 @@ func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 
 	// B8: in-process readiness, true only after the current NRI connection's
 	// Synchronize completed; false on disconnect or shutdown signal.
-	var nriReady atomic.Bool
+	var (
+		readyMu  sync.Mutex
+		nriReady atomic.Bool
+	)
 	go func() {
 		<-ctx.Done()
+		readyMu.Lock()
 		nriReady.Store(false)
+		readyMu.Unlock()
 	}()
 
 	auditLogger := &nri.AuditLogger{
@@ -325,15 +330,18 @@ func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 
 	handler := &syncReadyPlugin{Plugin: p}
 	for {
+		readyMu.Lock()
 		nriReady.Store(false)
+		connected := true
+		readyMu.Unlock()
 		closed := make(chan struct{})
 		var closeOnce sync.Once
-		var connected atomic.Bool
-		connected.Store(true)
 		onSync := func() {
-			if connected.Load() && ctx.Err() == nil {
+			readyMu.Lock()
+			if connected && ctx.Err() == nil {
 				nriReady.Store(true)
 			}
+			readyMu.Unlock()
 		}
 		handler.onSynchronized.Store(&onSync)
 		s, err := stub.New(handler,
@@ -341,8 +349,10 @@ func runDaemon(opts cliOptions, rc *nri.RuntimeConfig) int {
 			stub.WithPluginIdx(opts.pluginIdx),
 			stub.WithSocketPath(opts.socketPath),
 			stub.WithOnClose(func() {
-				connected.Store(false)
+				readyMu.Lock()
+				connected = false
 				nriReady.Store(false)
+				readyMu.Unlock()
 				logger.Warn("NRI connection closed; will reconnect")
 				closeOnce.Do(func() { close(closed) })
 			}),

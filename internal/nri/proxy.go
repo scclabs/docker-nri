@@ -140,6 +140,8 @@ type PodProxy struct {
 	stagedByRaw      map[string]cachedStagedBind // rawSrc -> cached {key, stagePath, verifiedRW}
 	pendingCounts    map[string]int              // bindKey -> in-flight create requests
 	containerBinds   map[string][]string         // containerID -> []bindKey
+	createGen        uint64                      // monotonic generation bumped on container bind commit
+	containerBindGen map[string]uint64           // containerID -> createGen at commit time
 	persistedSources map[string]string           // bindKey -> normalized container path (persistent mode)
 }
 
@@ -150,6 +152,9 @@ type SharedQuotaState struct {
 	usageRefreshing atomic.Bool
 	usageCachedAt   atomic.Int64 // UnixNano
 	usageBytes      atomic.Int64
+	quotaSeq        atomic.Uint64
+	quotaCommitMu   sync.Mutex
+	quotaAppliedSeq uint64
 }
 
 type cachedStagedBind struct {
@@ -453,7 +458,15 @@ func (p *PodProxy) WaitUntilDaemonReady() {
 		return
 	}
 	epoch := p.ReadyEpoch()
+	maxWait := 35 * time.Second
+	if p.readyTimeout > 0 {
+		maxWait = p.readyTimeout + 500*time.Millisecond
+	}
+	deadline := time.Now().Add(maxWait)
 	for {
+		if p.ReadyEpoch() != epoch || time.Now().After(deadline) {
+			return
+		}
 		readyCh := p.currentReadyCh()
 		select {
 		case <-p.closedCh:
@@ -461,16 +474,17 @@ func (p *PodProxy) WaitUntilDaemonReady() {
 		case <-readyCh:
 			return
 		case <-timer.C:
+			if p.ReadyEpoch() != epoch || time.Now().After(deadline) {
+				return
+			}
 			_, cli := p.ensureUpstream()
 			resp, doErr := cli.Do(req)
 			if doErr == nil {
 				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
 					if !p.MarkReadyEpoch(epoch) {
-						// A reset raced this probe: re-probe the new generation.
-						epoch = p.ReadyEpoch()
-						timer.Reset(backoff)
-						continue
+						// A reset superseded this generation; let the new waiter handle it.
+						return
 					}
 					return
 				}
@@ -490,6 +504,10 @@ func (p *PodProxy) CloseListener() {
 		p.closeCancel()
 		close(p.closedCh)
 	})
+	// Barrier: wait for any in-flight quota.json write to finish before teardown
+	// removes guestDir (prevents ENOTEMPTY leaving orphan runtime directories).
+	p.quotaCommitMu.Lock()
+	p.quotaCommitMu.Unlock()
 	p.mu.Lock()
 	srv := p.server
 	ln := p.listener
@@ -1160,26 +1178,35 @@ func (p *PodProxy) RefreshQuotaSync() QuotaStatus {
 	guestDirsFn := p.QuotaGuestDirsFn
 	p.mu.Unlock()
 
+	seq := p.quotaSeq.Add(1)
 	qs, measureErr := computeQuotaStatus(pol, measureFn, measureErrFn, statfsFn)
 	if measureErr != nil {
 		p.logf("Warning: measure Pod storage failed pod=%s: %v", pol.PodKey, measureErr)
-		p.usageCachedAt.Store(time.Now().UnixNano())
-		if p.usageKnown.Load() {
-			kept := p.usageBytes.Load()
-			qs.UsedBytes = kept
-			if pol.StorageLimitBytes > 0 {
-				qs.AvailableBytes = max(pol.StorageLimitBytes-kept, 0)
+		p.quotaCommitMu.Lock()
+		if !p.isClosed() && seq >= p.quotaAppliedSeq {
+			p.usageCachedAt.Store(time.Now().UnixNano())
+			if p.usageKnown.Load() {
+				kept := p.usageBytes.Load()
+				qs.UsedBytes = kept
+				if pol.StorageLimitBytes > 0 {
+					qs.AvailableBytes = max(pol.StorageLimitBytes-kept, 0)
+				}
+				p.writeQuotaFiles(pol.GuestDir, guestDirsFn, qs)
 			}
-			p.writeQuotaFiles(pol.GuestDir, guestDirsFn, qs)
 		}
+		p.quotaCommitMu.Unlock()
 		return qs
 	}
 
-	p.usageBytes.Store(qs.UsedBytes)
-	p.usageCachedAt.Store(time.Now().UnixNano())
-	p.usageKnown.Store(true)
-
-	p.writeQuotaFiles(pol.GuestDir, guestDirsFn, qs)
+	p.quotaCommitMu.Lock()
+	if !p.isClosed() && seq >= p.quotaAppliedSeq {
+		p.quotaAppliedSeq = seq
+		p.usageBytes.Store(qs.UsedBytes)
+		p.usageCachedAt.Store(time.Now().UnixNano())
+		p.usageKnown.Store(true)
+		p.writeQuotaFiles(pol.GuestDir, guestDirsFn, qs)
+	}
+	p.quotaCommitMu.Unlock()
 	return qs
 }
 
@@ -2488,7 +2515,7 @@ func sanitizeHostConfigSecurityKnobs(pol Policy, hc map[string]any) error {
 				if lk == "max-size" {
 					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 						const maxLogFileBytes = 100 << 20 // 100 MiB
-						sz, pErr := ParseByteQuantity(s)
+						sz, pErr := parseDockerByteQuantity(s)
 						if pErr != nil || sz > maxLogFileBytes {
 							return newPolicyError(http.StatusBadRequest, "log_driver", fmt.Errorf("docker-nri: log-opt max-size %q exceeds 100Mi limit", s))
 						}
@@ -3241,8 +3268,14 @@ func (p *PodProxy) releasePendingBinds(keys []string, createdContainerID string)
 		if p.containerBinds == nil {
 			p.containerBinds = map[string][]string{}
 		}
+		if p.containerBindGen == nil {
+			p.containerBindGen = map[string]uint64{}
+		}
+		p.createGen++
 		p.containerBinds[createdContainerID] = slices.Clone(keys)
+		p.containerBindGen[createdContainerID] = p.createGen
 	}
+	dirtyPersisted := false
 	for _, k := range keys {
 		if cnt := p.pendingCounts[k] - 1; cnt > 0 {
 			p.pendingCounts[k] = cnt
@@ -3254,7 +3287,14 @@ func (p *PodProxy) releasePendingBinds(keys []string, createdContainerID string)
 				toUnmount = append(toUnmount, stagePath)
 				p.deleteStagedKeyLocked(k)
 			}
+			if _, had := p.persistedSources[k]; had {
+				delete(p.persistedSources, k)
+				dirtyPersisted = true
+			}
 		}
+	}
+	if dirtyPersisted && p.policy.PersistentData && p.policy.DataDir != "" {
+		p.savePersistedBindsLocked(p.policy.DataDir)
 	}
 	unmountFn := p.UnmountBindFn
 	p.mu.Unlock()
@@ -3316,6 +3356,10 @@ func (p *PodProxy) triggerReconcileStagedBinds() {
 }
 
 func (p *PodProxy) reconcileStagedBinds() {
+	p.mu.Lock()
+	snapGen := p.createGen
+	p.mu.Unlock()
+
 	req, err := http.NewRequestWithContext(p.closeCtx, http.MethodGet, "http://docker/containers/json?all=1", nil)
 	if err != nil {
 		return
@@ -3353,7 +3397,11 @@ func (p *PodProxy) reconcileStagedBinds() {
 	p.mu.Lock()
 	for cid := range p.containerBinds {
 		if _, ok := alive[cid]; !ok {
+			if p.containerBindGen[cid] > snapGen {
+				continue
+			}
 			delete(p.containerBinds, cid)
+			delete(p.containerBindGen, cid)
 		}
 	}
 	dirtyPersisted := false

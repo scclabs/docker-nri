@@ -93,6 +93,9 @@ func (p *PodProxy) handleContainerArchive(w http.ResponseWriter, r *http.Request
 	}
 
 	var inspected struct {
+		Config struct {
+			WorkingDir string `json:"WorkingDir"`
+		} `json:"Config"`
 		Mounts []struct {
 			Type        string `json:"Type"`
 			Destination string `json:"Destination"`
@@ -104,6 +107,11 @@ func (p *PodProxy) handleContainerArchive(w http.ResponseWriter, r *http.Request
 		p.Audit.Log("container_archive", "deny", "archive_inspect_failed", "container", containerID, "error", err.Error())
 		writeDockerError(w, http.StatusBadGateway, "docker-nri: failed to parse container mounts for archive validation")
 		return
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		if wd := strings.TrimSpace(inspected.Config.WorkingDir); wd != "" {
+			cleanTarget = path.Clean(path.Join("/", wd, rawPath))
+		}
 	}
 
 	for _, m := range inspected.Mounts {

@@ -127,6 +127,8 @@ func SpawnMirrorProxy(selfBin string, cfg MirrorProxyConfig) (int, error) {
 		if res.err != nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
+			_ = cfgW.Close()
+			<-writeErrCh
 			return 0, res.err
 		}
 		port = res.port
@@ -134,6 +136,8 @@ func SpawnMirrorProxy(selfBin string, cfg MirrorProxyConfig) (int, error) {
 		_ = readyR.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		_ = cfgW.Close()
+		<-writeErrCh
 		return 0, errors.New("timed out waiting for --mirror-proxy readiness")
 	}
 

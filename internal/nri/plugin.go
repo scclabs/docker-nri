@@ -57,6 +57,7 @@ type podEntry struct {
 	stopping     bool
 	started      bool
 	idleStopped  bool
+	tornDown     bool
 	restartTimes []time.Time
 	lastError    string
 
@@ -118,6 +119,9 @@ type Plugin struct {
 	HasRunningContainersFn func(daemonSock string) (bool, error)
 	ProcessAliveFn         func(pid int) bool
 	TerminateFn            func(pid int, timeout time.Duration)
+	StageBindFn            StageBindFunc
+	UnmountBindFn          func(stagePath string) error
+	ProxyReadyTimeout      time.Duration
 	TeardownWaitMax        time.Duration
 
 	mu           sync.Mutex
@@ -579,6 +583,10 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			}
 		}
 
+		if !p.workloadAlive(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks) && anyAlive {
+			p.promoteRemainingAttachmentOnState(&st)
+		}
+
 		if p.workloadAlive(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks) {
 			if st.Policy.PodCgroup != "" {
 				_, _ = PreparePodCgroupsWithLimit(p.cgroupRoot(), st.Policy.PodCgroup, st.Policy.ContainerCgroup, rc.Policy.DefaultInnerPidsLimit)
@@ -646,6 +654,7 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 			st.Attachments[name] = att
 		}
 		syncPodForbiddenPrefixes(&st, rc)
+		entry.state = st
 		for _, name := range attNames {
 			att := st.Attachments[name]
 			proxy := p.newAttachmentProxy(entry, st.Policy, att, st.DaemonSock)
@@ -653,18 +662,31 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 				p.logf("Failed to rebind guest socket for pod=%s container=%s: %v", st.Policy.PodKey, name, lErr)
 				continue
 			}
-			proxy.RefreshQuotaAsync()
+			entry.mu.Lock()
 			entry.attachments[name] = &containerAttachment{
 				state:          att,
 				proxy:          proxy,
 				idleTimeout:    time.Duration(att.IdleTimeoutSeconds) * time.Second,
 				idleTimeoutSet: att.IdleTimeoutSet,
 			}
+			entry.mu.Unlock()
 		}
-		entry.state = st
 
-		if len(entry.attachments) == 0 {
+		entry.mu.Lock()
+		attCount := len(entry.attachments)
+		var firstRecoveredProxy *PodProxy
+		for _, att := range entry.attachments {
+			if att != nil && att.proxy != nil {
+				firstRecoveredProxy = att.proxy
+				break
+			}
+		}
+		entry.mu.Unlock()
+		if attCount == 0 {
 			continue
+		}
+		if firstRecoveredProxy != nil {
+			firstRecoveredProxy.RefreshQuotaAsync()
 		}
 
 		p.mu.Lock()
@@ -683,7 +705,11 @@ func (p *Plugin) recoverFromDisk(liveKeys map[string]struct{}) {
 		if entry.started {
 			p.setActive(entry, true)
 			p.watchDockerd(entry, st.DockerdPID, st.DockerdStartTicks)
-			if p.workloadAlive(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks) {
+			if !p.workloadAlive(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks) && anyAlive {
+			p.promoteRemainingAttachmentOnState(&st)
+		}
+
+		if p.workloadAlive(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks) {
 				_ = StagePodShm(st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks, st.Policy.PrivateDir)
 			}
 			proxies := make([]*PodProxy, 0, len(entry.attachments))
@@ -769,6 +795,8 @@ func (p *Plugin) CreateContainer(
 	// Inspect existing entry to determine whether this is a same-Pod multi-container
 	// attachment or a superseding PodSandbox.
 	var staleProxies []*PodProxy
+	var staleStopWatch func()
+	var staleDockerdPID int
 	var replacedOldAttProxy *PodProxy
 	var existingEntry *podEntry
 
@@ -779,12 +807,19 @@ func (p *Plugin) CreateContainer(
 		prevSB := prev.state.Policy.SandboxID
 		sameSandbox := pod.GetId() == "" || prevSB == "" || prevSB == pod.GetId()
 		if !sameSandbox {
+			prev.tornDown = true
+			staleStopWatch = prev.stopWatch
+			prev.stopWatch = nil
+			if prev.started && prev.state.DockerdPID > 1 && p.dockerdAlive(&prev.state) {
+				staleDockerdPID = prev.state.DockerdPID
+			}
 			for _, att := range prev.attachments {
 				if att.proxy != nil {
 					staleProxies = append(staleProxies, att.proxy)
 				}
 			}
 			prev.mu.Unlock()
+			delete(p.activeEntries, prev)
 			if prevSB != "" {
 				delete(p.keyBySandbox, prevSB)
 			}
@@ -796,13 +831,20 @@ func (p *Plugin) CreateContainer(
 	}
 	p.mu.Unlock()
 
+	if staleStopWatch != nil {
+		staleStopWatch()
+	}
 	for _, sp := range staleProxies {
 		sp.CloseListener()
+	}
+	if staleDockerdPID > 1 {
+		p.terminateProcess(staleDockerdPID, 5*time.Second)
 	}
 
 	guestDir := filepath.Join(podDir, "guest")
 	isPrimary := true
 	var bindsSubdir string
+	isNewSiblingGuestDir := false
 	if existingEntry != nil {
 		existingEntry.mu.Lock()
 		if prevAtt, exists := existingEntry.attachments[ctr.GetName()]; exists {
@@ -813,6 +855,7 @@ func (p *Plugin) CreateContainer(
 			replacedOldAttProxy = prevAtt.proxy
 		} else if len(existingEntry.attachments) > 0 {
 			guestDir = uniqueSubGuestDir(podDir, ctr.GetName(), existingEntry.attachments)
+			isNewSiblingGuestDir = true
 		}
 		if bindsSubdir == "" && replacedOldAttProxy == nil {
 			bindsSubdir = uniqueBindsSubdir(ctr.GetName(), existingEntry.attachments)
@@ -826,16 +869,43 @@ func (p *Plugin) CreateContainer(
 		replacedOldAttProxy.CloseListener()
 	}
 
-	if err := ensurePodDirs(guestDir, privateDir, bindsDir, dataDir); err != nil {
-		return nil, nil, err
-	}
-
-	persistentData := false
+	var (
+		succeeded      bool
+		createdPodDirs bool
+		boundDataDisk  bool
+		persistentData bool
+	)
 	if existingEntry != nil {
 		existingEntry.mu.Lock()
 		persistentData = existingEntry.state.Policy.PersistentData
 		existingEntry.mu.Unlock()
 	}
+	defer func() {
+		if succeeded {
+			return
+		}
+		if boundDataDisk {
+			UnmountSubtree(dataDir)
+			_ = os.Remove(dataDir)
+		}
+		if existingEntry == nil && createdPodDirs {
+			UnmountSubtree(podDir)
+			_ = os.RemoveAll(podDir)
+			if !persistentData {
+				UnmountSubtree(dataDir)
+				_ = os.RemoveAll(dataDir)
+			}
+		} else if isNewSiblingGuestDir && guestDir != "" {
+			UnmountSubtree(guestDir)
+			_ = os.RemoveAll(guestDir)
+		}
+	}()
+
+	if err := ensurePodDirs(guestDir, privateDir, bindsDir, dataDir); err != nil {
+		return nil, nil, err
+	}
+	createdPodDirs = true
+
 	if cfg.DataMountPath != "" {
 		var kubeletSrc string
 		for _, m := range ctr.GetMounts() {
@@ -855,6 +925,7 @@ func (p *Plugin) CreateContainer(
 			if err := bindDisk(kubeletSrc, dataDir); err != nil {
 				return nil, nil, fmt.Errorf("docker-nri: adopt persistent data-mount %s: %w", cfg.DataMountPath, err)
 			}
+			boundDataDisk = true
 			persistentData = true
 		}
 	}
@@ -925,6 +996,10 @@ func (p *Plugin) CreateContainer(
 
 	var entry *podEntry
 	var basePol Policy
+	var (
+		savedExistingState PodState
+		hasSavedState      bool
+	)
 	if existingEntry == nil {
 		basePol = p.buildPolicy(pod, ctr, cfg, podKey, guestDir, privateDir, bindsDir, dataDir, persistentData, earlyPodCgroup, lxcfsProcDir)
 		if ctrPID > 1 {
@@ -946,6 +1021,15 @@ func (p *Plugin) CreateContainer(
 	} else {
 		entry = existingEntry
 		entry.mu.Lock()
+		savedExistingState = entry.state
+		if entry.state.Attachments != nil {
+			savedExistingState.Attachments = make(map[string]ContainerAttachmentState, len(entry.state.Attachments))
+			for k, v := range entry.state.Attachments {
+				savedExistingState.Attachments[k] = v
+			}
+		}
+		savedExistingState.Policy.ForbiddenBindPrefixes = slices.Clone(entry.state.Policy.ForbiddenBindPrefixes)
+		hasSavedState = true
 		if entry.state.Attachments == nil {
 			entry.state.Attachments = map[string]ContainerAttachmentState{}
 		}
@@ -980,6 +1064,23 @@ func (p *Plugin) CreateContainer(
 		entry.mu.Unlock()
 	}
 
+	rollbackExistingState := func() {
+		if !hasSavedState || existingEntry == nil {
+			return
+		}
+		existingEntry.mu.Lock()
+		existingEntry.state = savedExistingState
+		restoredPol := existingEntry.state.Policy
+		restoreUpdates := make([]proxyPolicyUpdate, 0, len(existingEntry.attachments))
+		for name, a := range existingEntry.attachments {
+			if name != ctr.GetName() && a.proxy != nil {
+				restoreUpdates = append(restoreUpdates, proxyPolicyUpdate{a.proxy, attachmentPolicy(restoredPol, a.state)})
+			}
+		}
+		existingEntry.mu.Unlock()
+		applyProxyPolicyUpdates(restoreUpdates)
+	}
+
 	entry.mu.Lock()
 	syncPodForbiddenPrefixes(&entry.state, p.runtimeConfig())
 	basePol = entry.state.Policy
@@ -994,9 +1095,9 @@ func (p *Plugin) CreateContainer(
 
 	proxy := p.newAttachmentProxy(entry, basePol, attState, daemonSock)
 	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		rollbackExistingState()
 		return nil, nil, fmt.Errorf("docker-nri: listen guest socket: %w", err)
 	}
-	proxy.RefreshQuotaAsync()
 
 	entry.mu.Lock()
 	entry.attachments[ctr.GetName()] = &containerAttachment{
@@ -1014,11 +1115,14 @@ func (p *Plugin) CreateContainer(
 		delete(entry.attachments, ctr.GetName())
 		delete(entry.state.Attachments, ctr.GetName())
 		entry.mu.Unlock()
+		rollbackExistingState()
 		proxy.CloseListener()
 		return nil, nil, fmt.Errorf("docker-nri: persist state: %w", err)
 	}
 	startedAlive := entry.started && p.dockerdAlive(&entry.state)
 	entry.mu.Unlock()
+	succeeded = true
+	proxy.RefreshQuotaAsync()
 
 	if existingEntry == nil {
 		p.mu.Lock()
@@ -1507,7 +1611,10 @@ func (p *Plugin) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.
 				if pod.GetId() != "" && st.Policy.SandboxID != "" && st.Policy.SandboxID != pod.GetId() {
 					return nil, nil
 				}
-				if _, ok := st.Attachments[ctr.GetName()]; ok {
+				if att, ok := st.Attachments[ctr.GetName()]; ok {
+					if att.ContainerID != "" && ctr.GetId() != "" && att.ContainerID != ctr.GetId() {
+						return nil, nil
+					}
 					delete(st.Attachments, ctr.GetName())
 					if st.Policy.ContainerName == ctr.GetName() ||
 						(ctr.GetId() != "" && st.Policy.ContainerID == ctr.GetId()) {
@@ -1539,6 +1646,10 @@ func (p *Plugin) StopContainer(_ context.Context, pod *api.PodSandbox, ctr *api.
 		return nil, nil
 	}
 	if att, ok := entry.attachments[ctr.GetName()]; ok {
+		if att.state.ContainerID != "" && ctr.GetId() != "" && att.state.ContainerID != ctr.GetId() {
+			entry.mu.Unlock()
+			return nil, nil
+		}
 		stoppedProxy = att.proxy
 		delete(entry.attachments, ctr.GetName())
 	}
@@ -1877,6 +1988,11 @@ func (p *Plugin) wakePodDaemon(entry *podEntry, defaultTrigger string) error {
 		time.Sleep(10 * time.Millisecond)
 	}
 
+	if entry.tornDown {
+		entry.mu.Unlock()
+		return errors.New("pod sandbox is being torn down")
+	}
+
 	if entry.started && p.dockerdAlive(&entry.state) {
 		proxies := make([]*PodProxy, 0, len(entry.attachments))
 		for _, att := range entry.attachments {
@@ -1967,101 +2083,131 @@ func (p *Plugin) wakePodDaemon(entry *podEntry, defaultTrigger string) error {
 }
 
 func (p *Plugin) preparePodEnvironment(entry *podEntry, podName string) (Policy, error) {
-	entry.mu.Lock()
-	pol := entry.state.Policy
-	entry.mu.Unlock()
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		entry.mu.Lock()
+		if entry.tornDown {
+			entry.mu.Unlock()
+			return Policy{}, errors.New("pod sandbox is being torn down")
+		}
+		pol := entry.state.Policy
+		entry.mu.Unlock()
 
-	if pol.WorkloadPID <= 1 {
-		return pol, fmt.Errorf("invalid workload PID %d", pol.WorkloadPID)
-	}
+		if pol.WorkloadPID <= 1 {
+			return pol, fmt.Errorf("invalid workload PID %d", pol.WorkloadPID)
+		}
 
-	rc := p.runtimeConfig()
-	var (
-		podCg, ctrCg      string
-		memB, cpuQ, pidsM int64
-		cpuPer            uint64
-	)
-	podCg, ctrCg, cgErr := ResolvePodCgroupsWithProc(pol.WorkloadPID, p.procRoot(), p.cgroupRoot())
-	if cgErr == nil {
-		_, _ = PreparePodCgroupsWithLimit(p.cgroupRoot(), podCg, ctrCg, rc.Policy.DefaultInnerPidsLimit)
-		memB, cpuQ, cpuPer, pidsM = ReadEffectivePodLimits(p.cgroupRoot(), podCg, ctrCg)
-	}
+		rc := p.runtimeConfig()
+		var (
+			podCg, ctrCg      string
+			memB, cpuQ, pidsM int64
+			cpuPer            uint64
+		)
+		podCg, ctrCg, cgErr := ResolvePodCgroupsWithProc(pol.WorkloadPID, p.procRoot(), p.cgroupRoot())
+		if cgErr == nil {
+			_, _ = PreparePodCgroupsWithLimit(p.cgroupRoot(), podCg, ctrCg, rc.Policy.DefaultInnerPidsLimit)
+			memB, cpuQ, cpuPer, pidsM = ReadEffectivePodLimits(p.cgroupRoot(), podCg, ctrCg)
+		}
 
-	gpus, driverMounts, extraDevs := p.discoverPodDevices(entry, pol, rc.Policy.AllowedHostDevices)
-	resViewMounts, singleProcessOOM := DiscoverPodResView(p.procRoot(), p.hostRoot(), p.cgroupRoot(), ctrCg, pol.WorkloadPID)
-	_ = StagePodShm(pol.WorkloadPID, pol.WorkloadStartTicks, pol.PrivateDir)
-	hostsBytes, _ := os.ReadFile(filepath.Join(p.procRoot(), strconv.Itoa(pol.WorkloadPID), "root", "etc", "hosts"))
-	extraHosts := ParsePodExtraHosts(hostsBytes, podName)
+		gpus, driverMounts, extraDevs := p.discoverPodDevices(entry, pol, rc.Policy.AllowedHostDevices)
+		resViewMounts, singleProcessOOM := DiscoverPodResView(p.procRoot(), p.hostRoot(), p.cgroupRoot(), ctrCg, pol.WorkloadPID)
+		_ = StagePodShm(pol.WorkloadPID, pol.WorkloadStartTicks, pol.PrivateDir)
+		hostsBytes, _ := os.ReadFile(filepath.Join(p.procRoot(), strconv.Itoa(pol.WorkloadPID), "root", "etc", "hosts"))
+		extraHosts := ParsePodExtraHosts(hostsBytes, podName)
 
-	var lxcfsProcDir string
-	if pol.LXCFSProcDir == "" {
-		lxcfsProcDir = p.activeLXCFSProcDir()
-	}
+		var lxcfsProcDir string
+		if pol.LXCFSProcDir == "" {
+			lxcfsProcDir = p.activeLXCFSProcDir()
+		}
 
-	type proxyUpdate struct {
-		proxy *PodProxy
-		pol   Policy
-	}
-	var updates []proxyUpdate
+		type proxyUpdate struct {
+			proxy *PodProxy
+			pol   Policy
+		}
+		var updates []proxyUpdate
 
-	entry.mu.Lock()
-	if cgErr == nil {
-		entry.state.Policy.PodCgroup = podCg
-		entry.state.Policy.ContainerCgroup = ctrCg
-		entry.state.Policy.MemoryLimitBytes = memB
-		entry.state.Policy.CPUQuota = cpuQ
-		entry.state.Policy.CPUPeriod = cpuPer
-		entry.state.Policy.PidsLimit = pidsM
-	}
-	if entry.state.Policy.WorkloadPID == pol.WorkloadPID {
+		entry.mu.Lock()
+		if entry.tornDown {
+			entry.mu.Unlock()
+			return Policy{}, errors.New("pod sandbox is being torn down")
+		}
+		if entry.state.Policy.WorkloadPID != pol.WorkloadPID || entry.state.Policy.ContainerName != pol.ContainerName {
+			// Primary container was promoted concurrently while preparing the old
+			// primary's environment; discard stale measurements so we never clobber
+			// the newly promoted primary's cgroup/limits/boundary, and retry.
+			latestPol := entry.state.Policy
+			entry.mu.Unlock()
+			if attempt+1 < maxAttempts {
+				continue
+			}
+			return latestPol, nil
+		}
+		if cgErr == nil {
+			entry.state.Policy.PodCgroup = podCg
+			entry.state.Policy.ContainerCgroup = ctrCg
+			entry.state.Policy.MemoryLimitBytes = memB
+			entry.state.Policy.CPUQuota = cpuQ
+			entry.state.Policy.CPUPeriod = cpuPer
+			entry.state.Policy.PidsLimit = pidsM
+		}
 		entry.state.Policy.SnapshotProcessBoundary(p.procRoot())
-	}
-	entry.state.Policy.GPUDevices = gpus
-	entry.state.Policy.DriverMounts = driverMounts
-	entry.state.Policy.AllowedDevices = extraDevs
-	entry.state.Policy.PodExtraHosts = extraHosts
-	entry.state.Policy.ResViewMounts = resViewMounts
-	entry.state.Policy.SingleProcessOOM = singleProcessOOM
-	if entry.state.Policy.LXCFSProcDir == "" && lxcfsProcDir != "" {
-		entry.state.Policy.LXCFSProcDir = lxcfsProcDir
-	}
-	latestPol := entry.state.Policy
-	writeErr := writeStateFiles(latestPol.PrivateDir, entry.state)
-	for _, att := range entry.attachments {
-		if att.proxy != nil {
-			updates = append(updates, proxyUpdate{
-				proxy: att.proxy,
-				pol:   attachmentPolicy(latestPol, att.state),
-			})
+		entry.state.Policy.GPUDevices = gpus
+		entry.state.Policy.DriverMounts = driverMounts
+		entry.state.Policy.AllowedDevices = extraDevs
+		entry.state.Policy.PodExtraHosts = extraHosts
+		entry.state.Policy.ResViewMounts = resViewMounts
+		entry.state.Policy.SingleProcessOOM = singleProcessOOM
+		if entry.state.Policy.LXCFSProcDir == "" && lxcfsProcDir != "" {
+			entry.state.Policy.LXCFSProcDir = lxcfsProcDir
 		}
-	}
-	entry.mu.Unlock()
+		latestPol := entry.state.Policy
+		writeErr := writeStateFiles(latestPol.PrivateDir, entry.state)
+		for _, att := range entry.attachments {
+			if att.proxy != nil {
+				updates = append(updates, proxyUpdate{
+					proxy: att.proxy,
+					pol:   attachmentPolicy(latestPol, att.state),
+				})
+			}
+		}
+		entry.mu.Unlock()
 
-	for _, u := range updates {
-		u.proxy.UpdatePolicy(u.pol)
-		u.proxy.RefreshQuotaAsync()
-		if latestPol.PersistentData {
-			u.proxy.RestagePersistedBinds(u.pol)
+		for _, u := range updates {
+			u.proxy.UpdatePolicy(u.pol)
+			u.proxy.RefreshQuotaAsync()
+			if latestPol.PersistentData {
+				u.proxy.RestagePersistedBinds(u.pol)
+			}
 		}
+		if writeErr != nil {
+			return latestPol, writeErr
+		}
+		return latestPol, cgErr
 	}
-	if writeErr != nil {
-		return latestPol, writeErr
-	}
-	return latestPol, cgErr
+	return Policy{}, errors.New("pod primary changed repeatedly during environment preparation")
 }
 
 func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
-	p.setActive(entry, true)
+	p.mu.Lock()
+	p.initMapsLocked()
+	entry.mu.Lock()
+	if entry.tornDown {
+		entry.spawning = false
+		entry.mu.Unlock()
+		p.mu.Unlock()
+		return
+	}
+	p.activeEntries[entry] = struct{}{}
+	podName := entry.state.Policy.PodName
+	daemonSock := entry.state.DaemonSock
+	entry.mu.Unlock()
+	p.mu.Unlock()
+
 	defer func() {
 		entry.mu.Lock()
 		entry.spawning = false
 		entry.mu.Unlock()
 	}()
-
-	entry.mu.Lock()
-	podName := entry.state.Policy.PodName
-	daemonSock := entry.state.DaemonSock
-	entry.mu.Unlock()
 
 	pol, prepErr := p.preparePodEnvironment(entry, podName)
 	if prepErr != nil {
@@ -2072,18 +2218,31 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 			p.Audit.Log("daemon_spawn", "error", prepErr.Error(),
 				"pod", pol.PodNamespace+"/"+pol.PodName, "trigger", trigger)
 			entry.mu.Lock()
+			tornDown := entry.tornDown
 			entry.spawning = false
 			entry.started = false
 			entry.lastError = prepErr.Error()
-			_ = writeStateFiles(pol.PrivateDir, entry.state)
+			if !tornDown {
+				_ = writeStateFiles(pol.PrivateDir, entry.state)
+			}
 			entry.mu.Unlock()
-			p.writePodStatusFiles(entry)
-			p.writeStoppedPodActivityFiles(entry, time.Now())
+			if !tornDown {
+				p.writePodStatusFiles(entry)
+				p.writeStoppedPodActivityFiles(entry, time.Now())
+			}
 			return
 		}
 		p.logf("Warning: cgroup resolution incomplete for pod=%s/%s pid=%d: %v",
 			pol.PodNamespace, pol.PodName, pol.WorkloadPID, prepErr)
 	}
+
+	entry.mu.Lock()
+	if entry.tornDown {
+		entry.spawning = false
+		entry.mu.Unlock()
+		return
+	}
+	entry.mu.Unlock()
 
 	p.writePodStatusFiles(entry)
 
@@ -2107,13 +2266,18 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 		p.Audit.Log("daemon_spawn", "error", err.Error(),
 			"pod", pol.PodNamespace+"/"+pol.PodName, "trigger", trigger)
 		entry.mu.Lock()
+		tornDown := entry.tornDown
 		entry.spawning = false
 		entry.started = false
 		entry.lastError = err.Error()
-		_ = writeStateFiles(pol.PrivateDir, entry.state)
+		if !tornDown {
+			_ = writeStateFiles(pol.PrivateDir, entry.state)
+		}
 		entry.mu.Unlock()
-		p.writePodStatusFiles(entry)
-		p.writeStoppedPodActivityFiles(entry, time.Now())
+		if !tornDown {
+			p.writePodStatusFiles(entry)
+			p.writeStoppedPodActivityFiles(entry, time.Now())
+		}
 		return
 	}
 
@@ -2124,6 +2288,15 @@ func (p *Plugin) spawnForEntryWithTrigger(entry *podEntry, trigger string) {
 	var proxies []*PodProxy
 	dockerdTicks, _ := ReadProcessStartTicks(p.procRoot(), dockerdPID)
 	entry.mu.Lock()
+	if entry.tornDown {
+		entry.spawning = false
+		entry.started = false
+		entry.mu.Unlock()
+		p.setActive(entry, false)
+		p.terminateProcess(dockerdPID, 5*time.Second)
+		PurgeContainerdNamespace(p.containerdSock(), ContainerdNamespace(pol.PodKey))
+		return
+	}
 	entry.state.DockerdPID = dockerdPID
 	entry.state.DockerdStartTicks = dockerdTicks
 	entry.state.NeverSpawned = false
@@ -2189,6 +2362,10 @@ func (p *Plugin) writePodStatusFiles(entry *podEntry) {
 		return
 	}
 	entry.mu.Lock()
+	if entry.tornDown {
+		entry.mu.Unlock()
+		return
+	}
 	pol := entry.state.Policy
 	mode := "ephemeral"
 	if pol.PersistentData {
@@ -2249,6 +2426,10 @@ func (p *Plugin) writePodActivityFilesInternal(entry *podEntry, now time.Time, f
 		return
 	}
 	entry.mu.Lock()
+	if entry.tornDown {
+		entry.mu.Unlock()
+		return
+	}
 	pol := entry.state.Policy
 	var activeReqs int64
 	if !forceZeroActive {
@@ -2358,12 +2539,14 @@ func (p *Plugin) RunMaintenanceOnce(now time.Time) {
 
 	for _, entry := range entries {
 		p.maintainOnePod(entry, now, rc, watchdogWindow, maxRestarts)
+		p.mu.Lock()
 		entry.mu.Lock()
-		dormant := !entry.started && !entry.spawning && !entry.stopping
+		dormant := entry.tornDown || (!entry.started && !entry.spawning && !entry.stopping)
 		entry.mu.Unlock()
 		if dormant {
-			p.setActive(entry, false)
+			delete(p.activeEntries, entry)
 		}
+		p.mu.Unlock()
 	}
 }
 
@@ -2388,6 +2571,10 @@ func (p *Plugin) maintainOnePod(entry *podEntry, now time.Time, rc *RuntimeConfi
 	}
 
 	entry.mu.Lock()
+	if entry.tornDown {
+		entry.mu.Unlock()
+		return
+	}
 	privDir := entry.state.Policy.PrivateDir
 	entry.mu.Unlock()
 
@@ -2684,8 +2871,13 @@ func (p *Plugin) CloseListenersGracefully() {
 	p.mu.Unlock()
 
 	var proxies []*PodProxy
+	var stopWatches []func()
 	for _, e := range entries {
 		e.mu.Lock()
+		if e.stopWatch != nil {
+			stopWatches = append(stopWatches, e.stopWatch)
+			e.stopWatch = nil
+		}
 		for _, att := range e.attachments {
 			if att.proxy != nil {
 				proxies = append(proxies, att.proxy)
@@ -2693,9 +2885,18 @@ func (p *Plugin) CloseListenersGracefully() {
 		}
 		e.mu.Unlock()
 	}
-	for _, px := range proxies {
-		px.CloseListener()
+	for _, sw := range stopWatches {
+		sw()
 	}
+	var wg sync.WaitGroup
+	for _, px := range proxies {
+		wg.Add(1)
+		go func(proxy *PodProxy) {
+			defer wg.Done()
+			proxy.CloseListener()
+		}(px)
+	}
+	wg.Wait()
 }
 
 func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
@@ -2748,6 +2949,7 @@ func (p *Plugin) teardownPodBounded(pod *api.PodSandbox, cfg *ContainerConfig) {
 
 	var proxies []*PodProxy
 	entry.mu.Lock()
+	entry.tornDown = true
 	for _, att := range entry.attachments {
 		if att.proxy != nil {
 			proxies = append(proxies, att.proxy)
@@ -2822,7 +3024,14 @@ func (p *Plugin) teardownByState(st PodState) {
 
 	podRuntimeDir := filepath.Join(p.runtimeRoot(), podKey)
 	UnmountSubtree(podRuntimeDir)
-	_ = os.RemoveAll(podRuntimeDir)
+	for attempt := range 5 {
+		if err := os.RemoveAll(podRuntimeDir); err == nil || os.IsNotExist(err) {
+			break
+		}
+		if attempt < 4 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	forgetPolicyHash(st.Policy.PrivateDir)
 	ForgetRotateLock(filepath.Join(st.Policy.PrivateDir, "dockerd.log"))
 	if st.Policy.DataDir != "" {
@@ -2848,6 +3057,15 @@ func (p *Plugin) newConfiguredProxy(pol Policy, guestSock, daemonSock string) *P
 	proxy.Audit = p.Audit
 	proxy.MeasureErrFn = func(cur Policy) (int64, error) {
 		return MeasurePodStorageBytes(p.containerdSock(), cur.PodKey, cur.DataDir)
+	}
+	if p.StageBindFn != nil {
+		proxy.StageBindFn = p.StageBindFn
+	}
+	if p.UnmountBindFn != nil {
+		proxy.UnmountBindFn = p.UnmountBindFn
+	}
+	if p.ProxyReadyTimeout > 0 {
+		proxy.readyTimeout = p.ProxyReadyTimeout
 	}
 	return proxy
 }
