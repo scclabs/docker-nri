@@ -18,19 +18,28 @@ package nri
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // mapHostRoundTripper routes virtual registry hostnames (e.g. nvcr.io, cr.mirror.local)
@@ -715,4 +724,464 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 		t.Fatalf("parse url %q: %v", raw, err)
 	}
 	return u
+}
+
+func TestMirrorProxyPushScopePreservationAndTokenUpgrade(t *testing.T) {
+	t.Parallel()
+
+	var tokenIssuedScopes []string
+	upstreamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/token":
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "dev" || pass != "secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			scope := r.URL.Query().Get("scope")
+			tokenIssuedScopes = append(tokenIssuedScopes, scope)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"token":"up-jwt-for-%s","expires_in":300}`, scope)
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/":
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://nvcr.io/token",service="nvcr.io"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/org/app/blobs/uploads/":
+			if !strings.Contains(r.Header.Get("Authorization"), "repository:org/app:pull,push") {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="https://nvcr.io/token",service="nvcr.io",scope="repository:org/app:pull,push"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Location", "https://nvcr.io/v2/org/app/blobs/uploads/uuid-1")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut && r.URL.Path == "/v2/org/app/manifests/v1":
+			if !strings.Contains(r.Header.Get("Authorization"), "repository:org/app:pull,push") {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="https://nvcr.io/token",service="nvcr.io",scope="repository:org/app:pull,push"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	mirrorSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mirrorSrv.Close()
+
+	rt := &mapHostRoundTripper{
+		targets: map[string]*httptest.Server{
+			"nvcr.io":              upstreamSrv,
+			"cr.mirror.local:7443": mirrorSrv,
+		},
+	}
+	mirrors := map[string]MirrorTarget{
+		"nvcr.io": {Scheme: "https", Host: "cr.mirror.local:7443", PathPrefix: "proxy/nvcr.io"},
+	}
+	caCert, caKey, err := GenerateEphemeralMirrorCA(mirrors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp, err := NewMirrorProxy(MirrorProxyConfig{
+		CACertPEM:             caCert,
+		CAKeyPEM:              caKey,
+		ProxyToken:            "tok-push",
+		Mirrors:               mirrors,
+		TestUpstreamTransport: rt,
+		TestMirrorTransport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(mp)
+	defer proxySrv.Close()
+
+	pURL := mustParseURL(t, proxySrv.URL)
+	pURL.User = url.UserPassword(mirrorProxyUsername, "tok-push")
+	cli := newProxyHTTPClient(t, pURL, caCert)
+
+	// 1. Unauthenticated POST /v2/org/app/blobs/uploads/ hits upstream and must preserve
+	// upstream's WWW-Authenticate scope="repository:org/app:pull,push" verbatim.
+	reqNoAuth, _ := http.NewRequest(http.MethodPost, "https://nvcr.io/v2/org/app/blobs/uploads/", nil)
+	respNoAuth, err := cli.Do(reqNoAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respNoAuth.Body.Close()
+	if respNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated upload status = %d, want 401", respNoAuth.StatusCode)
+	}
+	realm1, _, scope1, ok1 := parseBearerChallenge(respNoAuth.Header.Get("WWW-Authenticate"))
+	if !ok1 || scope1 != "repository:org/app:pull,push" {
+		t.Fatalf("WWW-Authenticate = %q, want Bearer challenge with scope=repository:org/app:pull,push", respNoAuth.Header.Get("WWW-Authenticate"))
+	}
+
+	// 2. Presenting an anonymous m. mirror token on a cross-repo blob mount POST must challenge
+	// with repository:org/app:pull,push + repository:org/base:pull so docker push upgrades to u. token.
+	mTok, err := mp.mintMirrorToken("nvcr.io", 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqWithMirrorTok, _ := http.NewRequest(http.MethodPost, "https://nvcr.io/v2/org/app/blobs/uploads/?from=org/base&mount=sha256:abcd", nil)
+	reqWithMirrorTok.Header.Set("Authorization", "Bearer "+mTok)
+	respMirrorTok, err := cli.Do(reqWithMirrorTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respMirrorTok.Body.Close()
+	if respMirrorTok.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("m. token on POST upload status = %d, want 401", respMirrorTok.StatusCode)
+	}
+	_, _, scope2, ok2 := parseBearerChallenge(respMirrorTok.Header.Get("WWW-Authenticate"))
+	if !ok2 || scope2 != "repository:org/app:pull,push repository:org/base:pull" {
+		t.Fatalf("m. token challenge scope = %q, want %q", scope2, "repository:org/app:pull,push repository:org/base:pull")
+	}
+
+	// 3. Presenting an expired/unknown u. token on PUT /v2/org/app/manifests/v1 must also emit pull,push scope
+	// (while an expired u. token on GET /v2/org/app/manifests/v1 still emits pull scope).
+	reqExpPut, _ := http.NewRequest(http.MethodPut, "https://nvcr.io/v2/org/app/manifests/v1", strings.NewReader("{}"))
+	reqExpPut.Header.Set("Authorization", "Bearer u.expiredhandle")
+	respExpPut, err := cli.Do(reqExpPut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respExpPut.Body.Close()
+	if respExpPut.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired u. token PUT status = %d, want 401", respExpPut.StatusCode)
+	}
+	_, _, scope3, ok3 := parseBearerChallenge(respExpPut.Header.Get("WWW-Authenticate"))
+	if !ok3 || scope3 != "repository:org/app:pull,push" {
+		t.Fatalf("expired u. token PUT challenge scope = %q, want repository:org/app:pull,push", scope3)
+	}
+
+	reqExpGet, _ := http.NewRequest(http.MethodGet, "https://nvcr.io/v2/org/app/manifests/v1", nil)
+	reqExpGet.Header.Set("Authorization", "Bearer u.expiredhandle")
+	respExpGet, err := cli.Do(reqExpGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respExpGet.Body.Close()
+	_, _, scopeGet, _ := parseBearerChallenge(respExpGet.Header.Get("WWW-Authenticate"))
+	if scopeGet != "repository:org/app:pull" {
+		t.Fatalf("expired u. token GET challenge scope = %q, want repository:org/app:pull", scopeGet)
+	}
+
+	// 4. Exchange the push challenge with credentials via the local realm and complete POST upload + PUT manifest.
+	tokURL, err := url.Parse(realm1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := tokURL.Query()
+	q.Set("service", "docker-nri-mirror")
+	q.Set("scope", scope3)
+	tokURL.RawQuery = q.Encode()
+	tokReq, _ := http.NewRequest(http.MethodGet, tokURL.String(), nil)
+	tokReq.SetBasicAuth("dev", "secret")
+	// Embedded BuildKit hits loopback HTTP realm directly without HTTPS_PROXY.
+	tokResp, err := http.DefaultClient.Do(tokReq)
+	if err != nil {
+		t.Fatalf("token exchange failed: %v", err)
+	}
+	var issued struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(tokResp.Body).Decode(&issued)
+	_ = tokResp.Body.Close()
+	if !strings.HasPrefix(issued.Token, "u.") {
+		t.Fatalf("expected u. upstream handle token, got %q", issued.Token)
+	}
+
+	reqUploadOK, _ := http.NewRequest(http.MethodPost, "https://nvcr.io/v2/org/app/blobs/uploads/", nil)
+	reqUploadOK.Header.Set("Authorization", "Bearer "+issued.Token)
+	respUploadOK, err := cli.Do(reqUploadOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respUploadOK.Body.Close()
+	if respUploadOK.StatusCode != http.StatusAccepted {
+		t.Fatalf("authenticated POST upload status = %d, want 202", respUploadOK.StatusCode)
+	}
+
+	reqPutOK, _ := http.NewRequest(http.MethodPut, "https://nvcr.io/v2/org/app/manifests/v1", strings.NewReader(`{"schemaVersion":2}`))
+	reqPutOK.Header.Set("Authorization", "Bearer "+issued.Token)
+	respPutOK, err := cli.Do(reqPutOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respPutOK.Body.Close()
+	if respPutOK.StatusCode != http.StatusCreated {
+		t.Fatalf("authenticated PUT manifest status = %d, want 201", respPutOK.StatusCode)
+	}
+}
+
+func generateTestCAAndLeaf(t *testing.T, cn string, dnsNames []string, isClient bool, parentCert *x509.Certificate, parentKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(now.UnixNano()),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		BasicConstraintsValid: parentCert == nil,
+		IsCA:                  parentCert == nil,
+	}
+	if parentCert == nil {
+		tmpl.KeyUsage = x509.KeyUsageCertSign | x509.KeyUsageCRLSign
+		parentCert = tmpl
+		parentKey = key
+	} else if isClient {
+		tmpl.KeyUsage = x509.KeyUsageDigitalSignature
+		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	} else {
+		tmpl.KeyUsage = x509.KeyUsageDigitalSignature
+		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		tmpl.DNSNames = dnsNames
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parentCert, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return cert, key, certPEM, keyPEM
+}
+
+func TestMirrorProxyCustomCertsDirMTLSAndInsecureRegistries(t *testing.T) {
+	t.Parallel()
+
+	// 1. Custom CA + mTLS client cert for both mirror (mirror.corp.local:7443) and upstream (reg.corp.local).
+	srvCA, srvCAKey, srvCAPEM, _ := generateTestCAAndLeaf(t, "corp-server-ca", nil, false, nil, nil)
+	_, _, regLeafPEM, regLeafKeyPEM := generateTestCAAndLeaf(t, "reg.corp.local", []string{"reg.corp.local"}, false, srvCA, srvCAKey)
+	_, _, mirLeafPEM, mirLeafKeyPEM := generateTestCAAndLeaf(t, "mirror.corp.local", []string{"mirror.corp.local"}, false, srvCA, srvCAKey)
+
+	cliCA, cliCAKey, _, _ := generateTestCAAndLeaf(t, "corp-client-ca", nil, false, nil, nil)
+	_, _, cliCertPEM, cliKeyPEM := generateTestCAAndLeaf(t, "docker-nri-mtls-client", nil, true, cliCA, cliCAKey)
+	clientCAPool := x509.NewCertPool()
+	clientCAPool.AddCert(cliCA)
+
+	regTLSCert, err := tls.X509KeyPair(regLeafPEM, regLeafKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirTLSCert, err := tls.X509KeyPair(mirLeafPEM, mirLeafKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	regUpstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/v2/team/app/manifests/v1" {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	regUpstream.TLS = &tls.Config{
+		Certificates: []tls.Certificate{regTLSCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientCAPool,
+	}
+	regUpstream.StartTLS()
+	defer regUpstream.Close()
+
+	corpMirror := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/proxy/reg.corp.local/team/app/manifests/latest" {
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			_, _ = io.WriteString(w, `{"schemaVersion":2,"from":"corp-mirror-mtls"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	corpMirror.TLS = &tls.Config{
+		Certificates: []tls.Certificate{mirTLSCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientCAPool,
+	}
+	corpMirror.StartTLS()
+	defer corpMirror.Close()
+
+	// 2. Untrusted self-signed servers allowed via InsecureRegistries.
+	insecureUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/v2/dev/img/manifests/latest" {
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer insecureUpstream.Close()
+
+	insecureMirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/proxy/selfsigned.local/dev/img/manifests/latest" {
+			_, _ = io.WriteString(w, `{"schemaVersion":2,"from":"insecure-mirror"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer insecureMirror.Close()
+
+	mirrors := map[string]MirrorTarget{
+		"reg.corp.local":   {Scheme: "https", Host: "mirror.corp.local:7443", PathPrefix: "proxy/reg.corp.local"},
+		"selfsigned.local": {Scheme: "https", Host: "selfsigned-mirror.local:8443", PathPrefix: "proxy/selfsigned.local"},
+		"spoof.corp.local": {Scheme: "https", Host: "spoof-mirror.corp.local:9443", PathPrefix: "proxy/spoof.corp.local"},
+	}
+	caCert, caKey, err := GenerateEphemeralMirrorCA(mirrors)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Spoofed server presenting a certificate signed by the ephemeral mirror CA itself!
+	// Even when CertsDir/<host>/ca.crt contains caCert (written by StageEphemeralMirrorCA),
+	// upstream/mirror verification MUST ignore the ephemeral mirror CA and reject the connection.
+	tmpSigner, err := newMirrorCertSigner(caCert, caKey, mirrors)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofLeaf, err := tmpSigner.certForHost("spoof.corp.local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoofUpstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	spoofUpstream.TLS = &tls.Config{Certificates: []tls.Certificate{*spoofLeaf}}
+	spoofUpstream.StartTLS()
+	defer spoofUpstream.Close()
+
+	customCertsDir := t.TempDir()
+	certsDir := t.TempDir()
+
+	// CustomCertsDir holds real upstream/mirror custom CAs + mTLS client certs, while CertsDir
+	// has been populated with the ephemeral mirror CA (simulating StageEphemeralMirrorCA).
+	for _, hostDir := range []string{"reg.corp.local", "mirror.corp.local:7443"} {
+		d := filepath.Join(customCertsDir, hostDir)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "ca.crt"), srvCAPEM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "client.cert"), cliCertPEM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "client.key"), cliKeyPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, hostDir := range []string{"reg.corp.local", "spoof.corp.local"} {
+		d := filepath.Join(certsDir, hostDir)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "ca.crt"), caCert, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	addrMap := map[string]string{
+		"reg.corp.local:443":           regUpstream.Listener.Addr().String(),
+		"mirror.corp.local:7443":       corpMirror.Listener.Addr().String(),
+		"selfsigned.local:443":         insecureUpstream.Listener.Addr().String(),
+		"selfsigned-mirror.local:8443": insecureMirror.Listener.Addr().String(),
+		"spoof.corp.local:443":         spoofUpstream.Listener.Addr().String(),
+		"spoof-mirror.corp.local:9443": spoofUpstream.Listener.Addr().String(),
+	}
+	var dialer net.Dialer
+	mp, err := NewMirrorProxy(MirrorProxyConfig{
+		CACertPEM:          caCert,
+		CAKeyPEM:           caKey,
+		ProxyToken:         "tok-tls",
+		Mirrors:            mirrors,
+		CertsDir:           certsDir,
+		CustomCertsDir:     customCertsDir,
+		InsecureRegistries: []string{"selfsigned.local", "selfsigned-mirror.local:8443"},
+		TestDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			target, ok := addrMap[strings.ToLower(addr)]
+			if !ok {
+				return nil, fmt.Errorf("unexpected dial address %q", addr)
+			}
+			return dialer.DialContext(ctx, network, target)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(mp)
+	defer proxySrv.Close()
+
+	pURL := mustParseURL(t, proxySrv.URL)
+	pURL.User = url.UserPassword(mirrorProxyUsername, "tok-tls")
+	cli := newProxyHTTPClient(t, pURL, caCert)
+
+	// A. Mirrored GET + direct upstream PUT succeed with CustomCertsDir CA + mTLS client cert
+	// even though CertsDir/reg.corp.local/ca.crt was overwritten with the ephemeral mirror CA!
+	mTokCorp, _ := mp.mintMirrorToken("reg.corp.local", 5*time.Minute)
+	reqMirGet, _ := http.NewRequest(http.MethodGet, "https://reg.corp.local/v2/team/app/manifests/latest", nil)
+	reqMirGet.Header.Set("Authorization", "Bearer "+mTokCorp)
+	respMirGet, err := cli.Do(reqMirGet)
+	if err != nil {
+		t.Fatalf("mTLS mirrored GET error: %v", err)
+	}
+	mirBody, _ := io.ReadAll(respMirGet.Body)
+	_ = respMirGet.Body.Close()
+	if respMirGet.StatusCode != http.StatusOK || !strings.Contains(string(mirBody), "corp-mirror-mtls") {
+		t.Fatalf("mTLS mirrored GET = (%d, %q), want 200 corp-mirror-mtls", respMirGet.StatusCode, string(mirBody))
+	}
+
+	reqUpPut, _ := http.NewRequest(http.MethodPut, "https://reg.corp.local/v2/team/app/manifests/v1", strings.NewReader("{}"))
+	respUpPut, err := cli.Do(reqUpPut)
+	if err != nil {
+		t.Fatalf("mTLS upstream PUT error: %v", err)
+	}
+	_ = respUpPut.Body.Close()
+	if respUpPut.StatusCode != http.StatusCreated {
+		t.Fatalf("mTLS upstream PUT status = %d, want 201", respUpPut.StatusCode)
+	}
+
+	// B. InsecureRegistries allows self-signed TLS on both mirrorClients and per-host upstreamClient.
+	mTokInsec, _ := mp.mintMirrorToken("selfsigned.local", 5*time.Minute)
+	reqInsecGet, _ := http.NewRequest(http.MethodGet, "https://selfsigned.local/v2/dev/img/manifests/latest", nil)
+	reqInsecGet.Header.Set("Authorization", "Bearer "+mTokInsec)
+	respInsecGet, err := cli.Do(reqInsecGet)
+	if err != nil {
+		t.Fatalf("insecure mirrored GET error: %v", err)
+	}
+	insecBody, _ := io.ReadAll(respInsecGet.Body)
+	_ = respInsecGet.Body.Close()
+	if respInsecGet.StatusCode != http.StatusOK || !strings.Contains(string(insecBody), "insecure-mirror") {
+		t.Fatalf("insecure mirrored GET = (%d, %q), want 200 insecure-mirror", respInsecGet.StatusCode, string(insecBody))
+	}
+
+	reqInsecPut, _ := http.NewRequest(http.MethodPut, "https://selfsigned.local/v2/dev/img/manifests/latest", strings.NewReader("{}"))
+	respInsecPut, err := cli.Do(reqInsecPut)
+	if err != nil {
+		t.Fatalf("insecure upstream PUT error: %v", err)
+	}
+	_ = respInsecPut.Body.Close()
+	if respInsecPut.StatusCode != http.StatusCreated {
+		t.Fatalf("insecure upstream PUT status = %d, want 201", respInsecPut.StatusCode)
+	}
+
+	// C. Ephemeral mirror CA in CertsDir MUST NOT be trusted for upstream TLS verification.
+	reqSpoof, _ := http.NewRequest(http.MethodPut, "https://spoof.corp.local/v2/team/app/manifests/v1", strings.NewReader("{}"))
+	respSpoof, err := cli.Do(reqSpoof)
+	if err != nil {
+		t.Fatalf("spoof upstream request transport error: %v", err)
+	}
+	_ = respSpoof.Body.Close()
+	if respSpoof.StatusCode != http.StatusBadGateway {
+		t.Fatalf("spoof upstream signed by ephemeral mirror CA got status %d, want 502 Bad Gateway", respSpoof.StatusCode)
+	}
 }

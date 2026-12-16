@@ -140,27 +140,27 @@ type RuntimePolicyConfig struct {
 
 // RuntimeDaemonConfig configures cluster defaults for per-Pod dockerd daemon.json.
 type RuntimeDaemonConfig struct {
-	BIP                    string              `json:"bip"`
-	DefaultAddressPools    []DaemonAddressPool `json:"defaultAddressPools"`
-	IPv6                   bool                `json:"ipv6"`
-	FixedCIDRV6            string              `json:"fixedCidrV6"`
-	DNS                    []string            `json:"dns"`
-	DNSSearch              []string            `json:"dnsSearch"`
-	DefaultShmSize           string                `json:"defaultShmSize"`
-	RegistryMirrors          RegistryMirrorsConfig `json:"registryMirrors"`
-	RegistryMirrorFallback   *bool                 `json:"registryMirrorFallback,omitempty"`
-	RegistryMirrorAuthFile   string                `json:"registryMirrorAuthFile,omitempty"`
-	InsecureRegistries       []string              `json:"insecureRegistries"`
-	RegistryCertsDir       string              `json:"registryCertsDir"`
-	HTTPProxy              string              `json:"httpProxy"`
-	HTTPSProxy             string              `json:"httpsProxy"`
-	NoProxy                string              `json:"noProxy"`
-	InheritPodProxy        *bool               `json:"inheritPodProxy"`
-	LogMaxSize             string              `json:"logMaxSize"`
-	LogMaxFile             string              `json:"logMaxFile"`
-	ShutdownTimeout        int                 `json:"shutdownTimeout"`
-	MaxConcurrentDownloads int                 `json:"maxConcurrentDownloads"`
-	MaxConcurrentUploads   int                 `json:"maxConcurrentUploads"`
+	BIP                    string                `json:"bip"`
+	DefaultAddressPools    []DaemonAddressPool   `json:"defaultAddressPools"`
+	IPv6                   bool                  `json:"ipv6"`
+	FixedCIDRV6            string                `json:"fixedCidrV6"`
+	DNS                    []string              `json:"dns"`
+	DNSSearch              []string              `json:"dnsSearch"`
+	DefaultShmSize         string                `json:"defaultShmSize"`
+	RegistryMirrors        RegistryMirrorsConfig `json:"registryMirrors"`
+	RegistryMirrorFallback *bool                 `json:"registryMirrorFallback,omitempty"`
+	RegistryMirrorAuthFile string                `json:"registryMirrorAuthFile,omitempty"`
+	InsecureRegistries     []string              `json:"insecureRegistries"`
+	RegistryCertsDir       string                `json:"registryCertsDir"`
+	HTTPProxy              string                `json:"httpProxy"`
+	HTTPSProxy             string                `json:"httpsProxy"`
+	NoProxy                string                `json:"noProxy"`
+	InheritPodProxy        *bool                 `json:"inheritPodProxy"`
+	LogMaxSize             string                `json:"logMaxSize"`
+	LogMaxFile             string                `json:"logMaxFile"`
+	ShutdownTimeout        int                   `json:"shutdownTimeout"`
+	MaxConcurrentDownloads int                   `json:"maxConcurrentDownloads"`
+	MaxConcurrentUploads   int                   `json:"maxConcurrentUploads"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -200,9 +200,9 @@ func DefaultRuntimeConfig() *RuntimeConfig {
 			},
 			RegistryMirrorFallback: boolPtr(true),
 			InheritPodProxy:        boolPtr(true),
-			LogMaxSize:      "50m",
-			LogMaxFile:      "3",
-			ShutdownTimeout: 5,
+			LogMaxSize:             "50m",
+			LogMaxFile:             "3",
+			ShutdownTimeout:        5,
 
 			MaxConcurrentDownloads: DefaultMaxConcurrentDownloads,
 			MaxConcurrentUploads:   DefaultMaxConcurrentUploads,

@@ -127,6 +127,7 @@ type fakeNS struct {
 	images     []string
 	snapshots  []snapshotInfo
 	usage      map[string]int64
+	usageErr   map[string]codes.Code
 	content    []string
 }
 
@@ -245,6 +246,9 @@ func (f *fakeContainerd) handle(_ any, stream grpc.ServerStream) error {
 		}
 		ns.snapshots = slices.DeleteFunc(ns.snapshots, func(si snapshotInfo) bool { return si.Name == key })
 	case svcSnapshots + "Usage":
+		if code, bad := ns.usageErr[str(2)]; bad {
+			return status.Error(code, "injected snapshot usage failure")
+		}
 		resp = protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), uint64(ns.usage[str(2)]))
 	case svcContent + "List":
 		var msgs [][]byte
@@ -343,8 +347,8 @@ func TestContainerdClientSweepMeasureAndTaskPID(t *testing.T) {
 	}}
 	sock := startFakeContainerd(t, f)
 
-	if got := MeasurePodStorageBytes(sock, "live", ""); got != 1234 {
-		t.Fatalf("MeasurePodStorageBytes=%d, want 1234", got)
+	if got, err := MeasurePodStorageBytes(sock, "live", ""); err != nil || got != 1234 {
+		t.Fatalf("MeasurePodStorageBytes=(%d, %v), want (1234, nil)", got, err)
 	}
 	if got := ContainerdTaskPID(sock, K8sContainerdNamespace, "c1"); got != 101 {
 		t.Fatalf("ContainerdTaskPID=%d, want 101", got)
@@ -390,7 +394,64 @@ func TestContainerdClientUnreachableSocketIsBounded(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("calls against a missing socket did not return within the timeout")
 	}
-	if got := MeasurePodStorageBytes("", "pod", ""); got != 0 {
-		t.Fatalf("empty socket measure=%d", got)
+	if got, err := MeasurePodStorageBytes("", "pod", ""); err != nil || got != 0 {
+		t.Fatalf("empty socket measure=(%d, %v)", got, err)
+	}
+}
+
+func TestMeasurePodStorageBytesErrorPreservesSharedQuotaCache(t *testing.T) {
+	ns := newFakeNS()
+	f := &fakeContainerd{namespaces: map[string]*fakeNS{
+		"docker-nri-qpod": ns,
+	}}
+	sock := startFakeContainerd(t, f)
+
+	pol := Policy{
+		PodKey:            "qpod",
+		StorageLimitBytes: 10000,
+	}
+	shared := &SharedQuotaState{}
+	px1 := NewPodProxy(pol, "/tmp/q1.sock", "/tmp/qd.sock")
+	px2 := NewPodProxy(pol, "/tmp/q2.sock", "/tmp/qd.sock")
+	px1.ShareQuotaState(shared)
+	px2.ShareQuotaState(shared)
+	measureFn := func(p Policy) (int64, error) {
+		return MeasurePodStorageBytes(sock, p.PodKey, p.DataDir)
+	}
+	px1.MeasureErrFn = measureFn
+	px2.MeasureErrFn = measureFn
+
+	// 1. Healthy measurement caches 1234 bytes and shares it across sibling attachment proxies.
+	if used := px1.RefreshQuotaSync().UsedBytes; used != 1234 {
+		t.Fatalf("initial RefreshQuotaSync = %d, want 1234", used)
+	}
+	if got2 := px2.usageBytes.Load(); got2 != 1234 {
+		t.Fatalf("sibling proxy usageBytes = %d, want shared 1234", got2)
+	}
+
+	// 2. ConcurrentNotFound during snapshot GC is ignored (treated as 0 for that removed snapshot).
+	f.mu.Lock()
+	ns.usageErr = map[string]codes.Code{"top-b": codes.NotFound}
+	f.mu.Unlock()
+	if got, err := MeasurePodStorageBytes(sock, "qpod", ""); err != nil || got != 1230 {
+		t.Fatalf("MeasurePodStorageBytes(NotFound) = (%d, %v), want (1230, nil)", got, err)
+	}
+	if used := px2.RefreshQuotaSync().UsedBytes; used != 1230 {
+		t.Fatalf("RefreshQuotaSync after NotFound = %d, want 1230", used)
+	}
+
+	// 3. Transient RPC error/timeout returns an error and preserves last known usageBytes (1230)
+	// rather than overwriting the quota cache with a partial sum!
+	f.mu.Lock()
+	ns.usageErr = map[string]codes.Code{"base": codes.DeadlineExceeded}
+	f.mu.Unlock()
+	if _, err := MeasurePodStorageBytes(sock, "qpod", ""); err == nil {
+		t.Fatal("expected MeasurePodStorageBytes error when Snapshot/Usage times out")
+	}
+	if used := px1.RefreshQuotaSync().UsedBytes; used != 1230 {
+		t.Fatalf("RefreshQuotaSync on RPC error = %d, want preserved 1230", used)
+	}
+	if got2 := px2.usageBytes.Load(); got2 != 1230 {
+		t.Fatalf("sibling proxy usageBytes after RPC error = %d, want preserved 1230", got2)
 	}
 }

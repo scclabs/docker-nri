@@ -332,13 +332,13 @@ func BenchmarkAcquireStagedBindCached(b *testing.B) {
 		return key, filepath.Join(req.BindsDir, key), true, nil
 	}
 	p.UnmountBindFn = func(string) error { return nil }
-	if _, _, err := p.acquireStagedBind(pol, "/workspace/src"); err != nil {
+	if _, _, err := p.acquireStagedBind(pol, "/workspace/src", false); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		key, _, err := p.acquireStagedBind(pol, "/workspace/src")
+		key, _, err := p.acquireStagedBind(pol, "/workspace/src", false)
 		if err != nil {
 			b.Fatal(err)
 		}

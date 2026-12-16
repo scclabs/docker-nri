@@ -346,3 +346,293 @@ func TestReadProcessCapPrmGroupsAndSecurityLabels(t *testing.T) {
 		t.Fatalf("selinux = %q", se)
 	}
 }
+
+func TestEffectiveClientUIDPrivilegeBoundary(t *testing.T) {
+	uid1000 := 1000
+	gid2000 := 2000
+	uid0 := 0
+	pol := Policy{
+		PodKey:          "socket-uid-pod",
+		ContainerUID:    0,
+		ContainerGID:    0,
+		ContainerGroups: []uint32{0},
+		SocketUID:       &uid1000,
+		SocketGID:       &gid2000,
+	}
+	if got := pol.EffectiveClientUID(); got != 1000 {
+		t.Fatalf("EffectiveClientUID() = %d, want 1000", got)
+	}
+	if got := pol.EffectiveClientGID(); got != 2000 {
+		t.Fatalf("EffectiveClientGID() = %d, want 2000", got)
+	}
+	polRootSock := Policy{ContainerUID: 500, ContainerGID: 600, SocketUID: &uid0, SocketGID: &uid0}
+	if polRootSock.EffectiveClientUID() != 500 || polRootSock.EffectiveClientGID() != 600 {
+		t.Fatalf("SocketUID=0 must fall back to ContainerUID/GID, got (%d, %d)", polRootSock.EffectiveClientUID(), polRootSock.EffectiveClientGID())
+	}
+
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"Id":"c1"}`)
+	})
+	proxy := newTestUnixUpstreamProxy(t, pol, upstream)
+
+	var stageReqs []BindStageRequest
+	var failNonReadOnlySymlink bool
+	proxy.StageBindFn = func(req BindStageRequest) (string, string, bool, error) {
+		stageReqs = append(stageReqs, req)
+		if failNonReadOnlySymlink && !req.ReadOnly && req.RawSrc == "/tmp/link-to-etc" {
+			return "", "", false, os.ErrPermission
+		}
+		return "k-" + filepath.Base(req.RawSrc), "/run/docker-nri/socket-uid-pod/private/binds/k1", true, nil
+	}
+
+	// 1. --pid=host must be denied when PID 1 is root (ContainerUID=0) but SocketUID=1000.
+	reqPID := httptest.NewRequest(http.MethodPost, "/containers/create",
+		strings.NewReader(`{"Image":"alpine","HostConfig":{"PidMode":"host"}}`))
+	recPID := httptest.NewRecorder()
+	proxy.ServeHTTP(recPID, reqPID)
+	if recPID.Code != http.StatusForbidden {
+		t.Fatalf("SocketUID=1000 --pid=host: got %d, want 403 (body=%s)", recPID.Code, recPID.Body.String())
+	}
+
+	// 2. RW bind of /etc in both HostConfig.Binds and HostConfig.Mounts must be denied BEFORE stageOne runs.
+	for _, body := range []string{
+		`{"Image":"alpine","HostConfig":{"Binds":["/etc:/host-etc:rw"]}}`,
+		`{"Image":"alpine","HostConfig":{"Binds":["/etc:/host-etc"]}}`,
+		`{"Image":"alpine","HostConfig":{"Mounts":[{"Type":"bind","Source":"/etc","Target":"/host-etc"}]}}`,
+		`{"Image":"alpine","HostConfig":{"Mounts":[{"Type":"bind","Source":"/etc","Target":"/host-etc","ReadOnly":false}]}}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/containers/create", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("SocketUID=1000 rw /etc (%s): got %d, want 403 (body=%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+	if len(stageReqs) != 0 {
+		t.Fatalf("StageBindFn must not be called for forbidden RW /etc binds, got %d calls", len(stageReqs))
+	}
+
+	// 3. RO bind of /etc is allowed, stages with UID=1000/GID=2000/ReadOnly=true, and does not leak root supplementary groups.
+	reqRO := httptest.NewRequest(http.MethodPost, "/containers/create",
+		strings.NewReader(`{"Image":"alpine","HostConfig":{"Binds":["/etc:/host-etc:ro"]}}`))
+	recRO := httptest.NewRecorder()
+	proxy.ServeHTTP(recRO, reqRO)
+	if recRO.Code != http.StatusCreated {
+		t.Fatalf("SocketUID=1000 ro /etc: got %d, want 201 (body=%s)", recRO.Code, recRO.Body.String())
+	}
+	if len(stageReqs) != 1 {
+		t.Fatalf("expected 1 stage call, got %d", len(stageReqs))
+	}
+	if got := stageReqs[0]; got.UID != 1000 || got.GID != 2000 || !got.ReadOnly || len(got.Groups) != 0 {
+		t.Fatalf("BindStageRequest = %+v, want UID=1000 GID=2000 ReadOnly=true Groups=[]", got)
+	}
+
+	// 4. Caching a :ro bind (e.g. symlink /tmp/link-to-etc -> /etc) must NOT skip StageBindFn when upgraded to :rw.
+	reqSymlinkRO := httptest.NewRequest(http.MethodPost, "/containers/create",
+		strings.NewReader(`{"Image":"alpine","HostConfig":{"Binds":["/tmp/link-to-etc:/mnt:ro"]}}`))
+	recSymlinkRO := httptest.NewRecorder()
+	proxy.ServeHTTP(recSymlinkRO, reqSymlinkRO)
+	if recSymlinkRO.Code != http.StatusCreated {
+		t.Fatalf("symlink ro bind: got %d, want 201", recSymlinkRO.Code)
+	}
+	failNonReadOnlySymlink = true
+	reqSymlinkRW := httptest.NewRequest(http.MethodPost, "/containers/create",
+		strings.NewReader(`{"Image":"alpine","HostConfig":{"Binds":["/tmp/link-to-etc:/mnt:rw"]}}`))
+	recSymlinkRW := httptest.NewRecorder()
+	proxy.ServeHTTP(recSymlinkRW, reqSymlinkRW)
+	if recSymlinkRW.Code == http.StatusCreated {
+		t.Fatal("upgrading cached :ro symlink bind to :rw must re-validate via StageBindFn(ReadOnly=false) and fail")
+	}
+	if last := stageReqs[len(stageReqs)-1]; last.RawSrc != "/tmp/link-to-etc" || last.ReadOnly {
+		t.Fatalf("last stage call = %+v, want RawSrc=/tmp/link-to-etc ReadOnly=false", last)
+	}
+}
+
+type rawTarEntry struct {
+	name     string
+	typeflag byte
+	body     string
+	linkname string
+}
+
+func makeRawTar(t *testing.T, entries []rawTarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		tf := e.typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		size := int64(len(e.body))
+		if tf != tar.TypeReg && tf != tar.TypeRegA {
+			size = 0
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     e.name,
+			Mode:     0o644,
+			Size:     size,
+			Typeflag: tf,
+			Linkname: e.linkname,
+		}); err != nil {
+			t.Fatalf("write raw tar header %s: %v", e.name, err)
+		}
+		if size > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("write raw tar body %s: %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close raw tar: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestBuildRegistryPolicyBuildArgsEscapeMultiArgAndTarHardening(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	pol := Policy{
+		PodKey:            "reg-build-hardening",
+		AllowedRegistries: []string{"ghcr.io/scclabs/*"},
+	}
+	proxy := newTestUnixUpstreamProxy(t, pol, upstream)
+
+	// 1. ?buildargs= override replacing allowed default ARG with blocked registry must be rejected (403).
+	dfArg := makeBuildContextTar(t, map[string]string{
+		"Dockerfile": "ARG BASE=ghcr.io/scclabs/base:v1\nFROM ${BASE}\n",
+	}, false)
+	reqOverride := httptest.NewRequest(http.MethodPost, `/build?buildargs=%7B%22BASE%22%3A%22docker.io%2Flibrary%2Falpine%3Alatest%22%7D`, bytes.NewReader(dfArg))
+	recOverride := httptest.NewRecorder()
+	proxy.ServeHTTP(recOverride, reqOverride)
+	if recOverride.Code != http.StatusForbidden {
+		t.Fatalf("POST /build with disallowed buildargs override: got %d, want 403 (body=%s)", recOverride.Code, recOverride.Body.String())
+	}
+
+	// 2. Malformed ?buildargs= JSON must fail closed with 400 Bad Request.
+	reqBadJSON := httptest.NewRequest(http.MethodPost, `/build?buildargs=%7Bnot-json`, bytes.NewReader(dfArg))
+	recBadJSON := httptest.NewRecorder()
+	proxy.ServeHTTP(recBadJSON, reqBadJSON)
+	if recBadJSON.Code != http.StatusBadRequest {
+		t.Fatalf("POST /build with invalid buildargs JSON: got %d, want 400 (body=%s)", recBadJSON.Code, recBadJSON.Body.String())
+	}
+
+	// 3. Multi-variable ARG + `# escape=` backtick directive + stage-scoped ARG isolation.
+	dfBacktick := "# escape=`\n" +
+		"ARG REG=ghcr.io/scclabs `\n" +
+		"    REPO=app TAG=v2\n" +
+		"FROM `\n" +
+		"  ${REG}/${REPO}:${TAG} AS stage1\n" +
+		"ARG REG=docker.io/evil\n" +
+		"FROM ${REG}/${REPO}:${TAG}\n"
+	tarBacktick := makeBuildContextTar(t, map[string]string{"Dockerfile": dfBacktick}, false)
+	reqBTGood := httptest.NewRequest(http.MethodPost, "/build", bytes.NewReader(tarBacktick))
+	recBTGood := httptest.NewRecorder()
+	proxy.ServeHTTP(recBTGood, reqBTGood)
+	if recBTGood.Code != http.StatusOK {
+		t.Fatalf("POST /build with backtick escape & multi-ARG: got %d, want 200 (body=%s)", recBTGood.Code, recBTGood.Body.String())
+	}
+	reqBTBad := httptest.NewRequest(http.MethodPost, `/build?buildargs=%7B%22REG%22%3A%22quay.io%2Fevil%22%7D`, bytes.NewReader(tarBacktick))
+	recBTBad := httptest.NewRecorder()
+	proxy.ServeHTTP(recBTBad, reqBTBad)
+	if recBTBad.Code != http.StatusForbidden {
+		t.Fatalf("POST /build with backtick escape + disallowed buildargs: got %d, want 403 (body=%s)", recBTBad.Code, recBTBad.Body.String())
+	}
+
+	// 4. Self-referential `FROM ubuntu AS ubuntu` must still validate `ubuntu` before recording stage alias.
+	tarSelfAlias := makeBuildContextTar(t, map[string]string{
+		"Dockerfile": "FROM ubuntu AS ubuntu\n",
+	}, false)
+	reqSelfAlias := httptest.NewRequest(http.MethodPost, "/build", bytes.NewReader(tarSelfAlias))
+	recSelfAlias := httptest.NewRecorder()
+	proxy.ServeHTTP(recSelfAlias, reqSelfAlias)
+	if recSelfAlias.Code != http.StatusForbidden {
+		t.Fatalf("POST /build self-referential FROM ubuntu AS ubuntu: got %d, want 403", recSelfAlias.Code)
+	}
+
+	// 5. Duplicate Dockerfile tar entries (overwrite attack) must be rejected after scanning to EOF.
+	dupTar := makeRawTar(t, []rawTarEntry{
+		{name: "Dockerfile", typeflag: tar.TypeReg, body: "FROM ghcr.io/scclabs/base:v1\n"},
+		{name: "README.md", typeflag: tar.TypeReg, body: "innocent padding\n"},
+		{name: "./Dockerfile", typeflag: tar.TypeReg, body: "FROM docker.io/library/alpine:latest\n"},
+	})
+	reqDup := httptest.NewRequest(http.MethodPost, "/build", bytes.NewReader(dupTar))
+	recDup := httptest.NewRecorder()
+	proxy.ServeHTTP(recDup, reqDup)
+	if recDup.Code == http.StatusOK {
+		t.Fatal("POST /build with duplicate Dockerfile tar entry must be rejected")
+	}
+
+	// 6. Non-regular Dockerfile entry (symlink / directory) must be rejected; legacy TypeRegA regular file is accepted.
+	symTar := makeRawTar(t, []rawTarEntry{
+		{name: "Dockerfile", typeflag: tar.TypeSymlink, linkname: "real.df"},
+		{name: "real.df", typeflag: tar.TypeReg, body: "FROM docker.io/library/alpine:latest\n"},
+	})
+	reqSym := httptest.NewRequest(http.MethodPost, "/build", bytes.NewReader(symTar))
+	recSym := httptest.NewRecorder()
+	proxy.ServeHTTP(recSym, reqSym)
+	if recSym.Code == http.StatusOK {
+		t.Fatal("POST /build with symlink Dockerfile tar entry must be rejected")
+	}
+
+	regATar := makeRawTar(t, []rawTarEntry{
+		{name: "Dockerfile", typeflag: tar.TypeRegA, body: "FROM ghcr.io/scclabs/base:v1\n"},
+	})
+	reqRegA := httptest.NewRequest(http.MethodPost, "/build", bytes.NewReader(regATar))
+	recRegA := httptest.NewRecorder()
+	proxy.ServeHTTP(recRegA, reqRegA)
+	if recRegA.Code != http.StatusOK {
+		t.Fatalf("POST /build with TypeRegA Dockerfile: got %d, want 200 (body=%s)", recRegA.Code, recRegA.Body.String())
+	}
+}
+
+func TestArchiveEndpointRejectsPutOnReadOnlyVolumeAndTmpfsMounts(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/containers/ctr-ro/json" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"Mounts":[`+
+				`{"Type":"volume","Destination":"/ro-vol","RW":false},`+
+				`{"Type":"volume","Destination":"/rw-vol","RW":true},`+
+				`{"Type":"tmpfs","Destination":"/ro-tmpfs","RW":false}`+
+				`]}`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	})
+
+	proxy := newTestUnixUpstreamProxy(t, Policy{PodKey: "pod-archive-ro"}, upstream)
+
+	for _, target := range []string{
+		"/v1.45/containers/ctr-ro/archive?path=/ro-vol",
+		"/v1.45/containers/ctr-ro/archive?path=/ro-vol/nested/file.txt",
+		"/v1.45/containers/ctr-ro/archive?path=/ro-tmpfs/secret",
+		"/v1.45/containers/ctr-ro/archive?path=/",
+	} {
+		req := httptest.NewRequest(http.MethodPut, target, strings.NewReader("tarbytes"))
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("PUT %s: got %d, want 403 (body=%s)", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// GET on a read-only non-bind volume mount and PUT on a read-write volume mount remain allowed.
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/v1.45/containers/ctr-ro/archive?path=/ro-vol/nested/file.txt"},
+		{http.MethodPut, "/v1.45/containers/ctr-ro/archive?path=/rw-vol/nested/file.txt"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, strings.NewReader("tarbytes"))
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s: got %d, want 200 (body=%s)", tc.method, tc.target, rec.Code, rec.Body.String())
+		}
+	}
+}

@@ -28,13 +28,16 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -43,8 +46,10 @@ const (
 	// K8sContainerdNamespace is the containerd namespace used by the CRI plugin.
 	K8sContainerdNamespace = "k8s.io"
 
-	containerdListTimeout  = 5 * time.Second
-	containerdPurgeTimeout = 20 * time.Second
+	containerdListTimeout    = 5 * time.Second
+	containerdMeasureTimeout = 15 * time.Second
+	containerdMeasureWorkers = 4
+	containerdPurgeTimeout   = 20 * time.Second
 
 	svcNamespaces = "/containerd.services.namespaces.v1.Namespaces/"
 	svcTasks      = "/containerd.services.tasks.v1.Tasks/"
@@ -708,31 +713,82 @@ func (c *ContainerdClient) purgeOneNamespace(ns string) {
 
 // MeasurePodStorageBytes returns the allocated disk usage of dataDir
 // (deduplicating hardlinks and sparse holes) plus the snapshot usage and
-// content store blob sizes in containerd namespace docker-nri-<podKey>.
-func MeasurePodStorageBytes(containerdSock, podKey, dataDir string) int64 {
+// content store blob sizes in containerd namespace docker-nri-<podKey>, using
+// bounded concurrency and returning a non-nil error if any containerd RPC
+// fails or times out so callers never overwrite cached usage with partial sums.
+func MeasurePodStorageBytes(containerdSock, podKey, dataDir string) (int64, error) {
 	total := measureDirDiskBytes(dataDir)
 	if containerdSock == "" || podKey == "" {
-		return total
+		return total, nil
 	}
 	c, err := containerdClientFor(containerdSock)
 	if err != nil {
-		return total
+		return total, err
 	}
 	ns := ContainerdNamespace(podKey)
-	ctx, cancel := context.WithTimeout(context.Background(), containerdListTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), containerdMeasureTimeout)
 	defer cancel()
+
 	const sn = "overlayfs"
-	if infos, err := c.ListSnapshots(ctx, ns, sn); err == nil {
-		for _, si := range infos {
-			if b, uErr := c.SnapshotUsage(ctx, ns, sn, si.Name); uErr == nil && b > 0 {
-				total += b
-			}
-		}
+	infos, err := c.ListSnapshots(ctx, ns, sn)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return total, err
 	}
-	if contentBytes, err := c.ListContentTotalBytes(ctx, ns); err == nil && contentBytes > 0 {
+	if len(infos) > 0 {
+		workCtx, cancelWork := context.WithCancel(ctx)
+		defer cancelWork()
+
+		var (
+			nextIdx   atomic.Int64
+			snapBytes atomic.Int64
+			errMu     sync.Mutex
+			firstErr  error
+			wg        sync.WaitGroup
+		)
+		workers := min(containerdMeasureWorkers, len(infos))
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(infos) || workCtx.Err() != nil {
+						return
+					}
+					b, uErr := c.SnapshotUsage(workCtx, ns, sn, infos[i].Name)
+					if uErr != nil {
+						if status.Code(uErr) == codes.NotFound {
+							continue
+						}
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = uErr
+							cancelWork()
+						}
+						errMu.Unlock()
+						return
+					}
+					if b > 0 {
+						snapBytes.Add(b)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return total, firstErr
+		}
+		total += snapBytes.Load()
+	}
+
+	contentBytes, err := c.ListContentTotalBytes(ctx, ns)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return total, err
+	}
+	if contentBytes > 0 {
 		total += contentBytes
 	}
-	return total
+	return total, nil
 }
 
 // ContainerdTaskPID returns the init PID of task id in namespace ns, or 0.

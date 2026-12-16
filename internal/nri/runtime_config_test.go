@@ -132,7 +132,9 @@ func TestRuntimeConfigValidationErrors(t *testing.T) {
 		}},
 		{"bad ipv6 cidr", func(c *RuntimeConfig) { c.Daemon.FixedCIDRV6 = "10.0.0.0/8" }},
 		{"bad dns ip", func(c *RuntimeConfig) { c.Daemon.DNS = []string{"not-ip"} }},
-		{"bad mirror url", func(c *RuntimeConfig) { c.Daemon.RegistryMirrors = RegistryMirrorsConfig{LegacyURLs: []string{"ftp://mirror"}} }},
+		{"bad mirror url", func(c *RuntimeConfig) {
+			c.Daemon.RegistryMirrors = RegistryMirrorsConfig{LegacyURLs: []string{"ftp://mirror"}}
+		}},
 		{"crlf in httpProxy", func(c *RuntimeConfig) { c.Daemon.HTTPProxy = "http://proxy:8080\r\nEvil=1" }},
 		{"bad logMaxFile", func(c *RuntimeConfig) { c.Daemon.LogMaxFile = "0" }},
 	}

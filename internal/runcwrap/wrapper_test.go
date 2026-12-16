@@ -589,8 +589,14 @@ func TestNestedPIDNSSelectionPidsCompensationAndEnvSanitization(t *testing.T) {
 	}
 
 	// 4. stripNestedPIDNSEnv removes spoofed vars, appendNestedPIDNSEnv injects them when reaper exists.
+	// When pol.PrivateDir is set, DOCKER_NRI_EMPTY_DIR points to <PrivateDir>/empty so jailed BuildKit
+	// runs succeed even when runtimeRoot (/run/docker-nri) is read-only.
 	optDir := filepath.Join(dir, "opt")
-	runRoot := filepath.Join(dir, "run")
+	roRunRoot := filepath.Join(dir, "ro-run")
+	if err := os.MkdirAll(roRunRoot, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roRunRoot, 0o755) })
 	if err := os.MkdirAll(filepath.Join(optDir, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -607,12 +613,26 @@ func TestNestedPIDNSSelectionPidsCompensationAndEnvSanitization(t *testing.T) {
 	if len(cleaned) != 1 || cleaned[0] != "PATH=/usr/bin" {
 		t.Fatalf("stripNestedPIDNSEnv() = %v, want [PATH=/usr/bin]", cleaned)
 	}
-	injected := appendNestedPIDNSEnv(cleaned, pol, optDir, runRoot)
+	injected := appendNestedPIDNSEnv(cleaned, pol, optDir, roRunRoot)
 	wantParent := envParentPIDNS + "=/proc/5678/ns/pid"
 	wantReaper := envReaperBin + "=" + reaperPath
-	wantEmpty := envEmptyDir + "=" + filepath.Join(runRoot, "empty")
+	wantEmpty := envEmptyDir + "=" + filepath.Join(pol.PrivateDir, "empty")
 	if !slices.Contains(injected, wantParent) || !slices.Contains(injected, wantReaper) || !slices.Contains(injected, wantEmpty) {
-		t.Fatalf("appendNestedPIDNSEnv() = %v, missing expected vars", injected)
+		t.Fatalf("appendNestedPIDNSEnv() = %v, missing expected vars (wantEmpty=%q)", injected, wantEmpty)
+	}
+	info, err := os.Stat(filepath.Join(pol.PrivateDir, "empty"))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("stat <PrivateDir>/empty = (%v, %v), want directory", info, err)
+	}
+
+	// Fallback when PrivateDir is unset: uses <runRoot>/empty.
+	runRoot := filepath.Join(dir, "run")
+	polNoPriv := pol
+	polNoPriv.PrivateDir = ""
+	injectedFallback := appendNestedPIDNSEnv(cleaned, polNoPriv, optDir, runRoot)
+	wantFallbackEmpty := envEmptyDir + "=" + filepath.Join(runRoot, "empty")
+	if !slices.Contains(injectedFallback, wantFallbackEmpty) {
+		t.Fatalf("appendNestedPIDNSEnv(no PrivateDir) = %v, missing %q", injectedFallback, wantFallbackEmpty)
 	}
 }
 

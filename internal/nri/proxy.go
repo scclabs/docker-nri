@@ -88,30 +88,32 @@ type PodProxy struct {
 	mu     sync.Mutex
 	policy Policy
 
-	daemonSock    string
-	guestSock     string
-	listener      net.Listener
-	server        *http.Server
-	transport     *http.Transport
-	reverseProxy  *httputil.ReverseProxy
-	daemonClient  *http.Client
-	readyMu       sync.Mutex
-	ready         bool
-	readyEpoch    uint64 // incremented by ResetReady; guards stale MarkReady (B1)
-	readyCh       chan struct{}
-	closedCh      chan struct{}
-	closeCtx      context.Context
-	closeCancel   context.CancelFunc
-	closeOnce     sync.Once
-	readyTimeout  time.Duration
-	Logf          func(format string, args ...any)
-	StageBindFn   StageBindFunc
-	UnmountBindFn func(stagePath string) error
-	MeasureFn     func(policy Policy) int64
-	StatfsFn      func(dataDir string) (used, limit, avail int64, ok bool)
-	Metrics       *Metrics
-	Audit         *AuditLogger
-	OnDemandSpawn func() error
+	daemonSock       string
+	guestSock        string
+	listener         net.Listener
+	server           *http.Server
+	transport        *http.Transport
+	reverseProxy     *httputil.ReverseProxy
+	daemonClient     *http.Client
+	readyMu          sync.Mutex
+	ready            bool
+	readyEpoch       uint64 // incremented by ResetReady; guards stale MarkReady (B1)
+	readyCh          chan struct{}
+	closedCh         chan struct{}
+	closeCtx         context.Context
+	closeCancel      context.CancelFunc
+	closeOnce        sync.Once
+	readyTimeout     time.Duration
+	Logf             func(format string, args ...any)
+	StageBindFn      StageBindFunc
+	UnmountBindFn    func(stagePath string) error
+	MeasureFn        func(policy Policy) int64
+	MeasureErrFn     func(policy Policy) (int64, error)
+	StatfsFn         func(dataDir string) (used, limit, avail int64, ok bool)
+	QuotaGuestDirsFn func() []string
+	Metrics          *Metrics
+	Audit            *AuditLogger
+	OnDemandSpawn    func() error
 	// BindsSubdir is this attachment's directory beneath <privateDir>/binds
 	// ("" for legacy attachments recovered from the shared v0.3 layout).
 	BindsSubdir string
@@ -124,11 +126,9 @@ type PodProxy struct {
 
 	// Cached storage usage: lock-free reads on the request hot path; unknown
 	// usage is treated as 0 while an asynchronous refresh is in flight.
+	// Shared across sibling attachments of the same Pod via ShareQuotaState.
 	storageLimitBytes atomic.Int64
-	usageKnown        atomic.Bool
-	usageRefreshing   atomic.Bool
-	usageCachedAt     atomic.Int64 // UnixNano
-	usageBytes        atomic.Int64
+	*SharedQuotaState
 
 	// Coalesced staged-bind reconciliation state.
 	reconcileRunning bool
@@ -136,15 +136,26 @@ type PodProxy struct {
 
 	// Staged bind reference tracking (lazily allocated on first bind).
 	stagedPaths      map[string]string           // bindKey -> stagedHostPath
-	stagedByRaw      map[string]cachedStagedBind // rawSrc -> cached {key, stagePath}
+	stagedRW         map[string]bool             // bindKey -> verified for read-write
+	stagedByRaw      map[string]cachedStagedBind // rawSrc -> cached {key, stagePath, verifiedRW}
 	pendingCounts    map[string]int              // bindKey -> in-flight create requests
 	containerBinds   map[string][]string         // containerID -> []bindKey
 	persistedSources map[string]string           // bindKey -> normalized container path (persistent mode)
 }
 
+// SharedQuotaState holds the atomic storage quota cache shared across all
+// attachment proxies of a single Pod.
+type SharedQuotaState struct {
+	usageKnown      atomic.Bool
+	usageRefreshing atomic.Bool
+	usageCachedAt   atomic.Int64 // UnixNano
+	usageBytes      atomic.Int64
+}
+
 type cachedStagedBind struct {
-	key       string
-	stagePath string
+	key        string
+	stagePath  string
+	verifiedRW bool
 }
 
 // ShareCreateSlots makes this proxy share the Pod-wide in-flight create
@@ -155,24 +166,33 @@ func (p *PodProxy) ShareCreateSlots(c *atomic.Int32) {
 	}
 }
 
+// ShareQuotaState makes this proxy share the Pod-wide storage usage cache and
+// refresh coalescing lock with sibling attachment proxies (call before serving).
+func (p *PodProxy) ShareQuotaState(q *SharedQuotaState) {
+	if q != nil {
+		p.SharedQuotaState = q
+	}
+}
+
 // NewPodProxy initializes a per-Pod ReverseProxy targeting daemonSock.
 // Upstream HTTP transport and staged-bind maps are allocated lazily on first
 // use so dormant (lazy-start / idle-stopped) sandboxes occupy minimal heap.
 func NewPodProxy(policy Policy, guestSock, daemonSock string) *PodProxy {
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	p := &PodProxy{
-		policy:        policy,
-		daemonSock:    daemonSock,
-		guestSock:     guestSock,
-		readyCh:       make(chan struct{}),
-		closedCh:      make(chan struct{}),
-		closeCtx:      closeCtx,
-		closeCancel:   closeCancel,
-		readyTimeout:  35 * time.Second,
-		StageBindFn:   StageContainerBind,
-		UnmountBindFn: UnmountStagedBind,
-		StatfsFn:      StatfsVolumeBytes,
-		createSlots:   new(atomic.Int32),
+		policy:           policy,
+		daemonSock:       daemonSock,
+		guestSock:        guestSock,
+		readyCh:          make(chan struct{}),
+		closedCh:         make(chan struct{}),
+		closeCtx:         closeCtx,
+		closeCancel:      closeCancel,
+		readyTimeout:     35 * time.Second,
+		StageBindFn:      StageContainerBind,
+		UnmountBindFn:    UnmountStagedBind,
+		StatfsFn:         StatfsVolumeBytes,
+		createSlots:      new(atomic.Int32),
+		SharedQuotaState: new(SharedQuotaState),
 	}
 	p.storageLimitBytes.Store(policy.StorageLimitBytes)
 	p.lastActivity.Store(time.Now().UnixNano())
@@ -278,6 +298,7 @@ func (p *PodProxy) UpdatePolicy(pol Policy) {
 	p.policy = pol
 	p.storageLimitBytes.Store(pol.StorageLimitBytes)
 	p.stagedByRaw = nil
+	p.stagedRW = nil
 	hasListener := p.listener != nil
 	p.mu.Unlock()
 	if hasListener {
@@ -1127,21 +1148,65 @@ func (p *PodProxy) invalidateUsageCache() {
 }
 
 // RefreshQuotaSync computes current Pod storage quota metrics synchronously and
-// atomically writes <GuestDir>/quota.json when GuestDir is configured.
+// atomically writes <GuestDir>/quota.json when GuestDir is configured. If an
+// ephemeral containerd measurement fails or times out, the previously cached
+// usageBytes is preserved instead of overwriting it with a partial sum.
 func (p *PodProxy) RefreshQuotaSync() QuotaStatus {
 	p.mu.Lock()
 	pol := p.policy
 	measureFn := p.MeasureFn
+	measureErrFn := p.MeasureErrFn
 	statfsFn := p.StatfsFn
+	guestDirsFn := p.QuotaGuestDirsFn
 	p.mu.Unlock()
 
-	qs := computeQuotaStatus(pol, measureFn, statfsFn)
+	qs, measureErr := computeQuotaStatus(pol, measureFn, measureErrFn, statfsFn)
+	if measureErr != nil {
+		p.logf("Warning: measure Pod storage failed pod=%s: %v", pol.PodKey, measureErr)
+		p.usageCachedAt.Store(time.Now().UnixNano())
+		if p.usageKnown.Load() {
+			kept := p.usageBytes.Load()
+			qs.UsedBytes = kept
+			if pol.StorageLimitBytes > 0 {
+				qs.AvailableBytes = max(pol.StorageLimitBytes-kept, 0)
+			}
+			p.writeQuotaFiles(pol.GuestDir, guestDirsFn, qs)
+		}
+		return qs
+	}
+
 	p.usageBytes.Store(qs.UsedBytes)
 	p.usageCachedAt.Store(time.Now().UnixNano())
 	p.usageKnown.Store(true)
 
-	writeQuotaFile(pol.GuestDir, qs)
+	p.writeQuotaFiles(pol.GuestDir, guestDirsFn, qs)
 	return qs
+}
+
+func (p *PodProxy) writeQuotaFiles(primaryGuestDir string, guestDirsFn func() []string, qs QuotaStatus) {
+	if guestDirsFn != nil {
+		seen := map[string]struct{}{}
+		for _, d := range guestDirsFn() {
+			if d == "" {
+				continue
+			}
+			cd := filepath.Clean(d)
+			if _, dup := seen[cd]; dup {
+				continue
+			}
+			seen[cd] = struct{}{}
+			writeQuotaFile(cd, qs)
+		}
+		if primaryGuestDir != "" {
+			if cd := filepath.Clean(primaryGuestDir); cd != "" {
+				if _, dup := seen[cd]; !dup {
+					writeQuotaFile(cd, qs)
+				}
+			}
+		}
+		return
+	}
+	writeQuotaFile(primaryGuestDir, qs)
 }
 
 // RefreshQuotaAsync schedules a background quota refresh (coalesced).
@@ -1152,7 +1217,7 @@ func (p *PodProxy) triggerAsyncQuotaRefresh() {
 		return
 	}
 	p.mu.Lock()
-	hasFn := p.MeasureFn != nil
+	hasFn := p.MeasureFn != nil || p.MeasureErrFn != nil
 	p.mu.Unlock()
 	if !hasFn || !p.usageRefreshing.CompareAndSwap(false, true) {
 		return
@@ -1166,8 +1231,9 @@ func (p *PodProxy) triggerAsyncQuotaRefresh() {
 func computeQuotaStatus(
 	pol Policy,
 	measureFn func(Policy) int64,
+	measureErrFn func(Policy) (int64, error),
 	statfsFn func(string) (int64, int64, int64, bool),
-) QuotaStatus {
+) (QuotaStatus, error) {
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	if pol.PersistentData {
 		qs := QuotaStatus{Mode: "persistent", UpdatedAt: nowStr}
@@ -1178,10 +1244,17 @@ func computeQuotaStatus(
 				qs.AvailableBytes = avail
 			}
 		}
-		return qs
+		return qs, nil
 	}
-	var used int64
-	if measureFn != nil {
+	var (
+		used int64
+		mErr error
+	)
+	if measureErrFn != nil {
+		var rawUsed int64
+		rawUsed, mErr = measureErrFn(pol)
+		used = max(rawUsed, 0)
+	} else if measureFn != nil {
 		used = max(measureFn(pol), 0)
 	}
 	var avail int64
@@ -1194,7 +1267,7 @@ func computeQuotaStatus(
 		LimitBytes:     pol.StorageLimitBytes,
 		AvailableBytes: avail,
 		UpdatedAt:      nowStr,
-	}
+	}, mErr
 }
 
 func writeQuotaFile(guestDir string, qs QuotaStatus) {
@@ -1631,8 +1704,8 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 	delete(hc, "Devices")
 
 	var stagedKeys []string
-	stageOne := func(rawSrc string) (string, error) {
-		key, hostPath, err := p.acquireStagedBind(pol, rawSrc)
+	stageOne := func(rawSrc string, readOnly bool) (string, error) {
+		key, hostPath, err := p.acquireStagedBind(pol, rawSrc, readOnly)
 		if err != nil {
 			return "", err
 		}
@@ -1655,18 +1728,17 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 			if !ok {
 				return nil, stagedKeys, http.StatusBadRequest, newPolicyError(http.StatusBadRequest, "forbidden_bind", errors.New("docker-nri: HostConfig.Binds entry must be string"))
 			}
+			rawSrc, rest, hasColon := strings.Cut(specStr, ":")
+			if hasColon && strings.HasPrefix(rawSrc, "/") {
+				_, rawOpts, _ := strings.Cut(rest, ":")
+				if err := isNonRootForbiddenRWBind(pol, rawSrc, bindOptsHasRO(rawOpts)); err != nil {
+					return nil, stagedKeys, extractPolicyStatus(err, http.StatusForbidden), err
+				}
+			}
 			newSpec, _, bErr := rewriteBindSpec(specStr, stageOne)
 			if bErr != nil {
-				return nil, stagedKeys, http.StatusBadRequest, newPolicyError(http.StatusBadRequest, "forbidden_bind", bErr)
-			}
-			if pol.ContainerUID != 0 {
-				rawSrc, rest, hasColon := strings.Cut(specStr, ":")
-				if hasColon && strings.HasPrefix(rawSrc, "/") {
-					_, rawOpts, _ := strings.Cut(rest, ":")
-					if err := isNonRootForbiddenRWBind(pol, rawSrc, bindOptsHasRO(rawOpts)); err != nil {
-						return nil, stagedKeys, extractPolicyStatus(err, http.StatusForbidden), err
-					}
-				}
+				status := extractPolicyStatus(bErr, http.StatusBadRequest)
+				return nil, stagedKeys, status, newPolicyError(status, extractPolicyReason(bErr, "forbidden_bind"), bErr)
 			}
 			rewrittenBinds = append(rewrittenBinds, newSpec)
 		}
@@ -1726,9 +1798,10 @@ func (p *PodProxy) rewriteContainerCreate(pol Policy, payload map[string]any) (m
 				if err := isNonRootForbiddenRWBind(pol, src, ro); err != nil {
 					return nil, stagedKeys, extractPolicyStatus(err, http.StatusForbidden), err
 				}
-				stagedPath, sErr := stageOne(src)
+				stagedPath, sErr := stageOne(src, ro)
 				if sErr != nil {
-					return nil, stagedKeys, http.StatusBadRequest, newPolicyError(http.StatusBadRequest, "forbidden_bind", sErr)
+					status := extractPolicyStatus(sErr, http.StatusBadRequest)
+					return nil, stagedKeys, status, newPolicyError(status, extractPolicyReason(sErr, "forbidden_bind"), sErr)
 				}
 				m["Source"] = stagedPath
 				if bindOpts, ok := m["BindOptions"].(map[string]any); ok {
@@ -2244,7 +2317,7 @@ func rewritePIDMode(pol Policy, payload, hc map[string]any) error {
 		delete(hc, "PidMode")
 		return nil
 	case strings.EqualFold(mode, "host"):
-		if pol.ContainerUID != 0 {
+		if pol.EffectiveClientUID() != 0 {
 			return newPolicyError(http.StatusForbidden, "nonroot_host_pid",
 				errors.New("docker-nri: host PID namespace (--pid=host) is forbidden for non-root workloads"))
 		}
@@ -2636,7 +2709,7 @@ func toInt64(v any) (int64, bool) {
 	}
 }
 
-func rewriteBindSpec(specStr string, stageOne func(string) (string, error)) (string, string, error) {
+func rewriteBindSpec(specStr string, stageOne func(string, bool) (string, error)) (string, string, error) {
 	src, rest, hasColon := strings.Cut(specStr, ":")
 	if !hasColon {
 		// Anonymous target path (e.g. "/data").
@@ -2652,7 +2725,7 @@ func rewriteBindSpec(specStr string, stageOne func(string) (string, error)) (str
 		}
 		return specStr, dst, nil
 	}
-	stagedSrc, err := stageOne(src)
+	stagedSrc, err := stageOne(src, hasOpts && bindOptsHasRO(opts))
 	if err != nil {
 		return "", "", err
 	}
@@ -2885,9 +2958,10 @@ func injectVoidNvidiaEnv(payload map[string]any) {
 	payload["Env"] = filtered
 }
 
-// bindStageRequest builds the staging request for rawSrc from pol, forbidding
-// every docker-nri managed container path plus operator-configured prefixes.
-func bindStageRequest(pol Policy, rawSrc, stageName string) BindStageRequest {
+// buildBindStageRequest builds the staging request for rawSrc from pol, forbidding
+// every docker-nri managed container path plus operator-configured prefixes and
+// enforcing EffectiveClientUID/EffectiveClientGID for DAC and directory creation.
+func buildBindStageRequest(pol Policy, rawSrc, stageName string, readOnly bool) BindStageRequest {
 	forbidden := pol.ForbiddenBindPrefixes
 	if pol.MountPath != "" && !slices.Contains(forbidden, pol.MountPath) {
 		forbidden = append(slices.Clip(forbidden), pol.MountPath)
@@ -2895,6 +2969,12 @@ func bindStageRequest(pol Policy, rawSrc, stageName string) BindStageRequest {
 	hostForbidden := []string{DefaultHostOptDir, DefaultDataRoot}
 	if pol.PrivateDir != "" {
 		hostForbidden = append(hostForbidden, filepath.Dir(filepath.Dir(pol.PrivateDir)))
+	}
+	effUID := pol.EffectiveClientUID()
+	effGID := pol.EffectiveClientGID()
+	var groups []uint32
+	if effUID == pol.ContainerUID {
+		groups = pol.ContainerGroups
 	}
 	return BindStageRequest{
 		WorkloadPID:        pol.WorkloadPID,
@@ -2904,17 +2984,20 @@ func bindStageRequest(pol Policy, rawSrc, stageName string) BindStageRequest {
 		StageName:          stageName,
 		Forbidden:          forbidden,
 		HostForbidden:      hostForbidden,
-		UID:                pol.ContainerUID,
-		GID:                pol.ContainerGID,
-		Groups:             pol.ContainerGroups,
+		UID:                effUID,
+		GID:                effGID,
+		Groups:             groups,
+		ReadOnly:           readOnly,
 	}
 }
 
 // acquireStagedBind stages rawSrc (or reuses an already staged mount for the
 // same canonical path) and takes a pending reference on it.
-func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string, error) {
+func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string, readOnly bool) (string, string, error) {
+	needRWCheck := pol.EffectiveClientUID() != 0 && !readOnly
 	p.mu.Lock()
 	if ce, ok := p.stagedByRaw[rawSrc]; ok &&
+		(!needRWCheck || ce.verifiedRW) &&
 		pol.MountPath == p.policy.MountPath &&
 		len(pol.ForbiddenBindPrefixes) == len(p.policy.ForbiddenBindPrefixes) {
 		if p.pendingCounts == nil {
@@ -2937,12 +3020,12 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 	}
 	key := CanonicalBindKey(cleaned)
 	p.mu.Lock()
-	if stagePath, ok := p.stagedPaths[key]; ok {
-		// Cached fast path: the canonical path is already staged for this attachment.
+	if stagePath, ok := p.stagedPaths[key]; ok && (!needRWCheck || p.stagedRW[key]) {
+		// Cached fast path: the canonical path is already staged (and RW-verified when required).
 		if p.stagedByRaw == nil {
 			p.stagedByRaw = map[string]cachedStagedBind{}
 		}
-		p.stagedByRaw[rawSrc] = cachedStagedBind{key: key, stagePath: stagePath}
+		p.stagedByRaw[rawSrc] = cachedStagedBind{key: key, stagePath: stagePath, verifiedRW: p.stagedRW[key]}
 		if p.pendingCounts == nil {
 			p.pendingCounts = map[string]int{}
 		}
@@ -2953,19 +3036,30 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 	stageFn := p.StageBindFn
 	p.mu.Unlock()
 
-	rawKey, stagePath, _, err := stageFn(bindStageRequest(pol, cleaned, ""))
+	rawKey, stagePath, _, err := stageFn(buildBindStageRequest(pol, cleaned, "", readOnly))
 	if err != nil {
+		var ppe *proxyPolicyError
+		if errors.As(err, &ppe) {
+			return "", "", err
+		}
 		return "", "", fmt.Errorf("docker-nri: %w", err)
 	}
+	verifiedRW := !readOnly || pol.EffectiveClientUID() == 0
 	p.mu.Lock()
 	if p.stagedPaths == nil {
 		p.stagedPaths = map[string]string{}
 	}
+	if p.stagedRW == nil {
+		p.stagedRW = map[string]bool{}
+	}
 	p.stagedPaths[rawKey] = stagePath
+	if verifiedRW {
+		p.stagedRW[rawKey] = true
+	}
 	if p.stagedByRaw == nil {
 		p.stagedByRaw = map[string]cachedStagedBind{}
 	}
-	ce := cachedStagedBind{key: rawKey, stagePath: stagePath}
+	ce := cachedStagedBind{key: rawKey, stagePath: stagePath, verifiedRW: p.stagedRW[rawKey]}
 	p.stagedByRaw[rawSrc] = ce
 	p.stagedByRaw[cleaned] = ce
 	if p.pendingCounts == nil {
@@ -2987,6 +3081,7 @@ func (p *PodProxy) acquireStagedBind(pol Policy, rawSrc string) (string, string,
 
 func (p *PodProxy) deleteStagedKeyLocked(key string) {
 	delete(p.stagedPaths, key)
+	delete(p.stagedRW, key)
 	for raw, ce := range p.stagedByRaw {
 		if ce.key == key {
 			delete(p.stagedByRaw, raw)
@@ -3055,7 +3150,7 @@ func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 		if ctrPath == "" {
 			continue
 		}
-		rawKey, stagePath, _, sErr := stageFn(bindStageRequest(pol, ctrPath, name))
+		rawKey, stagePath, _, sErr := stageFn(buildBindStageRequest(pol, ctrPath, name, true))
 		if sErr != nil {
 			p.logf("Warning: could not restage persistent bind %q for pod=%s: %v", ctrPath, pol.PodKey, sErr)
 			continue
@@ -3073,6 +3168,7 @@ func (p *PodProxy) RestagePersistedBinds(pol Policy) {
 		p.persistedSources = map[string]string{}
 	}
 	p.stagedByRaw = nil
+	p.stagedRW = nil
 	for key, pair := range staged {
 		p.stagedPaths[key] = pair[0]
 		p.persistedSources[key] = pair[1]

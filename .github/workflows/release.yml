@@ -12,7 +12,30 @@ env:
   CHART_REPOSITORY: oci://ghcr.io/scclabs/charts
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test -race ./...
+
+      - name: Helm lint
+        run: helm lint charts/docker-nri
+
   image:
+    needs: verify
     permissions:
       contents: read
       packages: write

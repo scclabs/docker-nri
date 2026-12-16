@@ -33,6 +33,7 @@ type BindStageRequest struct {
 	HostForbidden      []string
 	UID, GID           uint32
 	Groups             []uint32
+	ReadOnly           bool
 }
 
 func EnsureSharedRuntimeRoot(string) error { return errLinuxOnly }

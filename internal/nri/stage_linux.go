@@ -432,9 +432,12 @@ type BindStageRequest struct {
 	Forbidden []string
 	// HostForbidden lists host paths the resolved source may never reach.
 	HostForbidden []string
-	// UID/GID/Groups are the workload credentials used to create missing directories.
+	// UID/GID/Groups are the workload credentials used to create missing directories
+	// and enforce DAC read/search checks for non-root outer clients.
 	UID, GID uint32
 	Groups   []uint32
+	// ReadOnly reports whether the inner-container bind mount is read-only (:ro).
+	ReadOnly bool
 }
 
 // StageContainerBind resolves req.RawSrc strictly inside /proc/<pid>/root via
@@ -568,10 +571,19 @@ func checkSubmounts(mountInfo []byte, containerPath string, forbidden []string) 
 }
 
 func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string) (bool, error) {
-	// Fast path: already staged (e.g. the same path reused by another inner container).
-	if isMountPointFast(stagePath) {
+	// Fast path for root clients: already staged (e.g. reused by another inner container).
+	// Non-root clients always verify post-symlink checkPath and DAC permissions first so
+	// an earlier :ro mount of a symlink (/tmp/link -> /etc) cannot bypass :rw checks.
+	alreadyMounted := isMountPointFast(stagePath)
+	if alreadyMounted && req.UID == 0 {
 		return false, nil
 	}
+	var existingStageSt unix.Stat_t
+	var haveExistingStageSt bool
+	if alreadyMounted {
+		haveExistingStageSt = unix.Stat(stagePath, &existingStageSt) == nil
+	}
+
 	origMntFD, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return false, fmt.Errorf("open daemon mntns: %w", err)
@@ -635,6 +647,12 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 		_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
 		return false, fmt.Errorf("fstat resolved bind source %q: %w", req.RawSrc, err)
 	}
+	if req.UID != 0 {
+		if dacErr := verifyBindSourceDAC(rootFD, cleaned, st, req.UID, req.GID, req.Groups); dacErr != nil {
+			_ = unix.Setns(origMntFD, unix.CLONE_NEWNS)
+			return false, dacErr
+		}
+	}
 	isDir := (st.Mode & unix.S_IFMT) == unix.S_IFDIR
 
 	var rootSt unix.Stat_t
@@ -643,17 +661,24 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 		isContainerRoot = true
 	}
 
-	openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
-	if !isContainerRoot {
-		openTreeFlags |= uint(unix.AT_RECURSIVE)
+	sameExistingInode := alreadyMounted && haveExistingStageSt && existingStageSt.Dev == st.Dev && existingStageSt.Ino == st.Ino
+	treeFD := -1
+	var treeErr error
+	if !sameExistingInode {
+		openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC | unix.AT_EMPTY_PATH)
+		if !isContainerRoot {
+			openTreeFlags |= uint(unix.AT_RECURSIVE)
+		}
+		treeFD, treeErr = unix.OpenTree(targetFD, "", openTreeFlags)
 	}
-	treeFD, err := unix.OpenTree(targetFD, "", openTreeFlags)
 	// Always restore the daemon MountNS immediately after open_tree so host /proc is active.
 	restoreErr := unix.Setns(origMntFD, unix.CLONE_NEWNS)
-	if err != nil {
-		return false, fmt.Errorf("open_tree %q: %w", req.RawSrc, err)
+	if treeErr != nil {
+		return false, fmt.Errorf("open_tree %q: %w", req.RawSrc, treeErr)
 	}
-	defer func() { _ = unix.Close(treeFD) }()
+	if treeFD >= 0 {
+		defer func() { _ = unix.Close(treeFD) }()
+	}
 	if restoreErr != nil {
 		return false, fmt.Errorf("restore daemon mntns: %w", restoreErr)
 	}
@@ -674,6 +699,11 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 	if _, vErr := ValidateBindSourcePath(checkPath, req.Forbidden); vErr != nil {
 		return false, vErr
 	}
+	if req.UID != 0 && !req.ReadOnly {
+		if rwErr := IsNonRootForbiddenRWBindPath(checkPath); rwErr != nil {
+			return false, rwErr
+		}
+	}
 	if !isContainerRoot && len(mountInfo) > 0 {
 		if sErr := checkSubmounts(mountInfo, checkPath, req.Forbidden); sErr != nil {
 			return false, sErr
@@ -684,6 +714,12 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 		if cleanedPfx != "" && cleanedPfx != "/" && cleanedPfx != "." && pathHasPrefix(resolvedLink, cleanedPfx) {
 			return false, fmt.Errorf("bind-mounting %q (resolved to %q) is forbidden", req.RawSrc, resolvedLink)
 		}
+	}
+	if sameExistingInode {
+		return false, nil
+	}
+	if alreadyMounted {
+		_ = unix.Unmount(stagePath, unix.MNT_DETACH)
 	}
 
 	if err := os.MkdirAll(req.BindsDir, 0o700); err != nil {
@@ -720,12 +756,71 @@ func stageContainerBindOnWorker(req BindStageRequest, cleaned, stagePath string)
 	return true, nil
 }
 
+// verifyBindSourceDAC enforces real Linux kernel DAC read/search permission on
+// cleanedAbsPath beneath rootFD under setFSCreds(uid, gid, groups) (where
+// setfsuid(0 -> non-zero) clears CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH),
+// preventing a non-root client from bind-mounting 0700 /root or 0600 /etc/shadow.
+func verifyBindSourceDAC(rootFD int, cleanedAbsPath string, targetSt unix.Stat_t, uid, gid uint32, groups []uint32) error {
+	if uid == 0 {
+		return nil
+	}
+	if err := setFSCreds(uid, gid, groups); err != nil {
+		return err
+	}
+	defer restoreFSCreds()
+
+	rel := strings.TrimPrefix(cleanedAbsPath, "/")
+	if rel == "" {
+		rel = "."
+	}
+	dacFD, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		// Linux vfs_open returns ENXIO on S_IFSOCK only after path traversal and
+		// may_open(MAY_READ) DAC checks have succeeded.
+		if errors.Is(err, unix.ENXIO) && (targetSt.Mode&unix.S_IFMT) == unix.S_IFSOCK {
+			return nil
+		}
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+			return newPolicyError(403, "nonroot_dac_denied",
+				fmt.Errorf("docker-nri: non-root client (uid=%d) lacks read/search permission on bind source %q: %w", uid, cleanedAbsPath, err))
+		}
+		return fmt.Errorf("verify DAC on bind source %q: %w", cleanedAbsPath, err)
+	}
+	var dacSt unix.Stat_t
+	statErr := unix.Fstat(dacFD, &dacSt)
+	_ = unix.Close(dacFD)
+	if statErr != nil {
+		return fmt.Errorf("fstat DAC handle for %q: %w", cleanedAbsPath, statErr)
+	}
+	if dacSt.Dev != targetSt.Dev || dacSt.Ino != targetSt.Ino {
+		return fmt.Errorf("bind source %q changed during resolution", cleanedAbsPath)
+	}
+	return nil
+}
+
+func wrapNonRootOpenErr(uid uint32, cleanedAbsPath, action string, err error) error {
+	if uid != 0 && (errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM)) {
+		return newPolicyError(403, "nonroot_dac_denied",
+			fmt.Errorf("docker-nri: non-root client (uid=%d) cannot %s %q: %w", uid, action, cleanedAbsPath, err))
+	}
+	return fmt.Errorf("%s %q in container root: %w", action, cleanedAbsPath, err)
+}
+
 // openOrCreateInRoot resolves cleanedAbsPath beneath rootFD, creating missing
-// directory components. For non-root workloads (uid != 0) each mkdirat runs
-// under setfsuid/setfsgid(uid, gid) so the kernel's own DAC checks decide
-// whether the workload user could have created it (EACCES otherwise) and new
-// directories are owned by the workload user, never by host root.
+// directory components. For non-root workloads (uid != 0) every path lookup and
+// mkdirat runs under setfsuid/setfsgid(uid, gid) so the kernel's own DAC checks
+// decide whether the workload user can traverse/create it (EACCES otherwise)
+// and new directories are owned by the workload user, never by host root.
 func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32, groups []uint32) (int, error) {
+	if uid != 0 {
+		if err := setFSCreds(uid, gid, groups); err != nil {
+			return -1, err
+		}
+		defer restoreFSCreds()
+	}
 	rel := strings.TrimPrefix(cleanedAbsPath, "/")
 	if rel == "" {
 		rel = "."
@@ -739,7 +834,7 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32, grou
 		return fd, nil
 	}
 	if !errors.Is(err, unix.ENOENT) {
-		return -1, fmt.Errorf("resolve %q in container root: %w", cleanedAbsPath, err)
+		return -1, wrapNonRootOpenErr(uid, cleanedAbsPath, "resolve", err)
 	}
 
 	parts := strings.Split(rel, "/")
@@ -767,34 +862,23 @@ func openOrCreateInRoot(rootFD int, cleanedAbsPath string, uid, gid uint32, grou
 			})
 			if openDirErr != nil {
 				_ = unix.Close(curFD)
-				return -1, fmt.Errorf("open parent dir for %q: %w", cleanedAbsPath, openDirErr)
+				return -1, wrapNonRootOpenErr(uid, cleanedAbsPath, "open parent dir for", openDirErr)
 			}
-			mkErr := mkdiratAs(dirFD, part, uid, gid, groups)
+			mkErr := unix.Mkdirat(dirFD, part, 0o755)
 			_ = unix.Close(dirFD)
 			if mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
 				_ = unix.Close(curFD)
-				return -1, fmt.Errorf("mkdir %q in container root: %w", cleanedAbsPath, mkErr)
+				return -1, wrapNonRootOpenErr(uid, cleanedAbsPath, "mkdir", mkErr)
 			}
 			nextFD, stepErr = unix.Openat2(rootFD, built, how)
 		}
 		_ = unix.Close(curFD)
 		if stepErr != nil {
-			return -1, fmt.Errorf("resolve %q in container root: %w", cleanedAbsPath, stepErr)
+			return -1, wrapNonRootOpenErr(uid, cleanedAbsPath, "resolve", stepErr)
 		}
 		curFD = nextFD
 	}
 	return curFD, nil
-}
-
-func mkdiratAs(dirFD int, name string, uid, gid uint32, groups []uint32) error {
-	if uid == 0 {
-		return unix.Mkdirat(dirFD, name, 0o755)
-	}
-	if err := setFSCreds(uid, gid, groups); err != nil {
-		return err
-	}
-	defer restoreFSCreds()
-	return unix.Mkdirat(dirFD, name, 0o755)
 }
 
 // UnmountStagedBind detaches and deletes a single staged bind mount.

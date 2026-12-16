@@ -1,6 +1,7 @@
 {{- $image := printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}
-{{- $nriDir := dir .Values.nriSocketPath }}
-{{- $ctrdDir := dir .Values.containerdSocketPath }}
+{{- $nriDir := clean (dir .Values.nriSocketPath) }}
+{{- $ctrdDir := clean (dir .Values.containerdSocketPath) }}
+{{- $dedupCtrdSock := eq $ctrdDir $nriDir }}
 {{- $hasCertFiles := false }}
 {{- range $host, $files := .Values.registryCerts }}
   {{- range $file, $content := $files }}
@@ -99,8 +100,10 @@ spec:
           volumeMounts:
             - name: nri-socket
               mountPath: {{ $nriDir }}
+            {{- if not $dedupCtrdSock }}
             - name: containerd-socket
               mountPath: {{ $ctrdDir }}
+            {{- end }}
             - name: cgroup
               mountPath: /sys/fs/cgroup
             - name: opt-dir
@@ -132,10 +135,12 @@ spec:
           hostPath:
             path: {{ $nriDir }}
             type: Directory
+        {{- if not $dedupCtrdSock }}
         - name: containerd-socket
           hostPath:
             path: {{ $ctrdDir }}
             type: Directory
+        {{- end }}
         - name: cgroup
           hostPath:
             path: /sys/fs/cgroup

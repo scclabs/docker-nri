@@ -1697,3 +1697,333 @@ func eagerTestRuntimeConfig() *RuntimeConfig {
 	rc.Lifecycle.DefaultLazyStart = false
 	return rc
 }
+
+func writeSyntheticProcIdentity(t *testing.T, procRoot string, pid int, startTicks uint64, uid, gid uint32, capBndHex, capPrmHex string, oomAdj int, nofileHard uint64) {
+	t.Helper()
+	pidDir := filepath.Join(procRoot, strconv.Itoa(pid))
+	if err := os.MkdirAll(filepath.Join(pidDir, "root", "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// /proc/<pid>/stat: pid (comm) S + 19 integer fields where field 22 (1-based) = index 19 after ') ' is starttime.
+	fields := make([]string, 30)
+	fields[0] = "S"
+	for i := 1; i < len(fields); i++ {
+		fields[i] = "0"
+	}
+	fields[19] = strconv.FormatUint(startTicks, 10)
+	statLine := fmt.Sprintf("%d (app) %s\n", pid, strings.Join(fields, " "))
+	if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(statLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	status := fmt.Sprintf("Name:\tapp\nUid:\t%d\t%d\t%d\t%d\nGid:\t%d\t%d\t%d\t%d\nGroups:\t%d\nCapPrm:\t%s\nCapBnd:\t%s\n",
+		uid, uid, uid, uid, gid, gid, gid, gid, gid, capPrmHex, capBndHex)
+	if err := os.WriteFile(filepath.Join(pidDir, "status"), []byte(status), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pidDir, "oom_score_adj"), []byte(fmt.Sprintf("%d\n", oomAdj)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	limits := fmt.Sprintf("Limit                     Soft Limit           Hard Limit           Units\nMax open files            1024                 %-20d files\n", nofileHard)
+	if err := os.WriteFile(filepath.Join(pidDir, "limits"), []byte(limits), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMultiContainerPromotionRefreshesBoundaryAndPrecreatesPrivateEmptyDir(t *testing.T) {
+	dir := newShortTempDir(t, "dnri-lc-prom-")
+	podRel := "/kubepods.slice/pod-prom.slice"
+	c1Rel := podRel + "/c1.scope"
+	c2Rel := podRel + "/c2.scope"
+	procRoot, cgRoot := setupSyntheticProcAndCgroup(t, dir, 6101, podRel, c1Rel, 2<<30, 200000, 100000, 2048)
+	_, _ = setupSyntheticProcAndCgroup(t, dir, 6202, podRel, c2Rel, 6<<30, 600000, 100000, 4096)
+
+	writeSyntheticProcIdentity(t, procRoot, 6101, 11111, 0, 0, "00000000a80425fb", "00000000a80425fb", 100, 65536)
+	writeSyntheticProcIdentity(t, procRoot, 6202, 22222, 1000, 1000, "00000000000000c0", "0000000000000000", 550, 4096)
+
+	var mu sync.Mutex
+	alivePIDs := map[int]bool{6101: true, 6202: true}
+	tracker := newDaemonServerTracker(t)
+
+	p := &Plugin{
+		Config:         eagerTestRuntimeConfig(),
+		HostOptDir:     filepath.Join(dir, "opt"),
+		RuntimeRoot:    filepath.Join(dir, "run"),
+		DataRoot:       filepath.Join(dir, "data"),
+		ProcRoot:       procRoot,
+		CgroupRoot:     cgRoot,
+		LXCFSRoot:      "-",
+		PrepareGuestFn: func(_, _ string) error { return nil },
+		ProcessAliveFn: func(pid int) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return alivePIDs[pid]
+		},
+		SpawnDaemonFn: func(_, _, _, _, daemonSock string) (int, error) {
+			if _, err := tracker.Start(daemonSock); err != nil {
+				return 0, err
+			}
+			mu.Lock()
+			alivePIDs[19001] = true
+			mu.Unlock()
+			return 19001, nil
+		},
+	}
+	t.Cleanup(p.CloseListenersGracefully)
+
+	pod := &api.PodSandbox{
+		Id:        "sbx-prom",
+		Uid:       "uid-prom-1",
+		Namespace: "default",
+		Name:      "prom-pod",
+		Annotations: map[string]string{
+			AnnotationMountPrefix + "c1":     "/run/c1-docker",
+			AnnotationMountPrefix + "c2":     "/run/c2-docker",
+			AnnotationSocketUIDPrefix + "c2": "1000",
+			AnnotationSocketGIDPrefix + "c2": "1000",
+		},
+	}
+	ctr1 := &api.Container{Id: "id-c1", Name: "c1", Pid: 6101}
+	ctr2 := &api.Container{Id: "id-c2", Name: "c2", Pid: 6202}
+	setTestContainerUser(ctr2, 1000, 1000)
+
+	if _, _, err := p.CreateContainer(context.Background(), pod, ctr1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.CreateContainer(context.Background(), pod, ctr2); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.PostCreateContainer(context.Background(), pod, ctr1); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.PostCreateContainer(context.Background(), pod, ctr2); err != nil {
+		t.Fatal(err)
+	}
+
+	p.mu.Lock()
+	entry := p.podsByKey["uid-prom-1"]
+	p.mu.Unlock()
+	if entry == nil {
+		t.Fatal("missing pod entry")
+	}
+
+	// Verify <PrivateDir>/empty was pre-created with mode 0555 for jailed nested-PIDNS BuildKit runs.
+	entry.mu.Lock()
+	privDir := entry.state.Policy.PrivateDir
+	entry.mu.Unlock()
+	emptyInfo, err := os.Stat(filepath.Join(privDir, "empty"))
+	if err != nil || !emptyInfo.IsDir() {
+		t.Fatalf("stat <PrivateDir>/empty = (%v, %v), want directory", emptyInfo, err)
+	}
+	if perm := emptyInfo.Mode().Perm(); perm != 0o555 {
+		t.Fatalf("<PrivateDir>/empty perm = %#o, want 0555", perm)
+	}
+
+	// Stop primary container c1 -> remaining attachment c2 must be promoted with refreshed /proc/6202 boundary & proxy policy!
+	mu.Lock()
+	delete(alivePIDs, 6101)
+	mu.Unlock()
+	if _, err := p.StopContainer(context.Background(), pod, ctr1); err != nil {
+		t.Fatalf("StopContainer(c1) error = %v", err)
+	}
+
+	st, ok := readPodState(privDir)
+	if !ok {
+		t.Fatal("readPodState failed after promotion")
+	}
+	if st.Policy.ContainerName != "c2" || st.Policy.WorkloadPID != 6202 || st.Policy.WorkloadStartTicks != 22222 {
+		t.Fatalf("promoted policy identity = (name=%q pid=%d ticks=%d), want (c2, 6202, 22222)",
+			st.Policy.ContainerName, st.Policy.WorkloadPID, st.Policy.WorkloadStartTicks)
+	}
+	if st.Policy.ContainerUID != 1000 || st.Policy.ContainerGID != 1000 {
+		t.Fatalf("promoted ContainerUID/GID = (%d, %d), want (1000, 1000)", st.Policy.ContainerUID, st.Policy.ContainerGID)
+	}
+	if st.Policy.OuterCapBnd == nil || *st.Policy.OuterCapBnd != 0xc0 || st.Policy.OuterCapPrm == nil || *st.Policy.OuterCapPrm != 0 {
+		t.Fatalf("promoted OuterCapBnd/OuterCapPrm = (%v, %v), want (0xc0, 0x0)", st.Policy.OuterCapBnd, st.Policy.OuterCapPrm)
+	}
+	if st.Policy.MinInnerOomScoreAdj == nil || *st.Policy.MinInnerOomScoreAdj != 550 {
+		t.Fatalf("promoted MinInnerOomScoreAdj = %v, want 550", st.Policy.MinInnerOomScoreAdj)
+	}
+	if st.Policy.MemoryLimitBytes != 6<<30 {
+		t.Fatalf("promoted MemoryLimitBytes = %d, want %d", st.Policy.MemoryLimitBytes, int64(6<<30))
+	}
+
+	px2 := getAttachmentProxy(entry, "c2")
+	if px2 == nil {
+		t.Fatal("missing remaining proxy for c2")
+	}
+	livePol := px2.PolicySnapshot()
+	if livePol.WorkloadPID != 6202 || livePol.WorkloadStartTicks != 22222 || livePol.EffectiveClientUID() != 1000 {
+		t.Fatalf("live proxy policy not refreshed on promotion: %+v", livePol)
+	}
+}
+
+func readActivityFile(t *testing.T, guestDir string) DockerActivity {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(guestDir, ActivityFilename))
+	if err != nil {
+		t.Fatalf("read %s: %v", filepath.Join(guestDir, ActivityFilename), err)
+	}
+	var act DockerActivity
+	if err := json.Unmarshal(raw, &act); err != nil {
+		t.Fatalf("unmarshal %s: %v", ActivityFilename, err)
+	}
+	return act
+}
+
+func writeActivityFile(t *testing.T, guestDir string, act DockerActivity) {
+	t.Helper()
+	raw, err := json.Marshal(act)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(filepath.Join(guestDir, ActivityFilename), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestActivityResetOnIdleStopWatchdogFailureAndRecoverFromDisk(t *testing.T) {
+	dir := newShortTempDir(t, "dnri-lc-actrst-")
+	podRel := "/kubepods.slice/pod-actrst.slice"
+	ctrRel := podRel + "/devbox.scope"
+	procRoot, cgRoot := setupSyntheticProcAndCgroup(t, dir, 7101, podRel, ctrRel, 4<<30, 400000, 100000, 4096)
+
+	dockerCgDir := filepath.Join(cgRoot, strings.TrimPrefix(podRel, "/"), "docker")
+	if err := os.MkdirAll(dockerCgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dockerCgDir, "cpu.stat"), []byte("usage_usec 99000\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dockerCgDir, "io.stat"), []byte("8:0 rbytes=1024 wbytes=2048\n"), 0o644)
+
+	var mu sync.Mutex
+	alivePIDs := map[int]bool{7101: true}
+	var failSpawns atomic.Bool
+	tracker := newDaemonServerTracker(t)
+
+	rc := eagerTestRuntimeConfig()
+	rc.Lifecycle.WatchdogMaxRestarts = 1
+
+	p := &Plugin{
+		Config:                 rc,
+		HostOptDir:             filepath.Join(dir, "opt"),
+		RuntimeRoot:            filepath.Join(dir, "run"),
+		DataRoot:               filepath.Join(dir, "data"),
+		ProcRoot:               procRoot,
+		CgroupRoot:             cgRoot,
+		LXCFSRoot:              "-",
+		PrepareGuestFn:         func(_, _ string) error { return nil },
+		HasRunningContainersFn: func(string) (bool, error) { return false, nil },
+		ProcessAliveFn: func(pid int) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return alivePIDs[pid]
+		},
+		TerminateFn: func(pid int, _ time.Duration) {
+			mu.Lock()
+			delete(alivePIDs, pid)
+			mu.Unlock()
+		},
+		SpawnDaemonFn: func(_, _, _, _, daemonSock string) (int, error) {
+			if failSpawns.Load() {
+				return 0, fmt.Errorf("simulated spawn crash")
+			}
+			if _, err := tracker.Start(daemonSock); err != nil {
+				return 0, err
+			}
+			mu.Lock()
+			alivePIDs[21001] = true
+			mu.Unlock()
+			return 21001, nil
+		},
+	}
+	t.Cleanup(p.CloseListenersGracefully)
+
+	pod := &api.PodSandbox{
+		Id:        "sbx-actrst",
+		Uid:       "uid-actrst-1",
+		Namespace: "default",
+		Name:      "actrst-pod",
+		Annotations: map[string]string{
+			AnnotationMountPrefix + "devbox":       "/run/devbox-docker",
+			AnnotationIdleTimeoutPrefix + "devbox": "1s",
+		},
+	}
+	ctr := &api.Container{Id: "id-actrst", Name: "devbox", Pid: 7101}
+	adj, _, err := p.CreateContainer(context.Background(), pod, ctr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestDir := adj.Mounts[0].Source
+	if err := p.PostCreateContainer(context.Background(), pod, ctr); err != nil {
+		t.Fatal(err)
+	}
+
+	p.mu.Lock()
+	entry := p.podsByKey["uid-actrst-1"]
+	p.mu.Unlock()
+	waitUntil(t, 2*time.Second, func() bool {
+		px := getAttachmentProxy(entry, "devbox")
+		return px != nil && px.IsReady()
+	}, "proxy did not become ready")
+
+	// Seed a stale non-zero ActiveRequests in activity.json before idle auto-stop.
+	writeActivityFile(t, guestDir, DockerActivity{
+		CPUUsec:        99000,
+		IOBytes:        3072,
+		ActiveRequests: 5,
+		UpdatedAt:      time.Now().UTC().Format(time.RFC3339Nano),
+	})
+
+	// 1. Idle auto-stop must overwrite activity.json with ActiveRequests=0 while retaining cgroup totals.
+	p.RunMaintenanceOnce(time.Now().Add(10 * time.Second))
+	actIdle := readActivityFile(t, guestDir)
+	if actIdle.ActiveRequests != 0 || actIdle.CPUUsec != 99000 || actIdle.IOBytes != 3072 {
+		t.Fatalf("activity.json after idle stop = %+v, want ActiveRequests=0 CPUUsec=99000 IOBytes=3072", actIdle)
+	}
+
+	// 2. Wake daemon, simulate crash + watchdog failure -> activity.json must reset ActiveRequests=0.
+	px := getAttachmentProxy(entry, "devbox")
+	reqWake := httptest.NewRequest(http.MethodGet, "/_ping", nil)
+	recWake := httptest.NewRecorder()
+	px.ServeHTTP(recWake, reqWake)
+	if recWake.Code != http.StatusOK {
+		t.Fatalf("wake /_ping got %d, want 200", recWake.Code)
+	}
+	writeActivityFile(t, guestDir, DockerActivity{
+		ActiveRequests: 7,
+		UpdatedAt:      time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	failSpawns.Store(true)
+	mu.Lock()
+	delete(alivePIDs, 21001)
+	mu.Unlock()
+	p.RunMaintenanceOnce(time.Now())
+	waitUntil(t, 2*time.Second, func() bool {
+		return readActivityFile(t, guestDir).ActiveRequests == 0
+	}, "activity.json ActiveRequests did not reset to 0 after watchdog spawn failure")
+
+	// 3. DaemonSet restart (recoverFromDisk) with stopped dockerd must also scrub stale ActiveRequests in activity.json!
+	writeActivityFile(t, guestDir, DockerActivity{
+		ActiveRequests: 9,
+		UpdatedAt:      time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	p.CloseListenersGracefully()
+
+	pRec := &Plugin{
+		Config:         DefaultRuntimeConfig(),
+		HostOptDir:     filepath.Join(dir, "opt"),
+		RuntimeRoot:    filepath.Join(dir, "run"),
+		DataRoot:       filepath.Join(dir, "data"),
+		ProcRoot:       procRoot,
+		CgroupRoot:     cgRoot,
+		LXCFSRoot:      "-",
+		ProcessAliveFn: func(pid int) bool { return pid == 7101 },
+	}
+	t.Cleanup(pRec.CloseListenersGracefully)
+	if _, err := pRec.Synchronize(context.Background(), []*api.PodSandbox{pod}, []*api.Container{ctr}); err != nil {
+		t.Fatalf("Synchronize(recover) error = %v", err)
+	}
+	actRec := readActivityFile(t, guestDir)
+	if actRec.ActiveRequests != 0 {
+		t.Fatalf("activity.json after recoverFromDisk(stopped) = %+v, want ActiveRequests=0", actRec)
+	}
+}

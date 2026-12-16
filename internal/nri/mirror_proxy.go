@@ -68,25 +68,27 @@ const (
 // --mirror-proxy so neither the ephemeral CA private key, the proxy auth token,
 // nor optional mirror registry credentials are ever written to disk.
 type MirrorProxyConfig struct {
-	CACertPEM         []byte                  `json:"caCertPem"`
-	CAKeyPEM          []byte                  `json:"caKeyPem"`
-	ProxyToken        string                  `json:"proxyToken"`
-	Mirrors           map[string]MirrorTarget `json:"mirrors"`
-	Fallback          bool                    `json:"fallback"`
-	CertsDir          string                  `json:"certsDir,omitempty"`
-	MirrorAuthJSON    []byte                  `json:"mirrorAuthJson,omitempty"`
-	UpstreamProxyEnv  []string                `json:"upstreamProxyEnv,omitempty"`
-	AllowedRegistries []string                `json:"allowedRegistries,omitempty"`
-	BlockedRegistries []string                `json:"blockedRegistries,omitempty"`
-	ParentPID         int                     `json:"parentPid,omitempty"`
-	ParentStartTicks  uint64                  `json:"parentStartTicks,omitempty"`
+	CACertPEM          []byte                  `json:"caCertPem"`
+	CAKeyPEM           []byte                  `json:"caKeyPem"`
+	ProxyToken         string                  `json:"proxyToken"`
+	Mirrors            map[string]MirrorTarget `json:"mirrors"`
+	Fallback           bool                    `json:"fallback"`
+	CertsDir           string                  `json:"certsDir,omitempty"`
+	CustomCertsDir     string                  `json:"customCertsDir,omitempty"`
+	InsecureRegistries []string                `json:"insecureRegistries,omitempty"`
+	MirrorAuthJSON     []byte                  `json:"mirrorAuthJson,omitempty"`
+	UpstreamProxyEnv   []string                `json:"upstreamProxyEnv,omitempty"`
+	AllowedRegistries  []string                `json:"allowedRegistries,omitempty"`
+	BlockedRegistries  []string                `json:"blockedRegistries,omitempty"`
+	ParentPID          int                     `json:"parentPid,omitempty"`
+	ParentStartTicks   uint64                  `json:"parentStartTicks,omitempty"`
 
 	// Test-only hooks (never serialized over pipe).
-	TestUpstreamTransport http.RoundTripper                                     `json:"-"`
-	TestMirrorTransport   http.RoundTripper                                     `json:"-"`
+	TestUpstreamTransport http.RoundTripper                                                 `json:"-"`
+	TestMirrorTransport   http.RoundTripper                                                 `json:"-"`
 	TestDialContext       func(ctx context.Context, network, addr string) (net.Conn, error) `json:"-"`
-	TestAllowLoopback     bool                                                  `json:"-"`
-	Logf                  func(format string, args ...any)                      `json:"-"`
+	TestAllowLoopback     bool                                                              `json:"-"`
+	Logf                  func(format string, args ...any)                                  `json:"-"`
 }
 
 // GenerateEphemeralMirrorCA generates an in-memory ECDSA P-256 CA certificate
@@ -481,12 +483,15 @@ type MirrorProxy struct {
 	tokenPathSecret string
 	hmacKey         []byte
 	certsDir        string
-	mirrorAuths    map[string]mirrorAuthEntry
-	proxyFunc      func(*url.URL) (*url.URL, error)
+	customCertsDir  string
+	mirrorAuths     map[string]mirrorAuthEntry
+	proxyFunc       func(*url.URL) (*url.URL, error)
 
-	upstreamClient *http.Client
-	mirrorMu       sync.RWMutex
-	mirrorClients  map[string]*http.Client
+	upstreamClient  *http.Client
+	upstreamMu      sync.RWMutex
+	upstreamClients map[string]*http.Client
+	mirrorMu        sync.RWMutex
+	mirrorClients   map[string]*http.Client
 
 	cacheMu            sync.Mutex
 	upstreamTokens     map[string]cachedAuthValue // opaque u.<rand> -> real upstream Authorization header
@@ -559,12 +564,14 @@ func NewMirrorProxy(cfg MirrorProxyConfig) (*MirrorProxy, error) {
 		tokenPathSecret: tokenPathSecret,
 		hmacKey:         hmacKey,
 		certsDir:        certsDir,
-		mirrorAuths:    parseMirrorDockerConfigAuth(cfg.MirrorAuthJSON),
-		proxyFunc:      proxyFunc,
+		customCertsDir:  strings.TrimSpace(cfg.CustomCertsDir),
+		mirrorAuths:     parseMirrorDockerConfigAuth(cfg.MirrorAuthJSON),
+		proxyFunc:       proxyFunc,
 		upstreamClient: &http.Client{
 			Transport:     upstreamRT,
 			CheckRedirect: stripAuthOnCrossHostRedirect,
 		},
+		upstreamClients:    make(map[string]*http.Client),
 		mirrorClients:      make(map[string]*http.Client),
 		upstreamTokens:     make(map[string]cachedAuthValue),
 		mirrorTokens:       make(map[string]cachedAuthValue),
@@ -792,7 +799,12 @@ func (mp *MirrorProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.RequestURI = ""
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("Proxy-Connection")
-	resp, err := mp.upstreamClient.Do(outReq)
+	cli, err := mp.upstreamClientForHost(outReq.URL.Host)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("upstream client error: %v", err), http.StatusBadGateway)
+		return
+	}
+	resp, err := cli.Do(outReq)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("upstream http error: %v", err), http.StatusBadGateway)
 		return
@@ -833,10 +845,18 @@ func (mp *MirrorProxy) ociHandler(upstreamHost string, target MirrorTarget) http
 }
 
 func (mp *MirrorProxy) writeLocalChallenge(w http.ResponseWriter, r *http.Request, upstreamHost string) {
-	mp.writeLocalChallengeWithScope(w, r, upstreamHost, "")
+	mp.writeLocalChallengeRawScope(w, r, upstreamHost, "")
 }
 
 func (mp *MirrorProxy) writeLocalChallengeWithScope(w http.ResponseWriter, r *http.Request, upstreamHost, repo string) {
+	rawScope := ""
+	if repo != "" {
+		rawScope = fmt.Sprintf("repository:%s:pull", repo)
+	}
+	mp.writeLocalChallengeRawScope(w, r, upstreamHost, rawScope)
+}
+
+func (mp *MirrorProxy) writeLocalChallengeRawScope(w http.ResponseWriter, r *http.Request, upstreamHost, rawScope string) {
 	w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
 	realm := fmt.Sprintf("https://%s%s", upstreamHost, mirrorTokenEndpointPath)
 	if localAddr := localAddrFromRequest(r); localAddr != "" && mp.tokenPathSecret != "" {
@@ -850,13 +870,32 @@ func (mp *MirrorProxy) writeLocalChallengeWithScope(w http.ResponseWriter, r *ht
 		)
 	}
 	chal := fmt.Sprintf(`Bearer realm="%s",service="%s"`, realm, mirrorTokenServiceName)
-	if repo != "" {
-		chal += fmt.Sprintf(`,scope="repository:%s:pull"`, repo)
+	if cleanScope := sanitizeChallengeScope(rawScope); cleanScope != "" {
+		chal += fmt.Sprintf(`,scope="%s"`, cleanScope)
 	}
 	w.Header().Set("WWW-Authenticate", chal)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_, _ = io.WriteString(w, `{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`)
+}
+
+func sanitizeChallengeScope(rawScope string) string {
+	s := strings.TrimSpace(rawScope)
+	if s == "" || strings.ContainsAny(s, "\r\n\x00") {
+		return ""
+	}
+	if !strings.ContainsAny(s, `"\\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i := 0; i < len(s); i++ {
+		if s[i] == '"' || s[i] == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func (mp *MirrorProxy) handleLocalTokenEndpoint(w http.ResponseWriter, r *http.Request, upstreamHost, logicalHost string) {
@@ -1198,7 +1237,7 @@ func (mp *MirrorProxy) fetchMirrorBearerToken(
 	if err != nil || u.Host == "" {
 		return "", 0, fmt.Errorf("invalid mirror bearer realm %q", realm)
 	}
-	if err := mp.validateRealmURL(u, target.Scheme == "http"); err != nil {
+	if err := mp.validateRealmURL(u, target.Scheme == "http" || mp.isInsecureRegistry(u.Host)); err != nil {
 		return "", 0, err
 	}
 	q := u.Query()
@@ -1245,6 +1284,10 @@ func (mp *MirrorProxy) serveAnonymousUpstream(w http.ResponseWriter, clientReq *
 	scope := "repository:" + repo + ":pull"
 	cacheKey := upstreamHost + "\x00" + scope
 
+	cli, err := mp.upstreamClientForHost(upstreamHost)
+	if err != nil {
+		return err
+	}
 	sendOnce := func(authHeader string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, clientReq.Method, targetURL, nil)
 		if err != nil {
@@ -1254,7 +1297,7 @@ func (mp *MirrorProxy) serveAnonymousUpstream(w http.ResponseWriter, clientReq *
 		if authHeader != "" {
 			req.Header.Set("Authorization", authHeader)
 		}
-		return mp.upstreamClient.Do(req)
+		return cli.Do(req)
 	}
 
 	cachedAuth := mp.getCachedToken(mp.anonUpstreamTokens, cacheKey)
@@ -1299,7 +1342,7 @@ func (mp *MirrorProxy) fetchAnonymousUpstreamToken(ctx context.Context, realm, s
 	if err != nil || u.Host == "" {
 		return "", 0, fmt.Errorf("invalid upstream bearer realm %q", realm)
 	}
-	if err := mp.validateRealmURL(u, false); err != nil {
+	if err := mp.validateRealmURL(u, mp.isInsecureRegistry(u.Host)); err != nil {
 		return "", 0, err
 	}
 	q := u.Query()
@@ -1315,7 +1358,11 @@ func (mp *MirrorProxy) fetchAnonymousUpstreamToken(ctx context.Context, realm, s
 	if err != nil {
 		return "", 0, err
 	}
-	resp, err := mp.upstreamClient.Do(req)
+	cli, err := mp.upstreamClientForHost(u.Host)
+	if err != nil {
+		return "", 0, err
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1358,7 +1405,12 @@ func (mp *MirrorProxy) exchangeRealUpstreamAuth(w http.ResponseWriter, r *http.R
 		if clientAuth != "" {
 			req.Header.Set("Authorization", clientAuth)
 		}
-		resp, doErr := mp.upstreamClient.Do(req)
+		cli, cliErr := mp.upstreamClientForHost(upstreamHost)
+		if cliErr != nil {
+			writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", fmt.Sprintf("upstream client failed: %v", cliErr))
+			return
+		}
+		resp, doErr := cli.Do(req)
 		if doErr != nil {
 			writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", fmt.Sprintf("upstream auth check failed: %v", doErr))
 			return
@@ -1385,7 +1437,7 @@ func (mp *MirrorProxy) exchangeRealUpstreamAuth(w http.ResponseWriter, r *http.R
 		writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", "invalid upstream bearer realm")
 		return
 	}
-	if err := mp.validateRealmURL(u, false); err != nil {
+	if err := mp.validateRealmURL(u, mp.isInsecureRegistry(u.Host)); err != nil {
 		writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", err.Error())
 		return
 	}
@@ -1433,7 +1485,12 @@ func (mp *MirrorProxy) exchangeRealUpstreamAuth(w http.ResponseWriter, r *http.R
 		upReq.Header.Set("User-Agent", ua)
 	}
 
-	resp, err := mp.upstreamClient.Do(upReq)
+	cli, err := mp.upstreamClientForHost(u.Host)
+	if err != nil {
+		writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", fmt.Sprintf("upstream token client failed: %v", err))
+		return
+	}
+	resp, err := cli.Do(upReq)
 	if err != nil {
 		writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", fmt.Sprintf("upstream token exchange failed: %v", err))
 		return
@@ -1477,7 +1534,11 @@ func (mp *MirrorProxy) discoverUpstreamChallenge(ctx context.Context, upstreamHo
 	if err != nil {
 		return cachedChallenge{}, err
 	}
-	resp, err := mp.upstreamClient.Do(req)
+	cli, err := mp.upstreamClientForHost(upstreamHost)
+	if err != nil {
+		return cachedChallenge{}, err
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return cachedChallenge{}, err
 	}
@@ -1535,7 +1596,7 @@ func (mp *MirrorProxy) forwardDirectUpstream(w http.ResponseWriter, r *http.Requ
 			if strings.HasPrefix(bearer, "u.") {
 				realAuth, found := mp.lookupUpstreamToken(bearer)
 				if !found {
-					mp.writeLocalChallenge(w, r, upstreamHost)
+					mp.writeLocalChallengeRawScope(w, r, upstreamHost, directChallengeScopeForRequest(r, true))
 					return
 				}
 				if realAuth == "" {
@@ -1544,23 +1605,31 @@ func (mp *MirrorProxy) forwardDirectUpstream(w http.ResponseWriter, r *http.Requ
 					upReq.Header.Set("Authorization", realAuth)
 				}
 			} else if strings.HasPrefix(bearer, "m.") {
-				// Mirror token cannot be used on write/non-pull endpoints; force re-auth.
-				mp.writeLocalChallenge(w, r, upstreamHost)
+				// Mirror token cannot be used on write/non-pull endpoints; force re-auth
+				// with push scope so docker push / buildx push obtains a push-capable token.
+				mp.writeLocalChallengeRawScope(w, r, upstreamHost, directChallengeScopeForRequest(r, false))
 				return
 			}
 		}
 	}
 
-	resp, err := mp.upstreamClient.Do(upReq)
+	cli, err := mp.upstreamClientForHost(upstreamHost)
+	if err != nil {
+		writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", fmt.Sprintf("upstream %s client error: %v", upstreamHost, err))
+		return
+	}
+	resp, err := cli.Do(upReq)
 	if err != nil {
 		writeOCIError(w, http.StatusBadGateway, "UNAVAILABLE", fmt.Sprintf("upstream %s error: %v", upstreamHost, err))
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized {
-		// Re-issue local challenge so dockerd/BuildKit exchanges credentials through
-		// our local token endpoint rather than getting stuck on an unrecognized realm.
-		mp.writeLocalChallenge(w, r, upstreamHost)
+		// Re-issue local challenge preserving any upstream WWW-Authenticate scope
+		// (e.g. "repository:org/app:pull,push") so dockerd/BuildKit exchanges
+		// credentials through our local token endpoint with the required scope.
+		_, _, chalScope, _ := parseBearerChallenge(resp.Header.Get("WWW-Authenticate"))
+		mp.writeLocalChallengeRawScope(w, r, upstreamHost, chalScope)
 		return
 	}
 	copyResponseHeaders(w.Header(), resp.Header)
@@ -1568,6 +1637,141 @@ func (mp *MirrorProxy) forwardDirectUpstream(w http.ResponseWriter, r *http.Requ
 	if r.Method != http.MethodHead {
 		streamBody(w, resp.Body)
 	}
+}
+
+// directChallengeScopeForRequest derives the WWW-Authenticate scope for a
+// request rejected locally in forwardDirectUpstream before reaching upstream.
+// Write/non-pull endpoints request "repository:<repo>:pull,push" (plus any
+// cross-repo blob-mount "?from=<repo>" pull scope); GET/HEAD pull paths with an
+// expired u. token request "repository:<repo>:pull" when allowPullScope is true.
+func directChallengeScopeForRequest(r *http.Request, allowPullScope bool) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	if allowPullScope && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		if repo, _, _, ok := ParseOCIV2PullPath(r.URL.Path); ok {
+			return "repository:" + repo + ":pull"
+		}
+	}
+	repo, ok := extractOCIV2Repo(r.URL.Path)
+	if !ok {
+		return ""
+	}
+	scope := "repository:" + repo + ":pull,push"
+	if r.Method == http.MethodPost &&
+		(strings.HasSuffix(r.URL.Path, "/blobs/uploads/") || strings.HasSuffix(r.URL.Path, "/blobs/uploads")) {
+		if fromRepo := strings.TrimSpace(r.URL.Query().Get("from")); fromRepo != "" && fromRepo != repo && isValidOCIRepoName(fromRepo) {
+			scope += " repository:" + fromRepo + ":pull"
+		}
+	}
+	return scope
+}
+
+func extractOCIV2Repo(rawPath string) (string, bool) {
+	rest, hasPrefix := strings.CutPrefix(rawPath, "/v2/")
+	if !hasPrefix || rest == "" || strings.ContainsAny(rest, "?#\r\n\x00\\") {
+		return "", false
+	}
+	var repo string
+	switch {
+	case strings.HasSuffix(rest, "/blobs/uploads/"):
+		repo = strings.TrimSuffix(rest, "/blobs/uploads/")
+	case strings.HasSuffix(rest, "/blobs/uploads"):
+		repo = strings.TrimSuffix(rest, "/blobs/uploads")
+	default:
+		if idx := strings.LastIndex(rest, "/blobs/uploads/"); idx > 0 {
+			tail := rest[idx+len("/blobs/uploads/"):]
+			if tail != "" && tail != "." && tail != ".." && !strings.Contains(tail, "/") {
+				repo = rest[:idx]
+			}
+		}
+		if repo == "" {
+			if lastSlash := strings.LastIndexByte(rest, '/'); lastSlash > 0 && lastSlash < len(rest)-1 {
+				ref := rest[lastSlash+1:]
+				beforeRef := rest[:lastSlash]
+				if kindSlash := strings.LastIndexByte(beforeRef, '/'); kindSlash > 0 {
+					kind := beforeRef[kindSlash+1:]
+					switch kind {
+					case "manifests", "blobs", "tags", "referrers":
+						if ref != "." && ref != ".." {
+							repo = beforeRef[:kindSlash]
+						}
+					}
+				}
+			}
+		}
+	}
+	if !isValidOCIRepoName(repo) {
+		return "", false
+	}
+	return repo, true
+}
+
+func isValidOCIRepoName(repo string) bool {
+	if repo == "" || strings.ContainsAny(repo, "?#\"\\\r\n\t ") {
+		return false
+	}
+	for seg := range strings.SplitSeq(repo, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func (mp *MirrorProxy) upstreamClientForHost(hostPort string) (*http.Client, error) {
+	if mp.cfg.TestUpstreamTransport != nil {
+		return mp.upstreamClient, nil
+	}
+	key := strings.ToLower(strings.TrimSpace(hostPort))
+	if key == "" {
+		return mp.upstreamClient, nil
+	}
+	mp.upstreamMu.RLock()
+	if cli, ok := mp.upstreamClients[key]; ok {
+		mp.upstreamMu.RUnlock()
+		return cli, nil
+	}
+	mp.upstreamMu.RUnlock()
+
+	mp.upstreamMu.Lock()
+	defer mp.upstreamMu.Unlock()
+	if cli, ok := mp.upstreamClients[key]; ok {
+		return cli, nil
+	}
+
+	tlsCfg, err := mp.buildRegistryTLSConfig(key)
+	if err != nil {
+		return nil, err
+	}
+	dialFn := mp.cfg.TestDialContext
+	if dialFn == nil {
+		dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		dialFn = dialer.DialContext
+	}
+	rt := &http.Transport{
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if mp.proxyFunc == nil {
+				return nil, nil
+			}
+			return mp.proxyFunc(req.URL)
+		},
+		DialContext:           dialFn,
+		TLSClientConfig:       tlsCfg,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		DisableCompression:    true,
+	}
+	cli := &http.Client{
+		Transport:     rt,
+		CheckRedirect: stripAuthOnCrossHostRedirect,
+	}
+	mp.upstreamClients[key] = cli
+	return cli, nil
 }
 
 func (mp *MirrorProxy) mirrorClientForHost(mirrorHost string) (*http.Client, error) {
@@ -1588,7 +1792,7 @@ func (mp *MirrorProxy) mirrorClientForHost(mirrorHost string) (*http.Client, err
 	if mp.cfg.TestMirrorTransport != nil {
 		rt = mp.cfg.TestMirrorTransport
 	} else {
-		tlsCfg, err := buildMirrorTLSConfig(mp.certsDir, mirrorHost)
+		tlsCfg, err := mp.buildRegistryTLSConfig(mirrorHost)
 		if err != nil {
 			return nil, err
 		}
@@ -1623,61 +1827,190 @@ func (mp *MirrorProxy) mirrorClientForHost(mirrorHost string) (*http.Client, err
 	return cli, nil
 }
 
+func (mp *MirrorProxy) isInsecureRegistry(hostPort string) bool {
+	return isHostInsecureRegistry(hostPort, mp.cfg.InsecureRegistries)
+}
+
+func isHostInsecureRegistry(hostPort string, insecureRegistries []string) bool {
+	if len(insecureRegistries) == 0 {
+		return false
+	}
+	target := normalizeInsecureHost(hostPort)
+	if target == "" {
+		return false
+	}
+	targetNo443 := stripPort443(target)
+	targetNo80 := hostWithoutDefaultPort(target, "80")
+	targetCanon := canonicalizeRegistryHost(target)
+
+	hostOnly := target
+	if h, _, err := net.SplitHostPort(target); err == nil {
+		hostOnly = h
+	}
+	hostOnly = strings.Trim(hostOnly, "[]")
+	targetIP, hasIP := netip.ParseAddr(hostOnly)
+	if hasIP == nil {
+		targetIP = targetIP.Unmap()
+	}
+
+	for _, raw := range insecureRegistries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+			if hasIP == nil && pfx.Contains(targetIP) {
+				return true
+			}
+			continue
+		}
+		nh := normalizeInsecureHost(trimmed)
+		if nh == "" {
+			continue
+		}
+		if nh == target || stripPort443(nh) == targetNo443 || hostWithoutDefaultPort(nh, "80") == targetNo80 {
+			return true
+		}
+		if canonicalizeRegistryHost(nh) == canonicalDockerHubHost && targetCanon == canonicalDockerHubHost {
+			return true
+		}
+	}
+	return false
+}
+
+func (mp *MirrorProxy) buildRegistryTLSConfig(hostPort string) (*tls.Config, error) {
+	var ignoreCA *x509.Certificate
+	if mp.signer != nil {
+		ignoreCA = mp.signer.caCert
+	}
+	var roots []string
+	if mp.customCertsDir != "" {
+		roots = append(roots, mp.customCertsDir)
+	}
+	if mp.certsDir != "" && filepath.Clean(mp.certsDir) != filepath.Clean(mp.customCertsDir) {
+		roots = append(roots, mp.certsDir)
+	}
+	return buildRegistryTLSConfigFromDirs(roots, hostPort, mp.isInsecureRegistry(hostPort), ignoreCA)
+}
+
 func buildMirrorTLSConfig(certsDir, mirrorHost string) (*tls.Config, error) {
+	var roots []string
+	if strings.TrimSpace(certsDir) != "" {
+		roots = []string{certsDir}
+	}
+	return buildRegistryTLSConfigFromDirs(roots, mirrorHost, false, nil)
+}
+
+func buildRegistryTLSConfigFromDirs(certsRoots []string, hostPort string, insecure bool, ignoreCA *x509.Certificate) (*tls.Config, error) {
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
 	}
 	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    pool,
+		MinVersion:         tls.VersionTLS12,
+		RootCAs:            pool,
+		InsecureSkipVerify: insecure, //nolint:gosec // explicitly configured via daemon.insecureRegistries
 	}
-	if strings.TrimSpace(certsDir) == "" {
+	if len(certsRoots) == 0 {
 		return tlsCfg, nil
 	}
-	// Check both exact host[:port] and bare host when default port 443 is omitted.
-	candDirs := []string{filepath.Join(certsDir, mirrorHost)}
-	if bare := hostWithoutDefaultPort(mirrorHost, "443"); bare != mirrorHost {
-		candDirs = append(candDirs, filepath.Join(certsDir, bare))
+
+	var candHosts []string
+	addHost := func(h string) {
+		h = strings.TrimSpace(h)
+		if h != "" && !slices.Contains(candHosts, h) {
+			candHosts = append(candHosts, h)
+		}
 	}
-	for _, dir := range candDirs {
-		entries, rErr := os.ReadDir(dir)
-		if rErr != nil {
+	addHost(hostPort)
+	addHost(hostWithoutDefaultPort(hostPort, "443"))
+	if canonicalizeRegistryHost(hostPort) == canonicalDockerHubHost {
+		addHost(canonicalDockerHubHost)
+	}
+
+	seenClientLeaf := map[string]struct{}{}
+	for _, root := range certsRoots {
+		if strings.TrimSpace(root) == "" {
 			continue
 		}
-		var certFiles, keyFiles []string
-		for _, e := range entries {
-			if e.IsDir() {
+		for _, ch := range candHosts {
+			dir := filepath.Join(root, ch)
+			entries, rErr := os.ReadDir(dir)
+			if rErr != nil {
 				continue
 			}
-			name := e.Name()
-			ext := strings.ToLower(filepath.Ext(name))
-			full := filepath.Join(dir, name)
-			switch ext {
-			case ".crt":
-				if pemBytes, err := readLimitedFile(full, 4<<20); err == nil {
-					pool.AppendCertsFromPEM(pemBytes)
+			var certFiles, keyFiles, pemFiles []string
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
 				}
-			case ".cert":
-				certFiles = append(certFiles, full)
-			case ".key":
-				keyFiles = append(keyFiles, full)
-			}
-		}
-		for _, cf := range certFiles {
-			base := strings.TrimSuffix(cf, filepath.Ext(cf))
-			kf := base + ".key"
-			for _, candKey := range keyFiles {
-				if candKey == kf {
-					if pair, err := tls.LoadX509KeyPair(cf, kf); err == nil {
-						tlsCfg.Certificates = append(tlsCfg.Certificates, pair)
+				name := e.Name()
+				ext := strings.ToLower(filepath.Ext(name))
+				full := filepath.Join(dir, name)
+				switch ext {
+				case ".crt":
+					if pemBytes, err := readLimitedFile(full, 4<<20); err == nil {
+						appendCertsIgnoringCA(pool, pemBytes, ignoreCA)
 					}
-					break
+				case ".pem":
+					pemFiles = append(pemFiles, full)
+				case ".cert":
+					certFiles = append(certFiles, full)
+				case ".key":
+					keyFiles = append(keyFiles, full)
+				}
+			}
+			for _, pf := range pemFiles {
+				base := strings.TrimSuffix(pf, filepath.Ext(pf))
+				if slices.Contains(keyFiles, base+".key") {
+					certFiles = append(certFiles, pf)
+					continue
+				}
+				if pemBytes, err := readLimitedFile(pf, 4<<20); err == nil {
+					appendCertsIgnoringCA(pool, pemBytes, ignoreCA)
+				}
+			}
+			for _, cf := range certFiles {
+				base := strings.TrimSuffix(cf, filepath.Ext(cf))
+				kf := base + ".key"
+				if slices.Contains(keyFiles, kf) {
+					if pair, err := tls.LoadX509KeyPair(cf, kf); err == nil && len(pair.Certificate) > 0 {
+						leafKey := string(pair.Certificate[0])
+						if _, dup := seenClientLeaf[leafKey]; !dup {
+							seenClientLeaf[leafKey] = struct{}{}
+							tlsCfg.Certificates = append(tlsCfg.Certificates, pair)
+						}
+					}
 				}
 			}
 		}
 	}
 	return tlsCfg, nil
+}
+
+func appendCertsIgnoringCA(pool *x509.CertPool, pemBytes []byte, ignoreCA *x509.Certificate) {
+	rest := pemBytes
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if ignoreCA != nil && bytes.Equal(block.Bytes, ignoreCA.Raw) {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		if ignoreCA != nil && bytes.Equal(cert.Raw, ignoreCA.Raw) {
+			continue
+		}
+		pool.AddCert(cert)
+	}
 }
 
 func (mp *MirrorProxy) dialUpstreamTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
