@@ -90,7 +90,8 @@ type PodProxy struct {
 
 	daemonSock       string
 	guestSock        string
-	listener         net.Listener
+	listener         *net.UnixListener
+	guestSockAnchor  *guestSocketAnchor
 	server           *http.Server
 	transport        *http.Transport
 	reverseProxy     *httputil.ReverseProxy
@@ -271,16 +272,30 @@ func (p *PodProxy) ListenAndServeGuestSocket() error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", p.guestSock, err)
 	}
-	if uln, ok := ln.(*net.UnixListener); ok {
-		uln.SetUnlinkOnClose(false)
+	uln, ok := ln.(*net.UnixListener)
+	if !ok {
+		_ = ln.Close()
+		return fmt.Errorf("listen %s: unexpected listener type %T", p.guestSock, ln)
+	}
+	uln.SetUnlinkOnClose(false)
+	// Anchor the socket that was just bound before anything else can touch the
+	// path: guestDir is writable by the workload, which may rename the live
+	// socket away and plant a symlink at this path, so every later permission
+	// update must target the anchored inode instead of resolving the path.
+	anchor, err := anchorGuestSocket(p.guestSock)
+	if err != nil {
+		_ = uln.Close()
+		return fmt.Errorf("anchor guest socket %s: %w", p.guestSock, err)
 	}
 	pol := p.PolicySnapshot()
-	if err := p.applyGuestSocketPermissions(pol); err != nil {
-		_ = ln.Close()
+	if err := p.applyGuestSocketPermissions(pol, anchor); err != nil {
+		anchor.close()
+		_ = uln.Close()
 		return err
 	}
 	p.mu.Lock()
-	p.listener = ln
+	p.listener = uln
+	p.guestSockAnchor = anchor
 	p.server = &http.Server{
 		Handler:           p,
 		ReadHeaderTimeout: 30 * time.Second,
@@ -289,7 +304,7 @@ func (p *PodProxy) ListenAndServeGuestSocket() error {
 	p.mu.Unlock()
 
 	go func() {
-		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		if serveErr := srv.Serve(uln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			p.logf("Guest socket server exited pod=%s err=%v", pol.PodKey, serveErr)
 		}
 	}()
@@ -304,10 +319,11 @@ func (p *PodProxy) UpdatePolicy(pol Policy) {
 	p.storageLimitBytes.Store(pol.StorageLimitBytes)
 	p.stagedByRaw = nil
 	p.stagedRW = nil
-	hasListener := p.listener != nil
+	anchor := p.guestSockAnchor
+	ln := p.listener
 	p.mu.Unlock()
-	if hasListener {
-		_ = p.applyGuestSocketPermissions(pol)
+	if ln != nil && anchor != nil {
+		_ = p.applyGuestSocketPermissions(pol, anchor)
 	}
 }
 
@@ -511,6 +527,8 @@ func (p *PodProxy) CloseListener() {
 	p.mu.Lock()
 	srv := p.server
 	ln := p.listener
+	anchor := p.guestSockAnchor
+	p.guestSockAnchor = nil
 	tr := p.transport
 	p.transport = nil
 	p.reverseProxy = nil
@@ -523,6 +541,7 @@ func (p *PodProxy) CloseListener() {
 	} else if ln != nil {
 		_ = ln.Close()
 	}
+	anchor.close()
 	if tr != nil {
 		tr.CloseIdleConnections()
 	}

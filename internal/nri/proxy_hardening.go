@@ -146,22 +146,27 @@ func (p *PodProxy) handleContainerArchive(w http.ResponseWriter, r *http.Request
 	rp.ServeHTTP(w, r)
 }
 
-// applyGuestSocketPermissions configures guestSock mode and ownership.
-// When the outer workload runs as non-root (ContainerUID > 0) and no explicit
-// socket-uid/socket-gid override is set, the socket is restricted to
-// ContainerUID:0 with mode 0600 so other UIDs or GID 0 cannot access dockerd.
-func (p *PodProxy) applyGuestSocketPermissions(pol Policy) error {
-	mode := os.FileMode(0o660)
+// guestSocketPermsResult reports the outcome of an anchored guest socket
+// permission update (see guestSocketAnchor.apply).
+type guestSocketPermsResult struct {
+	// modeErr is fatal: the socket mode could not be enforced.
+	modeErr error
+	// ownerErr is a non-fatal warning: ownership could not be changed (e.g.
+	// EPERM when the daemon does not run as root).
+	ownerErr error
+}
+
+// guestSocketModeAndOwner derives the mode and the uid/gid (-1 = leave as is)
+// to apply to the guest socket from the Pod policy.
+func guestSocketModeAndOwner(pol Policy) (mode os.FileMode, uid, gid int) {
+	mode = os.FileMode(0o660)
 	if pol.ContainerUID > 0 && pol.SocketUID == nil && pol.SocketGID == nil {
 		mode = 0o600
 	}
 	if pol.SocketMode == 0o600 || pol.SocketMode == 0o660 {
 		mode = pol.SocketMode
 	}
-	if err := os.Chmod(p.guestSock, mode); err != nil {
-		return fmt.Errorf("chmod %s: %w", p.guestSock, err)
-	}
-	uid, gid := -1, -1
+	uid, gid = -1, -1
 	if pol.SocketUID != nil || pol.SocketGID != nil {
 		if pol.SocketUID != nil {
 			uid = *pol.SocketUID
@@ -173,10 +178,36 @@ func (p *PodProxy) applyGuestSocketPermissions(pol Policy) error {
 		uid = int(pol.ContainerUID)
 		gid = 0
 	}
-	if uid != -1 || gid != -1 {
-		if err := os.Chown(p.guestSock, uid, gid); err != nil {
-			p.logf("Warning: chown guest socket %s (%d:%d) pod=%s: %v", p.guestSock, uid, gid, pol.PodKey, err)
-		}
+	return mode, uid, gid
+}
+
+// applyGuestSocketPermissions configures guestSock mode and ownership.
+// When the outer workload runs as non-root (ContainerUID > 0) and no explicit
+// socket-uid/socket-gid override is set, the socket is restricted to
+// ContainerUID:0 with mode 0600 so other UIDs or GID 0 cannot access dockerd.
+//
+// Permissions are applied through the anchor taken when the listener bound the
+// socket rather than through the path. The guestDir is bind-mounted writable
+// into the workload container, so a root workload process can rename the live
+// socket away and plant a symlink at the canonical path; resolving that path
+// would make the daemon chmod/chown an arbitrary file inside its mount
+// namespace. A substitution is detected and reported, and on Linux the update
+// still targets the socket inode the workload connects through, so the
+// configured mode and ownership are never silently lost.
+func (p *PodProxy) applyGuestSocketPermissions(pol Policy, anchor *guestSocketAnchor) error {
+	if anchor == nil {
+		return fmt.Errorf("chmod %s: no anchored guest socket", p.guestSock)
+	}
+	if anchor.replaced() {
+		p.logf("Warning: guest socket path %s no longer refers to the live listener socket; mode and ownership applied to the socket inode instead pod=%s", p.guestSock, pol.PodKey)
+	}
+	mode, uid, gid := guestSocketModeAndOwner(pol)
+	res := anchor.apply(mode, uid, gid)
+	if res.ownerErr != nil {
+		p.logf("Warning: chown guest socket %s (%d:%d) pod=%s: %v", p.guestSock, uid, gid, pol.PodKey, res.ownerErr)
+	}
+	if res.modeErr != nil {
+		return fmt.Errorf("chmod %s: %w", p.guestSock, res.modeErr)
 	}
 	return nil
 }
