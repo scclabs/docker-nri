@@ -20,13 +20,16 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/containerd/nri/pkg/api"
@@ -187,6 +190,114 @@ func TestGuestSocketModeForNonRootContainerUID(t *testing.T) {
 	}
 	if perm := fi.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("guestSock mode = %#o, want 0600 for non-root ContainerUID without socket-gid", perm)
+	}
+}
+
+func TestUpdatePolicyAppliesGuestSocketModeToLiveListener(t *testing.T) {
+	dir := newShortSocketDir(t)
+	guestSock := filepath.Join(dir, "docker.sock")
+	daemonSock := filepath.Join(dir, "daemon.sock")
+
+	proxy := NewPodProxy(Policy{PodKey: "sock-mode-update", SocketMode: 0o660}, guestSock, daemonSock)
+	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		t.Fatalf("ListenAndServeGuestSocket: %v", err)
+	}
+	t.Cleanup(proxy.CloseListener)
+
+	for _, want := range []os.FileMode{0o600, 0o660, 0o600} {
+		proxy.UpdatePolicy(Policy{PodKey: "sock-mode-update", SocketMode: want})
+		fi, err := os.Stat(guestSock)
+		if err != nil {
+			t.Fatalf("stat guestSock: %v", err)
+		}
+		if perm := fi.Mode().Perm(); perm != want {
+			t.Fatalf("guestSock mode after UpdatePolicy = %#o, want %#o", perm, want)
+		}
+	}
+}
+
+// TestUpdatePolicyIgnoresReplacedGuestSocketPath guards the guest socket
+// permission update against path substitution: the guestDir is bind-mounted
+// read-write into the workload, so a root workload process can rename the live
+// socket away and plant a symlink at the canonical path. A subsequent policy
+// update (lazy-start wake, sibling-container stop, in-place resize) must apply
+// mode/ownership to the listener's own inode and must never follow the path.
+func TestUpdatePolicyIgnoresReplacedGuestSocketPath(t *testing.T) {
+	dir := newShortSocketDir(t)
+	guestSock := filepath.Join(dir, "docker.sock")
+	daemonSock := filepath.Join(dir, "daemon.sock")
+	liveSock := filepath.Join(dir, "real.sock")
+
+	// Stand-in for any path visible in the daemon's mount namespace
+	// (e.g. /opt/docker-nri/bin/docker-nri): root-owned, not writable, exec-less.
+	victim := filepath.Join(dir, "victim-copy")
+	if err := os.WriteFile(victim, []byte("victim\n"), 0o440); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	if err := os.Chmod(victim, 0o440); err != nil {
+		t.Fatalf("chmod victim: %v", err)
+	}
+
+	uid, gidZero := 4242, 0
+	base := Policy{
+		PodKey:       "h1-replace",
+		ContainerUID: 4242,
+		SocketUID:    &uid,
+		SocketGID:    &gidZero,
+		SocketMode:   0o660,
+	}
+	proxy := NewPodProxy(base, guestSock, daemonSock)
+	if err := proxy.ListenAndServeGuestSocket(); err != nil {
+		t.Fatalf("ListenAndServeGuestSocket: %v", err)
+	}
+	t.Cleanup(proxy.CloseListener)
+
+	var mu sync.Mutex
+	var logs []string
+	proxy.Logf = func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+
+	if err := os.Rename(guestSock, liveSock); err != nil {
+		t.Fatalf("rename live guest socket: %v", err)
+	}
+	if err := os.Symlink(victim, guestSock); err != nil {
+		t.Fatalf("plant symlink at guest socket path: %v", err)
+	}
+
+	updated := base
+	updated.SocketMode = 0o600
+	proxy.UpdatePolicy(updated)
+
+	// The symlink target must be untouched: no chmod, no chown.
+	vfi, err := os.Lstat(victim)
+	if err != nil {
+		t.Fatalf("lstat victim: %v", err)
+	}
+	if perm := vfi.Mode().Perm(); perm != 0o440 {
+		t.Fatalf("planted symlink target mode = %#o, want 0440: guest socket path substitution must not change other files", perm)
+	}
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+
+	// On Linux the permissions land on the listener's own inode.
+	lfi, err := os.Lstat(liveSock)
+	if err != nil {
+		t.Fatalf("lstat live socket: %v", err)
+	}
+	if perm := lfi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("live socket inode mode = %#o, want 0600 (permissions must follow the listener fd)", perm)
+	}
+
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "no longer refers") {
+		t.Fatalf("expected a guest socket path replacement warning, got logs: %q", joined)
 	}
 }
 
